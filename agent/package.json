@@ -1,7 +1,7 @@
 {
   "name": "cloudflare-r2do-sync-agent",
   "private": true,
-  "license": "AGPL-3.0-or-later",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "test": "vitest run",
