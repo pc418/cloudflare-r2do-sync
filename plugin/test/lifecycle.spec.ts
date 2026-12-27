@@ -578,6 +578,7 @@ describe("master key backup gate", () => {
 
     expect(plugin.settings.masterKeyBackedUp).toBe(false);
     await plugin.syncNow();
+    expect(Modal.shown).toHaveLength(2);
     // No engine was built, so the pass could not have talked to a server.
     expect(requestUrlMock.calls).toHaveLength(0);
   });

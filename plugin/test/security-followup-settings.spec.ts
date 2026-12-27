@@ -999,17 +999,80 @@ describe("vault policy ownership", () => {
     expect(server.settingsPuts[0]).toMatchObject({ plain: { historyLimit: 11 } });
   });
 
-  it("holds manual and automatic passes while a transition cannot be verified", async () => {
+  it("holds automatic and forced passes but retries verification on Sync now", async () => {
     const r = await interrupted("rekey");
     r.data.settings.syncOnStartup = true;
     requestUrlMock.impl = async () => { throw new Error("offline"); };
     const { plugin, app } = await boot(r.data);
+    const unverified = Notice.shown.at(-1);
+    expect(unverified).toContain("could not confirm");
+    Notice.shown.length = 0;
     serve(r.server);
     app.workspace.fireLayoutReady();
-    await plugin.syncNow();
     await flush();
+    for (const action of ["forcePull", "forcePush", "rebuildHistory"] as const) {
+      await plugin[action]();
+      expect(Notice.shown.at(-1)).toBe('Syncing is paused until the encryption change is finished. Run "Sync now" to finish it.');
+    }
+    expect(Modal.shown).toEqual([]);
     expect(r.server.requests).toEqual([]);
-    expect(Notice.shown).toContain("Syncing is paused until the encryption change is finished. Open the R2DO Sync settings to go on.");
+    publish(r.server, relabel(await snapshot(r.oldCrypto, CHILD, SOURCE, r.sourceFiles), r.newCrypto.keyId));
+    await plugin.syncNow();
+    expect(Notice.shown.at(-1)).toBe(unverified);
+    expect(r.server.requests).toEqual(["GET /api/head", `GET /api/manifests/${CHILD}`]);
+    plugin.onunload();
+  });
+
+  it.each([false, true])("shares recovery and runs one manual pass (during startup: %s)", async startup => {
+    const r = await interrupted("rekey");
+    publish(r.server, await snapshot(r.newCrypto, CHILD, SOURCE, {
+      [NOTE]: (await encryptedEntry(r.newCrypto)).entry,
+    }));
+    r.data.settings.syncOnStartup = startup;
+    const app = new LifecycleApp();
+    vaultWithNote(app);
+    const plugin = new LogSyncPlugin(app as never, { id: "cloudflare-rdo-sync", name: "R2DO Sync" } as never);
+    (plugin as unknown as { persisted: unknown }).persisted = r.data;
+    const answer = requestUrlMock.impl!;
+    let resume = () => {};
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    requestUrlMock.impl = async req => {
+      if (!startup) throw new Error("offline");
+      await gate;
+      return answer(req);
+    };
+    const loading = plugin.onload();
+    if (startup) await until(() => requestUrlMock.calls.length > 0, "startup verification");
+    else await loading;
+    requestUrlMock.impl = answer;
+    const manual = Promise.all([plugin.syncNow(), plugin.syncNow()]);
+    resume();
+    await Promise.all([loading, manual]);
+    app.workspace.fireLayoutReady();
+    await flush();
+    expect(plugin.settings.masterKey).toBe(r.newKey);
+    expect(r.server.requests.filter(req => req === "GET /api/head")).toHaveLength(2);
+    expect(saves(plugin).at(-1)).toMatchObject({ pendingEncryptionTransition: null, log: [{ status: "unchanged" }] });
+    plugin.onunload();
+  });
+
+  it("reopens the pending backup on Sync now without starting an old-mode pass", async () => {
+    const r = await interrupted("rekey");
+    Object.assign(r.data.pendingEncryptionTransition!, { backedUp: false });
+    const { plugin } = await boot(r.data);
+    Modal.shown.at(-1)!.close();
+    r.server.requests.length = 0;
+    await Promise.all([plugin.syncNow(), plugin.syncNow()]);
+    expect(Modal.shown).toHaveLength(2);
+    expect(r.server.requests).toEqual([]);
+    Modal.shown.at(-1)!.close();
+    await plugin.syncNow();
+    expect(Modal.shown).toHaveLength(3);
+    expect(r.server.requests).toEqual([]);
+    const backup = Modal.shown.at(-1) as unknown as { opts: { onSaved: () => Promise<void> } };
+    await backup.opts.onSaved();
+    expect(r.server.commits).toHaveLength(1);
+    expect(plugin.settings.masterKey).toBe(r.newKey);
     plugin.onunload();
   });
 
@@ -1118,6 +1181,6 @@ it("holds a retry while the encryption change is being saved", async () => {
   resume();
   await until(() => Notice.shown.some(text => text.includes("to plaintext storage")), "migration completion");
   expect(heads).toBe(1);
-  expect(Notice.shown).toContain("Syncing is paused until the encryption change is finished. Open the R2DO Sync settings to go on.");
+  expect(Notice.shown).toContain("Syncing is paused until the encryption change is finished. Run \"Sync now\" to finish it.");
   plugin.onunload();
 });

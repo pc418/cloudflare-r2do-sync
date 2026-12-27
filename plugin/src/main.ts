@@ -738,6 +738,11 @@ export default class LogSyncPlugin extends Plugin {
     const next = this.#currentCredentials();
     if (!setup && next.endpoint === old.endpoint && next.accessToken === old.accessToken &&
         next.masterKey === old.masterKey && next.encryptionMode === old.encryptionMode) return;
+    // Only activation of this recovery's own target can take the waiting
+    // manual request across an identity change.
+    const target = this.#recovery?.target;
+    if (setup || next.endpoint !== old.endpoint || next.accessToken !== old.accessToken ||
+        next.masterKey !== target?.key || next.encryptionMode !== target.mode) this.#recovery = null;
     this.#credentials = next;
     this.#workOwner = null;
     this.#identity++;
@@ -895,6 +900,7 @@ export default class LogSyncPlugin extends Plugin {
   #lastConflicts: ConflictInfo[] = [];
   #pendingEncryptionTransition: PendingEncryptionTransition | null = null;
   #backupModalOpen = false;
+  #recovery: { target: PendingEncryptionTransition; manual: boolean; done: Promise<boolean> } | null = null;
   #firstSyncModalOpen = false;
   /**
    * Why this device is rejected by the vault when the cause is a wrong master key, which is
@@ -1088,9 +1094,7 @@ export default class LogSyncPlugin extends Plugin {
     });
 
     await this.rebuild();
-    if (this.#pendingEncryptionTransition !== null) {
-      await this.#resumeEncryptionTransition();
-    }
+    const ranManually = this.#pendingEncryptionTransition !== null && await this.#recoverEncryption(false);
 
     // A migration may have landed just before shutdown, before its deferred PUT.
     if (this.settings.rewritePolicyRev !== undefined) this.#schedulePushSharedSettings();
@@ -1134,7 +1138,7 @@ export default class LogSyncPlugin extends Plugin {
       // The load's one oversized-Markdown sweep. Queued before the startup pass, so it holds
       // the lane first; it schedules nothing, so "Sync on startup" off stays off.
       this.#requestLargeMarkdownDrain();
-      if (this.settings.syncOnStartup) void this.#autoSync();
+      if (this.settings.syncOnStartup && !ranManually) void this.#autoSync();
       else this.#resumeWork();
     });
 
@@ -1654,7 +1658,7 @@ export default class LogSyncPlugin extends Plugin {
   }
 
   async #pushSharedSettings(identity: number): Promise<void> {
-    if (this.#pendingEncryptionTransition !== null) return;
+    if (this.#migrationPaused(false)) return;
     const rewrite = this.settings.rewritePolicyRev;
     if (rewrite === undefined && !this.#policyPublishable()) return;
     const api = this.#settingsApi();
@@ -1699,7 +1703,7 @@ export default class LogSyncPlugin extends Plugin {
       doc = { v: 1, ...rev, ...vaultSalt, plain: shared };
     }
     this.#checkIdentity(identity);
-    if (!this.settings.syncSettings || this.#pendingEncryptionTransition !== null) return;
+    if (!this.settings.syncSettings || this.#migrationPaused(false)) return;
     await api.putSettingsDoc(doc);
     this.#checkIdentity(identity);
     this.#policyAbsent = false;
@@ -2124,13 +2128,12 @@ export default class LogSyncPlugin extends Plugin {
   }
 
   #migrationPaused(manual: boolean): boolean {
-    if (!this.#pendingEncryptionTransition) return false;
-    if (manual) new Notice("Syncing is paused until the encryption change is finished. Open the R2DO Sync settings to go on.", 10_000);
+    if (!this.#pendingEncryptionTransition && this.#phase !== "backup-required") return false;
+    if (manual) new Notice("Syncing is paused until the encryption change is finished. Run \"Sync now\" to finish it.", 10_000);
     return true;
   }
 
   async #prepareFirstPass(mayPullOnly = false): Promise<FirstSyncConsent> {
-    if (this.#migrationPaused(true)) return { proceed: false, pullOnly: false };
     const identity = this.#identity;
     this.#interactive++;
     try {
@@ -2146,7 +2149,19 @@ export default class LogSyncPlugin extends Plugin {
   }
 
   async syncNow(opts: { fromRewrite?: boolean } = {}): Promise<void> {
-    if (this.#migrationPaused(true)) return;
+    if (this.#recovery || this.#pendingEncryptionTransition) {
+      if (opts.fromRewrite || (!this.#recovery && this.#vaultRewrite !== null)) return;
+      await this.#recoverEncryption(true);
+      return;
+    }
+    if (this.#phase === "backup-required") {
+      this.#promptBackupKey();
+      return;
+    }
+    return this.#manualPass(opts);
+  }
+
+  async #manualPass(opts: { fromRewrite?: boolean }): Promise<void> {
     if (!this.#scheduler) {
       new Notice("R2DO Sync: set the server URL and access token in settings first");
       return;
@@ -2252,6 +2267,7 @@ export default class LogSyncPlugin extends Plugin {
   #largeMarkdownAutomatic(): boolean {
     return (
       !this.#unloaded &&
+      !this.#pendingEncryptionTransition &&
       this.settings.largeMarkdownAsText &&
       !isUnconfigured(this.settings) &&
       this.hasSyncedSnapshot
@@ -2682,6 +2698,7 @@ export default class LogSyncPlugin extends Plugin {
    * side that ordinary sync would have preserved.
    */
   async forcePull(): Promise<void> {
+    if (this.#migrationPaused(true)) return;
     if (!this.#scheduler) {
       new Notice("R2DO Sync: set the server URL and access token in settings first");
       return;
@@ -2740,6 +2757,7 @@ export default class LogSyncPlugin extends Plugin {
 
   /** Publish this device's files as the next snapshot without merging what others added. */
   async forcePush(): Promise<void> {
+    if (this.#migrationPaused(true)) return;
     if (!this.#scheduler) {
       new Notice("R2DO Sync: set the server URL and access token in settings first");
       return;
@@ -2803,6 +2821,7 @@ export default class LogSyncPlugin extends Plugin {
    * runs, the old snapshots are unreachable but still stored.
    */
   async rebuildHistory(): Promise<void> {
+    if (this.#migrationPaused(true)) return;
     if (!this.#scheduler) {
       new Notice("R2DO Sync: set the server URL and access token in settings first");
       return;
@@ -3412,11 +3431,39 @@ export default class LogSyncPlugin extends Plugin {
     this.settings.vaultSalt = next.vaultSalt;
   }
 
+  /** Startup and repeated presses share both the verification and at most one pass. */
+  async #recoverEncryption(manual: boolean): Promise<boolean> {
+    if (this.#recovery) {
+      this.#recovery.manual ||= manual;
+      return this.#recovery.done;
+    }
+    const target = this.#pendingEncryptionTransition;
+    if (!target || this.#backupModalOpen) return false;
+    if (target.mode === "encrypted" && !target.backedUp) {
+      this.requestEncryptionTarget(target.mode, target.key, target.vaultSalt);
+      return false;
+    }
+    const run = { target, manual, done: Promise.resolve(false) };
+    this.#recovery = run;
+    run.done = this.#resumeEncryptionTransition().then(async () => {
+      if (!run.manual || this.#recovery !== run || this.#unloaded || this.#pendingEncryptionTransition) return false;
+      await this.#manualPass({});
+      return this.#recovery === run;
+    }).finally(() => {
+      if (this.#recovery === run) this.#recovery = null;
+    });
+    return run.done;
+  }
+
   /** Resume a crash-interrupted transition before any automatic pass can run. */
   async #resumeEncryptionTransition(): Promise<void> {
     const identity = this.#identity;
     const pending = this.#pendingEncryptionTransition;
-    if (pending === null || !this.settings.serverUrl || !this.settings.accessToken) return;
+    if (pending === null) return;
+    if (!this.settings.serverUrl || !this.settings.accessToken) {
+      new Notice(ENCRYPTION_RESUME_UNVERIFIED, 0);
+      return;
+    }
     try {
       if (pending.mode === "encrypted") parseVaultSalt(pending.vaultSalt);
       const targetCrypto = pending.mode === "encrypted" ? await VaultCrypto.fromText(pending.key) : null;
