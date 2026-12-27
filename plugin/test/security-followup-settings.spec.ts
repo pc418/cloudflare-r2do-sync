@@ -1082,3 +1082,42 @@ describe("policy rewrite receipts", () => {
     expect(JSON.stringify(saved)).not.toContain(r.oldKey);
   });
 });
+
+it("holds a retry while the encryption change is being saved", async () => {
+  const r = await interrupted("plaintext");
+  delete r.data.pendingEncryptionTransition;
+  r.data.settings.retryAttempts = 1;
+  const { plugin } = await boot(r.data);
+  let release = () => {};
+  const failed = new Promise<void>(resolve => { release = resolve; });
+  let heads = 0;
+  requestUrlMock.impl = async () => {
+    heads++;
+    await failed;
+    return { status: 503, text: "{}", json: { error: { code: "down", message: "down" } } };
+  };
+  const pass = plugin.syncNow();
+  await until(() => heads === 1, "the first attempt");
+  // Keep the transition before stopAndWait: the old scheduler is still live.
+  let pending = false;
+  let resume = () => {};
+  const blocked = new Promise<void>(resolve => { resume = resolve; });
+  const save = plugin.saveData.bind(plugin);
+  plugin.saveData = async (data: Persisted) => {
+    if (data.pendingEncryptionTransition) {
+      pending = true;
+      await blocked;
+    }
+    await save(data);
+  };
+  plugin.requestEncryptionTarget("plaintext", "", "");
+  await until(() => pending, "migration save");
+  release();
+  await pass;
+  serve(r.server);
+  resume();
+  await until(() => Notice.shown.some(text => text.includes("to plaintext storage")), "migration completion");
+  expect(heads).toBe(1);
+  expect(Notice.shown).toContain("Syncing is paused until the encryption change is finished. Open the R2DO Sync settings to go on.");
+  plugin.onunload();
+});
