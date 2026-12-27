@@ -1354,6 +1354,19 @@ export class VaultLock extends DurableObject<Env> {
     return true;
   }
 
+  /** A renewal response can arrive after its lease expired. Unlike manifest IDs,
+   * an orphan hash can become live again. Check ownership where the delete starts
+   * and serialize it with commits until R2 settles, even if the lease lapses. */
+  async deleteGcBlobs(leaseId: string, hashes: readonly string[]): Promise<boolean> {
+    const run = this.#commitChain.then(async () => {
+      if (this.#meta("gc_lease_id") !== leaseId || this.#gcLeaseUntil() <= Date.now()) return false;
+      await this.env.VAULT.delete(hashes.map((hash) => `blobs/${hash}`));
+      return true;
+    });
+    this.#commitChain = run.catch(() => {});
+    return run;
+  }
+
   /**
    * Releases the lease. With a `leaseId` this is ownership-checked, so a sweep whose lease
    * lapsed cannot clear the one a later sweep is holding. Without one it force-clears, which

@@ -149,6 +149,36 @@ describe("gc / commit exclusion", () => {
     expect(await env.VAULT.head(`blobs/${orphan}`)).not.toBeNull();
   });
 
+  it("does not spend a delayed renewal response on a blob that a commit reclaimed", async () => {
+    const h = await sha256hex("reclaimed");
+    await env.VAULT.put(`blobs/${h}`, "reclaimed");
+    const root = makeManifest({ files: {} });
+    expect((await commit(token, root, null)).status).toBe(200);
+    const child = makeManifest({ parent: root.id, files: { note: { h } } });
+    const real = lock();
+    let renewals = 0;
+    const delayed = new Proxy(real, {
+      get(target, prop): unknown {
+        if (prop === "renewGcLease") return async (id: string, opts: { nowMs: number; ttlMs: number }) => {
+          const renewed = await target.renewGcLease(id, opts);
+          // The second renewal is for the first blob batch. Lapse before the
+          // caller receives the successful response and let another write land.
+          if (++renewals === 2) {
+            await target.releaseGcLease(id);
+            expect((await commit(token, child, root.id)).status).toBe(200);
+          }
+          return renewed;
+        };
+        return Reflect.get(target, prop);
+      },
+    });
+    const namespace = new Proxy(env.VAULT_LOCK, { get: () => () => delayed });
+    await expect(runGc({ ...env, VAULT_LOCK: namespace }, { now: Date.now() + 2 * 86_400_000 }))
+      .rejects.toThrow(/lost the deletion lease/);
+    expect(await real.getHead()).toBe(child.id);
+    expect(await env.VAULT.head(`blobs/${h}`)).not.toBeNull();
+  });
+
   it("a lapsed sweep cannot renew, nor release the lease a later sweep now holds", async () => {
     const stale = await lock().acquireGcLease({ nowMs: Date.now() - 10_000, ttlMs: 1 });
     expect(stale.ok).toBe(true);

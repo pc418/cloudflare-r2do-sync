@@ -293,7 +293,10 @@ export async function runGc(env: Env, opts: GcOptions = {}): Promise<GcReport> {
     report.deletedManifests = deadManifests.length;
     for (let i = 0; i < deadBlobs.length; i += 100) {
       await holdLease();
-      await env.VAULT.delete(deadBlobs.slice(i, i + 100).map((object) => object.key));
+      const hashes = deadBlobs.slice(i, i + 100).map((object) => object.id);
+      if (!(await lock.deleteGcBlobs(lease.leaseId, hashes))) {
+        throw new Error("gc: lost the deletion lease before removing blobs");
+      }
     }
     report.deletedBlobs = deadBlobs.length;
     await holdLease();
