@@ -1,7 +1,11 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { VaultCrypto, deriveMasterKeyFromPassphrase, generateMasterKey, manifestAad, parseMasterKey, toBase64 } from "../src/crypto";
 import { sha256Hex } from "../src/hash";
 import { buildManifest } from "../src/types";
+
+// Every case runs the CLI in processes of its own, some of them several times; on a busy runner
+// that alone can pass the default five seconds.
+vi.setConfig({ testTimeout: 30_000 });
 
 // Resolve Node-only test helpers without adding Node globals to the browser plugin build.
 const fs = await import(/* @vite-ignore */ "node:fs/promises" as string);
