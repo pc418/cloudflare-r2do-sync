@@ -425,7 +425,7 @@ export interface HistoryListing {
   /** What the rows actually are — not what was asked for, when a fallback intervened. */
   granularity: HistoryGranularity;
   /**
-   * Older snapshots exist past the last row shown. Without this, a list cut by a limit or a page
+   * Older snapshots may exist past the last row shown. Without this, a list cut by a limit or a page
    * cap reads as the end of the vault's history, which is the same lie as an empty listing.
    */
   more: boolean;
@@ -3172,19 +3172,11 @@ export class SyncEngine {
       else info.changes = diffSnapshots(parent.files, files);
     };
 
-    // Whether the chain carries on past the last row listed. Only a walk cut by the limit says
-    // yes: a walk that ran out of chain, hit a collected ancestor, or found the chain corrupt
-    // has nothing further to offer, and claiming otherwise would send the user back for it.
-    let more = false;
-
     for (;;) {
       // Past the limit the walk continues for exactly one more manifest, and only to give the
       // last listed snapshot something to diff against. Without diffs it stops at the limit.
       const parentOnly = out.length >= limit;
-      if (parentOnly && !wantChanges) {
-        more = id !== null;
-        break;
-      }
+      if (parentOnly && !wantChanges) break;
       if (id === null) {
         settle("initial");
         break;
@@ -3219,12 +3211,7 @@ export class SyncEngine {
         files = null;
       }
       settle(files === null ? { unknown: "parent-unreadable" } : { files });
-      if (parentOnly) {
-        // This manifest was fetched only to diff the last listed row against; it is itself a
-        // snapshot the listing did not show, so there is demonstrably more history.
-        more = true;
-        break;
-      }
+      if (parentOnly) break;
 
       const info: SnapshotInfo = {
         id: manifest.id,
@@ -3238,7 +3225,9 @@ export class SyncEngine {
       pending = { info, files };
       id = manifest.parent;
     }
-    return { rows: out, more };
+    // Only a null parent proves the end. A gap or cycle leaves an
+    // incomplete prefix, just as a limit does, even for a rebuild count.
+    return { rows: out, more: id !== null };
   }
 
   /** The path → entry map a snapshot recorded, decrypting the path map when needed. */

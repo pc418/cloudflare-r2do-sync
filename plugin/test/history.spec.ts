@@ -1738,3 +1738,17 @@ it("ends a flat history at a confirmed retained tail even with a dangling parent
   expect(listing.rows[1].changes).toEqual({ unknown: "parent-missing" });
   expect(listing.more).toBe(false);
 });
+
+it.each(["gap", "cycle", "root"])("bounds a rebuild count when the history walk encounters a %s", async end => {
+  const engine = makeEngine();
+  const [root, middle, head] = await threeCommits(engine);
+  if (end === "gap") server.manifests.delete(middle);
+  if (end === "cycle") server.manifests.set(middle, { ...server.manifests.get(middle)!, parent: head });
+  const listing = await engine.listHistory(10, { changes: true });
+  const ids = end === "gap" ? [head] : end === "cycle" ? [head, middle] : [head, middle, root];
+  expect(listing.rows.map(row => row.id)).toEqual(ids);
+  expect(listing.more).toBe(end !== "root");
+  expect(await engine.rerootSummary(10)).toMatchObject({
+    discarded: ids.length, discardedIsFloor: end !== "root",
+  });
+});
