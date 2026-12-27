@@ -76,9 +76,9 @@ export function conflictSides(info: ConflictInfo): { mine: string; theirs: strin
 export function unresolvableReason(info: ConflictInfo): string | null {
   if (info.snapshotOnly === true) {
     return (
-      "Push-only mode never writes to this vault, so the other version was preserved in the " +
-      "snapshot instead of being saved beside yours. Switch to two-way sync, or take it out " +
-      "of Snapshot history."
+      "The other version was not written to this vault, because this device only uploads or " +
+      "because the file is outside what it syncs. It is kept in the snapshot instead; " +
+      "Snapshot history can restore it."
     );
   }
   if (info.copy === null) {
@@ -90,6 +90,11 @@ export function unresolvableReason(info: ConflictInfo): string | null {
   }
   return null;
 }
+
+/** Why a choice was refused when a file of the pair is not the version the window showed. */
+export const PAIR_CHANGED =
+  "One of these files changed after this window opened, so nothing was resolved. Open the " +
+  "conflicts again to see the current versions.";
 
 /** Whether both versions are on this disk, which is what makes a choice possible. */
 export function isResolvable(info: ConflictInfo): boolean {

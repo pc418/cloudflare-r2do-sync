@@ -14,6 +14,7 @@ import LogSyncPlugin, {
 } from "../src/main";
 import { VaultCrypto, generateMasterKey, generateVaultSalt } from "../src/crypto";
 import { parseSetupText, type SetupPayload } from "../src/setup-link";
+import type { ConflictInfo } from "../src/sync";
 import { buildManifest } from "../src/types";
 import {
   type FakeElement,
@@ -598,5 +599,68 @@ describe("the first-sync question", () => {
     ["no excludes at all", { excludes: "" }, []],
   ])("adds the scope in one paragraph, only where it was changed: %s", async (_name, settings, scope) => {
     expect((await asked({ syncMode: "push-only", ...settings })).slice(1)).toEqual(scope);
+  });
+});
+
+describe("a conflict that changed after its window opened", () => {
+  const COPY = "note.conflict-other-2026-08-14-1200.md";
+  const CHANGED_PAIR =
+    "One of these files changed after this window opened, so nothing was resolved. Open the " +
+    "conflicts again to see the current versions.";
+  const info: ConflictInfo = {
+    path: "note.md", copy: COPY, kept: "ours",
+    ours: { mtime: 2, size: 5 }, theirs: { mtime: 1, size: 7 },
+  };
+
+  async function review(files: Map<string, string>) {
+    const plugin = await boot({}, { lastConflicts: [info] }, files);
+    await plugin.openConflictReview();
+    return { plugin, modal: Modal.shown.at(-1)! };
+  }
+
+  it.each(["note.md", COPY])("says so and leaves both files alone: %s", async (path) => {
+    const files = new Map([["note.md", "mine\n"], [COPY, "theirs\n"]]);
+    const { plugin, modal } = await review(files);
+    files.set(path, "edited meanwhile\n");
+    const before = new Map(files);
+
+    await confirm(modal, "Other device");
+
+    expect(files).toEqual(before);
+    expect(plugin.lastConflicts).toHaveLength(1);
+    expect(Notice.shown.at(-1)).toBe(`R2DO Sync could not resolve note.md: ${CHANGED_PAIR}`);
+  });
+
+  it("does not claim that nothing was resolved once one of the files was written", async () => {
+    const files = new Map([["note.md", "mine\n"], [COPY, "theirs\n"]]);
+    const { modal } = await review(files);
+    // The copy is edited between the write of the note and the removal of the copy.
+    const set = files.set.bind(files);
+    files.set = (path, text) => {
+      set(path, text);
+      return path === "note.md" ? set(COPY, "edited meanwhile\n") : files;
+    };
+
+    await confirm(modal, "Other device");
+
+    expect(files.get("note.md")).toBe("theirs\n");
+    expect(files.get(COPY)).toBe("edited meanwhile\n");
+    expect(Notice.shown.at(-1)).toContain("changed on disk");
+    expect(Notice.shown.at(-1)).not.toContain("nothing was resolved");
+  });
+
+  it("does not claim a change for files that could not be read when the window opened", async () => {
+    const files = new Map([["note.md", "mine\n"], [COPY, "theirs\n"]]);
+    const plugin = await boot({}, { lastConflicts: [info] }, files);
+    const get = files.get.bind(files);
+    files.get = () => { throw new Error("busy"); };
+    await plugin.openConflictReview();
+    files.get = get;
+
+    await confirm(Modal.shown.at(-1)!, "Other device");
+
+    expect(files.get("note.md")).toBe("mine\n");
+    expect(Notice.shown.at(-1)).toContain("could not resolve");
+    expect(Notice.shown.at(-1)).not.toContain("after this window opened");
   });
 });

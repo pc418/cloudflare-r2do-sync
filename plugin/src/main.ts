@@ -32,6 +32,7 @@ import {
 import {
   conflictSides,
   isResolvable,
+  PAIR_CHANGED,
   planResolutionOnDisk,
   pruneResolved,
   type ConflictChoice,
@@ -3568,10 +3569,14 @@ export default class LogSyncPlugin extends Plugin {
     const vault = new ObsidianVault(this.app);
     const sides = conflictSides(info);
     const expected = new Map([sides.mine, sides.theirs].map(path => [path, reviewed.get(path)]));
+    let written = false;
     const read = async (path: string): Promise<Uint8Array | null> => {
       const bytes = await vault.exists(path) ? await vault.read(path) : null;
       if ((bytes === null ? null : await sha256Hex(bytes)) !== expected.get(path)) {
-        throw new Error(`file "${path}" changed on disk`);
+        // Not said of a file that was never read for the window, nor once a part is written.
+        throw new Error(
+          written || expected.get(path) === undefined ? `file "${path}" changed on disk` : PAIR_CHANGED
+        );
       }
       this.#checkIdentity(identity);
       return bytes;
@@ -3595,6 +3600,7 @@ export default class LogSyncPlugin extends Plugin {
       await vault.write(path, bytes, check);
       // A later trash must still find our own write, not an intervening edit.
       expected.set(path, hash);
+      written = true;
     };
     for (const move of ops.promotes) await write(move.to, (await read(move.from))!);
     for (const op of ops.writes) await write(op.path, new TextEncoder().encode(op.text));

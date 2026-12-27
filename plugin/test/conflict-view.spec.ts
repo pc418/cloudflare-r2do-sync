@@ -268,14 +268,18 @@ describe("conflict view", () => {
     expect(open([conflict()]).texts().join(" ")).toContain("Both versions");
   });
 
-  // Push-only mode never writes local files, so the other version is in the snapshot and not
+  // A device that only uploads, or a file outside its scope: the version is in the snapshot and not
   // on this disk. Every button offered for it could only ever produce an error notice.
   it("offers nothing for a version that was published rather than parked here", async () => {
     const { el, texts } = open([conflict({ snapshotOnly: true })]);
     await settle();
 
     expect(el.log.rows.flatMap((r) => r.buttons).map((b) => b.text)).toEqual(["Close"]);
-    expect(texts().join(" ")).toContain("Push-only");
+    expect(texts()).toContain(
+      "The other version was not written to this vault, because this device only uploads or " +
+        "because the file is outside what it syncs. It is kept in the snapshot instead; " +
+        "Snapshot history can restore it."
+    );
   });
 
   // Several file operations run per resolution; a second click landing between them resolves

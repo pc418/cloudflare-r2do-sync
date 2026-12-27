@@ -103,11 +103,11 @@ describe("isResolvable", () => {
     expect(isResolvable(info({ copy: null }))).toBe(false);
   });
 
-  // Push-only mode never writes to the vault, so its "parked" version is a manifest entry and
-  // nothing else. Offering to keep it pointed every button at a file that is not there.
+  // Push-only mode never writes to the vault, and a two-way device writes nothing outside its
+  // scope, so such a "parked" version is a manifest entry and nothing else. Offering to keep it pointed every button at a file that is not there.
   it("is false for a version that was only ever published, never written here", () => {
     expect(isResolvable(info({ snapshotOnly: true }))).toBe(false);
-    expect(unresolvableReason(info({ snapshotOnly: true }))).toContain("Push-only");
+    expect(unresolvableReason(info({ snapshotOnly: true }))).toContain("only uploads");
   });
 
   it("says nothing is wrong with a resolvable pair", () => {
@@ -261,7 +261,7 @@ describe("planResolution", () => {
   it("refuses every choice for a version that was published but never written here", () => {
     for (const choice of ["keep-mine", "keep-theirs", "combine"] as const) {
       expect(() => planResolution(info({ snapshotOnly: true }), texts, choice)).toThrow(
-        /Push-only/
+        /only uploads/
       );
     }
   });
@@ -402,6 +402,6 @@ describe("planResolutionOnDisk", () => {
   it("refuses a conflict whose copy exists only in the snapshot", () => {
     expect(() =>
       planResolutionOnDisk(info({ snapshotOnly: true }), "keep-mine", { present: both, ...texts })
-    ).toThrow(/Push-only/);
+    ).toThrow(/only uploads/);
   });
 });
