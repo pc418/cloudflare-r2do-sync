@@ -4,10 +4,11 @@
 // and `randomHex`, so the branch that decides *what* wrangler is asked to do — and, more
 // importantly, what it is NOT asked to do — is exercised without a Cloudflare account.
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { devNull } from "node:os";
 import path from "node:path";
 import { assertNoRenameFork, bucketOwnershipClaim, deploymentOwnership } from "./worker-config.mjs";
-import { ROOT, localBin, parseWranglerAccount, WRANGLER_CMD, renderAccountCheck, verifyAdminToken } from "./setup-lib.mjs";
+import { ROOT, listAccessTokens, localBin, parseWranglerAccount, WRANGLER_CMD, renderAccountCheck, verifyAdminToken } from "./setup-lib.mjs";
 
 /** Thrown for a condition the user has to resolve; setup.mjs turns it into a clean exit. */
 export class SetupError extends Error {}
@@ -15,7 +16,7 @@ export class SetupError extends Error {}
 // Keep the user's login directory, OS keyring and proxy. Never forward
 // ambient credentials, target overrides, Node preloads or debug settings.
 function wranglerEnv(accountId) {
-  const env = { WRANGLER_LOG_SANITIZE: "true", WRANGLER_WRITE_LOGS: "false" };
+  const env = { WRANGLER_LOG_SANITIZE: "true", WRANGLER_WRITE_LOGS: "false", WRANGLER_SEND_METRICS: "false" };
   for (const key of [
     "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS", "PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR",
@@ -70,6 +71,79 @@ export function deployedUrl(out, script) {
   return urls[0];
 }
 
+// Match Wrangler's proxy handling for the additional proof requests.
+function proofFetch(fetchImpl) {
+  let dispatcher;
+  if (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy) {
+    const require = createRequire(localBin(path.join(ROOT, "worker"), "wrangler/bin/wrangler.js"));
+    const { EnvHttpProxyAgent } = require("undici");
+    dispatcher = new EnvHttpProxyAgent();
+  }
+  return (url, init) => fetchImpl(url, { ...init, redirect: "error", dispatcher });
+}
+
+// The CLI can list memberships but not associate a workers.dev host with one.
+// Use the same Wrangler login for read-only metadata, never a REST credential
+// from another deployment. The token travels only through a private pipe;
+// wranglerEnv also disables the CLI's on-disk copy of console output.
+function wranglerReader(run, accountId, fetchImpl) {
+  const unavailable = (what) => new SetupError(`cannot verify ${what} via Wrangler; use REST setup (--token)`);
+  let token;
+  try {
+    const auth = run(["auth", "token", "--json"], { check: false, quiet: true });
+    if (auth.status === 0) {
+      const login = JSON.parse(auth.stdout);
+      if (login.type === "oauth") token = login.token;
+    }
+  } catch {
+    // Do not propagate JSON parse errors containing credential fragments.
+  }
+  if (typeof token !== "string" || !token) throw unavailable("the current login");
+  return async (pathname) => {
+    try {
+      const res = await fetchImpl(`https://api.cloudflare.com/client/v4/accounts/${accountId}${pathname}`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      if (res.status === 200) {
+        const body = await res.json();
+        if (body?.success !== false && body?.result) return body.result;
+      }
+    } catch {
+      // Neither the auth response nor the API response is safe to print.
+    }
+    throw unavailable(pathname);
+  };
+}
+
+async function proveWranglerRecord({ run, accountId, config, stored, fetchImpl, adoptBucket }) {
+  const get = wranglerReader(run, accountId, fetchImpl);
+  const { subdomain } = await get("/workers/subdomain");
+  const url = stored.WORKER_URL.replace(/\/+$/, "");
+  if (typeof subdomain !== "string" || !/^[a-z0-9-]+$/.test(subdomain)) {
+    throw new SetupError("cannot verify the Wrangler subdomain; use REST setup (--token)");
+  }
+  if (url !== `https://${config.scriptName}.${subdomain}.workers.dev`) {
+    throw new SetupError("recorded Worker URL does not match the selected account's workers.dev subdomain and script");
+  }
+  if (!stored.VAULT_WORKER_OWNED) {
+    // Only send the recorded admin credential after establishing the exact host.
+    if (!stored.ADMIN_TOKEN) throw new SetupError("missing recorded admin credential");
+    try {
+      await listAccessTokens({ workerUrl: url, adminToken: stored.ADMIN_TOKEN, fetchImpl });
+    } catch {
+      throw new SetupError("cannot verify the recorded admin credential at the recorded Worker URL");
+    }
+    if (!adoptBucket) {
+      const settings = await get(`/workers/scripts/${encodeURIComponent(config.scriptName)}/settings`);
+      if (!Array.isArray(settings.bindings)) throw new SetupError("cannot verify Wrangler bindings; use REST setup (--token)");
+      if (!settings.bindings.some((b) => b.type === "r2_bucket" && b.name === "VAULT" && b.bucket_name === config.bucket)) {
+        throw new SetupError("Worker VAULT binding does not match the configured bucket; verify before using --adopt-bucket");
+      }
+    }
+  }
+  return url;
+}
+
 /**
  * Deploys with the wrangler CLI and returns `{url, adminToken, adminTokenKept}` —
  * `adminToken` is always a working credential: the stored one when it still matches the
@@ -119,14 +193,20 @@ export async function deployViaWrangler({
     );
   }
 
-  if (!worker.owned && !adoptWorker) requireAbsentWorker(run, config.scriptName);
+  const checkedFetch = proofFetch(fetchImpl);
+  const recordedUrl = stored.WORKER_URL
+    ? await proveWranglerRecord({ run, accountId, config, stored, fetchImpl: checkedFetch, adoptBucket })
+    : null;
+  const upgraded = recordedUrl && !stored.VAULT_WORKER_OWNED;
+  if (upgraded) storedAdminToken = stored.ADMIN_TOKEN;
+  if (!worker.owned && !upgraded && !adoptWorker) requireAbsentWorker(run, config.scriptName);
 
   // R2 bucket: create-if-missing. wrangler has no "ensure", so an existing bucket comes
   // back as an error that must be told apart from a real failure.
   log(`ensuring R2 bucket "${config.bucket}"...`);
   const bucket = run(["r2", "bucket", "create", config.bucket], { check: false, quiet: true });
   const exists = /already exists|\[code: 10004\]/i.test(bucket.out);
-  if (exists && !adoptBucket && stored.VAULT_BUCKET_OWNED !== bucketClaim) {
+  if (exists && !adoptBucket && !upgraded && stored.VAULT_BUCKET_OWNED !== bucketClaim) {
     throw new SetupError("unclaimed existing bucket; verify its contents before using --adopt-bucket");
   }
   if (bucket.status !== 0 && !exists) {
@@ -137,6 +217,7 @@ export async function deployViaWrangler({
   log("deploying worker...");
   const deployed = run(["deploy"]);
   const url = deployedUrl(deployed.out, config.scriptName);
+  if (recordedUrl && url !== recordedUrl) throw new SetupError("deployment URL differs from the verified Worker");
 
   // A secret can never be read back, so on a redeploy the stored copy is the only way to
   // keep the existing ADMIN_TOKEN. When it is absent or stale, the secret is rotated:
@@ -150,17 +231,18 @@ export async function deployViaWrangler({
   let adminTokenKept = false;
   if (secretExists && storedAdminToken) {
     log("checking the stored admin credential against the deployed secret...");
-    if (await verifyAdminToken({ workerUrl: url, adminToken: storedAdminToken, fetchImpl })) {
+    if (await verifyAdminToken({ workerUrl: url, adminToken: storedAdminToken, fetchImpl: checkedFetch })) {
       adminToken = storedAdminToken;
       adminTokenKept = true;
       log("  still valid, keeping it");
-    } else {
+    } else if (!upgraded) {
       log("  stale — rotating the secret (existing access tokens are unaffected)");
     }
-  } else if (secretExists) {
+  } else if (secretExists && !upgraded) {
     log("no stored admin credential for the existing secret — rotating it");
   }
   if (adminToken === null) {
+    if (upgraded) throw new SetupError("verified admin credential no longer available; refusing to rotate it");
     adminToken = randomHex();
     log("setting the ADMIN_TOKEN secret...");
     run(["secret", "put", "ADMIN_TOKEN"], { input: `${adminToken}\n`, quiet: true });
