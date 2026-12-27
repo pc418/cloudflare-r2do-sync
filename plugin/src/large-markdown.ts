@@ -91,6 +91,8 @@ export interface RenameOutcome {
 
 export interface RenameOptions {
   rules: ScopeRules;
+  maxBlobBytes?: number;
+  pullOnly?: boolean;
   /** Checked before each file; a non-null answer stops the run and names why. */
   shouldStop?: () => string | null;
   /** Called after each successful rename, before the next file is considered. */
@@ -149,7 +151,11 @@ export async function renameLargeMarkdown(
       // Gone or replaced by a folder since it was listed: nothing of ours to convert.
       if (stat === null || stat.type !== "file") continue;
       if (!exceedsLargeMarkdown(stat.size)) continue;
-      if (pathError(target) !== null || !eligible(target)) {
+      if (opts.maxBlobBytes !== undefined && !(Number(stat.size) <= opts.maxBlobBytes)) {
+        fail(`exceeds ${opts.maxBlobBytes} byte limit`);
+        continue;
+      }
+      if (opts.pullOnly || pathError(target) !== null || !eligible(target)) {
         fail("the .txt name would be outside what this device syncs");
         continue;
       }
@@ -163,6 +169,17 @@ export async function renameLargeMarkdown(
       if (clash !== undefined) {
         fail(`"${clash}" already exists with different letter case`);
         continue;
+      }
+      const latest = await fs.stat(path);
+      if (latest?.type !== "file" || latest.size !== stat.size) {
+        fail(`file "${path}" changed on disk mid-sync`);
+        continue;
+      }
+      const changed = opts.shouldStop?.() ?? null;
+      if (changed !== null) {
+        outcome.stopped = changed;
+        outcome.notAttempted = queue.slice(i);
+        break;
       }
       await fs.rename(path, target);
       outcome.renamed.push({ from: path, to: target });

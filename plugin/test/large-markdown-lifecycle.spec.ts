@@ -470,6 +470,21 @@ describe("the load's sweep", () => {
 });
 
 describe("vault events", () => {
+  it.each([{ maxBlobMB: 1 }, { syncMode: "pull-only" as const }])(
+    "keeps the published path when its replacement cannot be uploaded: %j", async (settings) => {
+      const { plugin, app, vault, server } = await syncedDevice({ "grow.md": bytesOf(10, "g") }, settings);
+      await plugin.onload();
+      layoutReady(app);
+      await elapse();
+      edit(app, vault, "grow.md", bytesOf(OVER, "grown"));
+      await elapse();
+      await plugin.renameLargeMarkdownNow();
+      await plugin.syncNow();
+      expect(vault.renames).toEqual([]);
+      expect(server.commits).toEqual([]);
+      expect(headCalls(server)).toBeGreaterThan(0);
+    }
+  );
   it("renames a note that grows past the limit, then syncs it through the ordinary gates", async () => {
     const { plugin, app, vault, server } = await syncedDevice({ "grow.md": bytesOf(10, "g") });
     await plugin.onload();

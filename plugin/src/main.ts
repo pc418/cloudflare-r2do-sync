@@ -2008,6 +2008,10 @@ export default class LogSyncPlugin extends Plugin {
       paths,
       obsidianRenameFs(this.app, this.#ownRenames),
       {
+        // The Worker caps the stored body at 100 MiB, including the GCM tag.
+        maxBlobBytes: Math.min(Math.round(this.settings.maxBlobMB * 1024 * 1024),
+          100 * 1024 * 1024 - (this.encryptionEnabled ? 16 : 0)),
+        pullOnly: this.settings.syncMode === "pull-only",
         rules: {
           excludes: parseGlobs(this.settings.excludes),
           onlyPaths: parseGlobs(this.settings.onlyPaths),
