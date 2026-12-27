@@ -68,6 +68,10 @@ export function entryFromError(e: unknown, at: number): SyncLogEntry {
 function detailOf(result: SyncResult): string {
   switch (result.status) {
     case "committed":
+      // A rename or a deletion changes the snapshot without uploading a single blob.
+      return result.pushedChanges.length > 0
+        ? `${result.head} · ^ ${headline(result.pushedChanges)}`
+        : result.head;
     case "pulled":
       return result.head;
     case "halted":
