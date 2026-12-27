@@ -997,4 +997,18 @@ describe("vault policy ownership", () => {
     expect(server.settingsPuts).toHaveLength(1);
     expect(server.settingsPuts[0]).toMatchObject({ plain: { historyLimit: 11 } });
   });
+
+  it("holds manual and automatic passes while a transition cannot be verified", async () => {
+    const r = await interrupted("rekey");
+    r.data.settings.syncOnStartup = true;
+    requestUrlMock.impl = async () => { throw new Error("offline"); };
+    const { plugin, app } = await boot(r.data);
+    serve(r.server);
+    app.workspace.fireLayoutReady();
+    await plugin.syncNow();
+    await flush();
+    expect(r.server.requests).toEqual([]);
+    expect(Notice.shown).toContain("Syncing is paused until the encryption change is finished. Open the R2DO Sync settings to go on.");
+    plugin.onunload();
+  });
 });

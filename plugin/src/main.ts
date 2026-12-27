@@ -832,7 +832,7 @@ export default class LogSyncPlugin extends Plugin {
   }
 
   #resumeWork(): void {
-    if (!this.#layoutReady || this.#unloaded || this.#needsConsent()) return;
+    if (!this.#layoutReady || this.#unloaded || this.#pendingEncryptionTransition || this.#needsConsent()) return;
     if (this.#cooldownOwed) this.#armOwedPass();
     else if (this.#eventOwed) {
       if (this.automaticSyncPaused) this.#oweAfterCooldown();
@@ -1231,7 +1231,7 @@ export default class LogSyncPlugin extends Plugin {
   async #autoSync(): Promise<void> {
     // The periodic timer and the mobile resume are registered during `onload`, so they can
     // fire before layout-ready too; the startup pass above is what runs once it arrives.
-    if (!this.#layoutReady) return;
+    if (!this.#layoutReady || this.#pendingEncryptionTransition) return;
     // Startup, timer and resume all arrive here; a recovery cooldown answers all of them.
     if (this.automaticSyncPaused) {
       this.#oweAfterCooldown();
@@ -1890,8 +1890,14 @@ export default class LogSyncPlugin extends Plugin {
     if (this.#auditOwed || this.#eventOwed || this.#cooldownOwed) {
       engine.markDirty([], { fullScan: true });
     }
+    // This boundary is crossed again on every retry, including one already
+    // waiting in backoff when a migration records its intent.
+    const checkTransition = (opts?: SyncPassOptions) => {
+      if (this.#migrationPaused(isManualSync(opts))) throw new AutomaticSyncBlockedError();
+    };
     const marked = {
       sync: async (opts?: SyncPassOptions): Promise<SyncResult> => {
+        checkTransition(opts);
         // A manual pass runs through a cooldown, and settling ends it (`finishPass`).
         if (diagnostics?.blocksAutomatic && !isManualSync(opts)) {
           throw new AutomaticSyncBlockedError("automatic sync is paused");
@@ -1914,6 +1920,7 @@ export default class LogSyncPlugin extends Plugin {
           // The engine takes its journal as it starts: refusals up to here are in this pass.
           const covers = this.#cooldownRefused;
           const version = this.#journalVersion;
+          checkTransition(opts);
           const result = await engine.sync(opts);
           await this.#largeMarkdownInPass(generation, result);
           if (token !== null) await diagnostics?.finishPass(token, { result });
@@ -2096,7 +2103,14 @@ export default class LogSyncPlugin extends Plugin {
     if (!this.hasSyncedSnapshot) this.settings.firstPassPending = true;
   }
 
+  #migrationPaused(manual: boolean): boolean {
+    if (!this.#pendingEncryptionTransition) return false;
+    if (manual) new Notice("Syncing is paused until the encryption change is finished. Open the R2DO Sync settings to go on.", 10_000);
+    return true;
+  }
+
   async #prepareFirstPass(mayPullOnly = false): Promise<FirstSyncConsent> {
+    if (this.#migrationPaused(true)) return { proceed: false, pullOnly: false };
     const identity = this.#identity;
     this.#interactive++;
     try {
@@ -2112,6 +2126,7 @@ export default class LogSyncPlugin extends Plugin {
   }
 
   async syncNow(opts: { fromRewrite?: boolean } = {}): Promise<void> {
+    if (this.#migrationPaused(true)) return;
     if (!this.#scheduler) {
       new Notice("R2DO Sync: set the server URL and access token in settings first");
       return;
@@ -2672,7 +2687,7 @@ export default class LogSyncPlugin extends Plugin {
         } The snapshot this replaces stays in history.`,
       phrase: "PULL REMOTE",
       onConfirm: async () => {
-        if (this.#connectionStopped(identity) || engine !== this.#engine) return;
+        if (this.#connectionStopped(identity) || engine !== this.#engine || this.#migrationPaused(true)) return;
         const notice = new Notice("R2DO Sync: pulling the remote over this vault…", 0);
         this.#interactive++;
         try {
@@ -2732,7 +2747,7 @@ export default class LogSyncPlugin extends Plugin {
         "files are not touched.",
       phrase: "PUSH LOCAL",
       onConfirm: async () => {
-        if (this.#connectionStopped(identity) || engine !== this.#engine) return;
+        if (this.#connectionStopped(identity) || engine !== this.#engine || this.#migrationPaused(true)) return;
         this.#phase = "syncing";
         this.#renderStatus();
         // Unconditional, like the one `forcePull` raises and for the same reason: this is the
@@ -2807,7 +2822,7 @@ export default class LogSyncPlugin extends Plugin {
       ],
       phrase: "REBUILD HISTORY",
       onConfirm: async () => {
-        if (this.#connectionStopped(identity) || engine !== this.#engine) return;
+        if (this.#connectionStopped(identity) || engine !== this.#engine || this.#migrationPaused(true)) return;
         this.#phase = "syncing";
         this.#renderStatus();
         // Same rule as the two forced directions: the answer to a typed confirmation is never
