@@ -90,6 +90,11 @@ describe("SyncApi", () => {
     });
   });
 
+  it.each([{ head: "01OLD" }, {}, { head: 1 }, null])("refuses an unrelated commit receipt %j", async (body) => {
+    const { client } = fakeHttp(() => ({ status: 200, body }));
+    await expect(api(client).commit({ id: "01NEW" } as never, "01OLD")).rejects.toThrow();
+  });
+
   it("commit returns the new head on success", async () => {
     const { client } = fakeHttp(() => ({ status: 200, body: { head: "01NEW" } }));
     const head = await api(client).commit({ id: "01NEW" } as never, null);

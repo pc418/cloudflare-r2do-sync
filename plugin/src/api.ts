@@ -288,7 +288,12 @@ export class SyncApi {
     for (let attempt = 1; ; attempt++) {
       try {
         const res = await this.#request("/api/commit", { method: "POST", body });
-        return ((await res.json()) as { head: string }).head;
+        const receipt = await res.json();
+        if (typeof receipt !== "object" || receipt === null || !("head" in receipt) ||
+            typeof receipt.head !== "string" || receipt.head !== manifest.id) {
+          throw new Error("commit: head !== manifest.id");
+        }
+        return receipt.head;
       } catch (e) {
         if (!(e instanceof GcBusyError) || attempt >= GC_BUSY_ATTEMPTS) throw e;
         await this.#sleep(GC_BUSY_DELAY_MS);

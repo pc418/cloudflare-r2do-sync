@@ -170,7 +170,6 @@ interface ServerControl {
 function steadyServer(app: LifecycleApp, startHead: string): ServerControl {
   const control: ServerControl = { hold: null, onHead: null, headStatus: 200, commitHold: null };
   let head = startHead;
-  let commits = 0;
   const own = `${SERVER}/`;
   requestUrlMock.impl = async (req) => {
     const url = (req as { url: string }).url;
@@ -189,7 +188,7 @@ function steadyServer(app: LifecycleApp, startHead: string): ServerControl {
     if (url.endsWith("/api/blobs/check")) return { status: 200, text: "", json: { missing: [] } };
     if (url.endsWith("/api/commit")) {
       if (control.commitHold !== null) await control.commitHold;
-      head = `01NEXT${++commits}`;
+      head = (JSON.parse((req as { body: string }).body) as { manifest: { id: string } }).manifest.id;
       return { status: 200, text: "", json: { head } };
     }
     throw new Error(`unexpected request: ${url}`);

@@ -136,7 +136,7 @@ function okServer(head: string | null = "01HEAD"): void {
     }
     if (url.endsWith("/api/blobs/check")) return { status: 200, text: "{}", json: { missing: [] } };
     if (url.endsWith("/api/commit")) {
-      head = "01NEWHEAD";
+      head = (JSON.parse((req as { body: string }).body) as { manifest: { id: string } }).manifest.id;
       return { status: 200, text: JSON.stringify({ head }), json: { head } };
     }
     return { status: 200, text: "{}", json: {} };
@@ -1119,7 +1119,7 @@ describe("the silent level", () => {
         fireSettingsPush = null;
         return { status: 200, text: '{"head":"01HEAD"}', json: { head: "01HEAD" } };
       }
-      if (url.endsWith("/api/commit")) return { status: 200, text: "{}", json: { head: "01NEWHEAD" } };
+      if (url.endsWith("/api/commit")) return { status: 200, text: "{}", json: { head: (JSON.parse((req as { body: string }).body) as { manifest: { id: string } }).manifest.id } };
       return { status: 200, text: "{}", json: {} };
     };
     await plugin.onload();
@@ -1163,16 +1163,17 @@ describe("the silent level", () => {
     await plugin.syncNow();
     await flush();
 
-    // "01NEWHEAD" abbreviated from the random end and lower-cased, which is what
-    // `shortSnapshot` does for every id on screen.
-    expect(Notice.shown.some((n) => /head at newhead/.test(n))).toBe(true);
+    const head = (lastSave(plugin).state as { lastSyncedHead: string }).lastSyncedHead;
+    expect(head).not.toBe("01HEAD");
+    const label = `head at ${head.slice(-7).toLowerCase()}`;
+    expect(Notice.shown.some((n) => n.includes(label))).toBe(true);
 
     // The second pass commits nothing, and still says which snapshot it is up to date with —
     // the case the verbose list cannot cover, since there is no new snapshot to name.
     Notice.shown.length = 0;
     await plugin.syncNow();
     await flush();
-    expect(Notice.shown.some((n) => /up to date/.test(n) && /head at newhead/.test(n))).toBe(true);
+    expect(Notice.shown.some((n) => /up to date/.test(n) && n.includes(label))).toBe(true);
   });
 
   it("puts the snapshot on a pass that STOPPED, which is where it is asked hardest", async () => {
@@ -1273,7 +1274,7 @@ describe("the silent level", () => {
       if (url.endsWith("/api/settings")) {
         return { status: 404, text: "{}", json: { error: { code: "not_found", message: "none" } } };
       }
-      if (url.endsWith("/api/commit")) return { status: 200, text: "{}", json: { head: "01NEWHEAD" } };
+      if (url.endsWith("/api/commit")) return { status: 200, text: "{}", json: { head: (JSON.parse((req as { body: string }).body) as { manifest: { id: string } }).manifest.id } };
       return { status: 200, text: "{}", json: {} };
     };
     await plugin.onload();
@@ -2139,7 +2140,6 @@ describe("startup readiness gate", () => {
    */
   function steadyServer(): void {
     let head = "01HEAD";
-    let commits = 0;
     requestUrlMock.impl = async (req) => {
       const url = (req as { url: string }).url;
       if (url.endsWith("/api/head")) return { status: 200, text: "", json: { head } };
@@ -2148,7 +2148,7 @@ describe("startup readiness gate", () => {
       }
       if (url.endsWith("/api/blobs/check")) return { status: 200, text: "", json: { missing: [] } };
       if (url.endsWith("/api/commit")) {
-        head = `01NEXT${++commits}`;
+        head = (JSON.parse((req as { body: string }).body) as { manifest: { id: string } }).manifest.id;
         return { status: 200, text: "", json: { head } };
       }
       throw new Error(`unexpected request in a steady-state test: ${url}`);
@@ -2331,12 +2331,12 @@ describe("startup readiness gate", () => {
     expect(headCalls()).toBe(0);
 
     layoutReady(app);
-    await elapse(DEBOUNCE_MS);
+    await awaitRecordedPasses(plugin, 1);
     expect(headCalls()).toBe(1);
 
     // Once ready, the timer is an ordinary trigger again.
     tick!.fn();
-    await elapse(DEBOUNCE_MS);
+    await awaitRecordedPasses(plugin, 2);
     expect(headCalls()).toBe(2);
   });
 
