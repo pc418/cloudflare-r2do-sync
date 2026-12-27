@@ -531,3 +531,9 @@ describe("makeFolderScopeFilter", () => {
     expect(rules()("bad\\folder")).toBe(false);
   });
 });
+
+it.each(["\u2028", "\u2029"])("matches a recursive exclusion across a legal separator %j", separator => {
+  const path = `Archive/a${separator}b/note.md`;
+  expect(pathError(path)).toBeNull();
+  expect(makeExcluder(["Archive/**"])(path)).toBe(true);
+});

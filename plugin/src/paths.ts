@@ -323,7 +323,7 @@ export function globToRegExp(glob: string): RegExp {
       out += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
     }
   }
-  return new RegExp(`^${out}$`);
+  return new RegExp(`^${out}$`, "s");
 }
 
 export function makeExcluder(globs: string[]): (path: string) => boolean {
