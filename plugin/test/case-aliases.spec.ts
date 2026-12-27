@@ -299,4 +299,27 @@ describe("case aliases", () => {
       expect(peer.files.size).toBe(2);
     }
   });
+
+  it.each(["local", "peer"])("carries an oversized alias after a %s edit", async (writer) => {
+    await pair();
+    const large = "z".repeat(1025);
+    if (writer === "local") disk.set(local, large);
+    else await server.seedRemoteCommit({ [remote]: large });
+    const parent = headFiles()[remote];
+    const preview = await engine.preview();
+    const summary = await engine.forcePushSummary();
+    const pass = await engine.sync();
+    expect(headFiles()[remote]).toEqual(parent);
+    expect(preview.push).toEqual([]);
+    if (writer === "local") expect(summary).toMatchObject({ carried: 1, drop: [] });
+    expect(pass.pushedChanges).toEqual([]);
+    expect(disk.text(local)).toBe(large);
+    expect(store.state?.aliases).toEqual({});
+    expect(await engine.forcePushSummary()).toMatchObject({ carried: 1, drop: [] });
+    await server.seedRemoteCommit({ [remote]: writer === "local" ? "abc" : large, "peer.md": "edit" });
+    const head = server.head;
+    expect((await device().sync()).conflicts).toEqual([]);
+    expect(server.head).toBe(head);
+    expect(disk.text(local)).toBe(large);
+  });
 });

@@ -690,6 +690,8 @@ interface CasePaths {
   materialising: boolean;
   onDisk: Map<string, string[]>;
   inSnapshot: Map<string, string[]>;
+  /** Skipped disk paths and the corresponding snapshot destinations to leave alone. */
+  skippedPaths: Set<string>;
   /** Active pairs for publication. */
   aliases: Aliases;
   /** Also address the old local file when planning a remote deletion. */
@@ -1220,7 +1222,7 @@ export class SyncEngine {
             ours,
             collisionResolution.files,
             remote.device,
-            untouchable(local.skipped),
+            paths.skippedPaths,
             local.occupiedPaths
           );
           pushOnlyConflictFiles = planned.files;
@@ -1240,7 +1242,7 @@ export class SyncEngine {
             baseFiles,
             ours,
             collisionResolution.files,
-            untouchable(local.skipped),
+            paths.skippedPaths,
             paths.planAliases
           );
 
@@ -1321,8 +1323,8 @@ export class SyncEngine {
       if (checkpoint) await checkpoint("scan");
       const local = await buildSnapshot();
       const { files, skipped, inventory } = local;
-      const skippedPaths = untouchable(skipped);
-      let carried = this.#carry(baseFiles, skippedPaths);
+      let paths = this.#casePaths(baseFiles, local, previous);
+      let carried = this.#carry(baseFiles, paths.skippedPaths);
       // Older caches could record local mtimes and line counts on a content match.
       // Refresh once if reusing that snapshot or carrying its unscanned entries.
       if (
@@ -1334,9 +1336,10 @@ export class SyncEngine {
         const mismatch = this.#modeError(parent, serverHead);
         if (mismatch !== null) return this.#halt(mismatch, outcome);
         baseFiles = await this.#remoteFiles(parent);
-        carried = this.#carry(baseFiles, skippedPaths);
+        paths = this.#casePaths(baseFiles, local, previous);
+        carried = this.#carry(baseFiles, paths.skippedPaths);
       }
-      const { aliases } = this.#casePaths(baseFiles, local, previous);
+      const { aliases } = paths;
       // Keep pairs first seen after the writes across a rescan or lost CAS too.
       Object.assign(baseAliases, aliases);
       const freshLines = toRemote(local.lines, aliases);
@@ -1520,9 +1523,9 @@ export class SyncEngine {
     // A migration never merges or chooses sides. The source-mode vault must first be a
     // faithful view of the head; excluded remote-only paths are carried into this check.
     const local = await this.#buildSnapshot();
-    const { aliases } = this.#casePaths(sourceFiles, local, state);
+    const { aliases, skippedPaths } = this.#casePaths(sourceFiles, local, state);
     const converged = mergePathMaps(
-      this.#carry(sourceFiles, untouchable(local.skipped)),
+      this.#carry(sourceFiles, skippedPaths),
       toRemote(local.files, aliases)
     );
     if (!sameFiles(converged, sourceFiles)) {
@@ -1756,6 +1759,7 @@ export class SyncEngine {
   ): CasePaths {
     const aliases = pathMap<string>();
     const renames = pathMap<string>();
+    const skippedPaths = untouchable(local.skipped);
     const onDisk = groupPaths(local.occupiedPaths);
     const inSnapshot = groupPaths(Object.keys(remote).sort());
     const before = remote === base.files ? inSnapshot : groupPaths(Object.keys(base.files));
@@ -1764,6 +1768,12 @@ export class SyncEngine {
       if (group.length !== 1 || diskGroup?.length !== 1) continue;
       const path = group[0];
       const disk = diskGroup[0];
+      // A skipped file is not a deletion. Even after dropping a pair, a unique
+      // skipped destination must protect the parent on subsequent scans too.
+      if (skippedPaths.has(disk)) {
+        skippedPaths.add(path);
+        continue;
+      }
       const ours = local.files[disk];
       if (path === disk || !ours || this.#notScanned(path) || this.#notScanned(disk)) continue;
 
@@ -1798,7 +1808,7 @@ export class SyncEngine {
         planAliases[path] = disk;
       }
     }
-    return { base, materialising, aliases, planAliases, renames, onDisk, inSnapshot };
+    return { base, materialising, aliases, planAliases, renames, onDisk, inSnapshot, skippedPaths };
   }
 
   /**
@@ -1856,7 +1866,9 @@ export class SyncEngine {
 
     for (const [fold, group] of paths.inSnapshot) {
       if (paths.renames[group[0]]) continue;
-      if (paths.aliases[group[0]]) {
+      if (paths.aliases[group[0]] || (
+        !paths.materialising && group.length === 1 && paths.skippedPaths.has(group[0])
+      )) {
         files[group[0]] = remote[group[0]];
         continue;
       }
@@ -2120,7 +2132,7 @@ export class SyncEngine {
     const paths = this.#casePaths(parent, local, state);
     const ours = toRemote(local.files, paths.planAliases);
     const finalFiles = mergePathMaps(
-      this.#carry(parent, untouchable(local.skipped)),
+      this.#carry(parent, paths.skippedPaths),
       toRemote(local.files, paths.aliases)
     );
     if (remoteFiles !== null && remoteDevice !== null) {
@@ -2131,7 +2143,7 @@ export class SyncEngine {
 
     if (
       keyMigrationPending &&
-      Object.keys(this.#carry(state.files, untouchable(local.skipped))).length > 0
+      Object.keys(this.#carry(state.files, paths.skippedPaths)).length > 0
     ) {
       return {
         head: serverHead,
@@ -2147,7 +2159,7 @@ export class SyncEngine {
     if (this.#mode === "push-only") {
       if (remoteFiles !== null && remoteDevice !== null) {
         const planned = this.#planPushOnly(
-          state.files, ours, remoteFiles, remoteDevice, untouchable(local.skipped), local.occupiedPaths
+          state.files, ours, remoteFiles, remoteDevice, paths.skippedPaths, local.occupiedPaths
         );
         Object.assign(finalFiles, planned.files);
       }
@@ -2162,7 +2174,7 @@ export class SyncEngine {
     }
 
     const plan = this.#planRemote(
-      state.files, ours, remoteFiles ?? parent, untouchable(local.skipped), paths.planAliases
+      state.files, ours, remoteFiles ?? parent, paths.skippedPaths, paths.planAliases
     );
     const pull: PreviewAction[] = [];
     for (const a of plan) {
@@ -3220,10 +3232,10 @@ export class SyncEngine {
     const mismatch = this.#modeError(manifest, head);
     if (mismatch !== null) throw new Error(mismatch);
     const remote = await this.#remoteFiles(manifest);
-    const carried = this.#carry(remote, untouchable(local.skipped));
-    summary.carried = Object.keys(carried).length;
     const base: CaseBase = this.#state ?? (await this.#store.load()) ?? { files: pathMap<FileEntry>() };
-    const { aliases } = this.#casePaths(remote, local, base);
+    const { aliases, skippedPaths } = this.#casePaths(remote, local, base);
+    const carried = this.#carry(remote, skippedPaths);
+    summary.carried = Object.keys(carried).length;
     const published = toRemote(local.files, aliases);
     summary.drop = Object.keys(remote)
       .filter((path) => !Object.hasOwn(carried, path) && !Object.hasOwn(published, path))
