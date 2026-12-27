@@ -2131,10 +2131,21 @@ export class SyncEngine {
       });
     }
 
-    // A completed sibling can remove the *other* candidate for a hash.
-    // Don't reinterpret an outstanding ordinary download as a unique move
-    // merely because the first half of the plan has already landed.
-    const outstanding = new Map(pending.filter(intent => !intent.applied).map(intent => [intent.path, intent]));
+    // An outstanding download alone says nothing about ambiguity: the
+    // user can move or edit its source while the download is in flight.
+    // Only a sibling already folded into the base can have hidden another
+    // source (old hash) or destination (new hash) from this comparison.
+    const changedHashes = new Set<string>();
+    const outstanding = new Map<string, PullIntent>();
+    for (const intent of pending) {
+      const before = state.files[intent.path];
+      const after = base[intent.path];
+      if (!sameEntry(before, after)) {
+        if (before) changedHashes.add(before.h);
+        if (after) changedHashes.add(after.h);
+      }
+      if (!intent.applied) outstanding.set(intent.path, intent);
+    }
     const here = movePairs(base, ours, state.files, true);
     const there = movePairs(base, theirs, state.files);
     for (const [dest, from] of here) {
@@ -2146,7 +2157,8 @@ export class SyncEngine {
       // paths under the ordinary edit-vs-delete rule in that case.
       if (source.theirs.size > this.#maxBlobBytes) continue;
       const prior = outstanding.get(from);
-      if (prior?.disk === source.diskPath && prior.remote?.h === source.theirs.h) continue;
+      if (prior?.disk === source.diskPath && prior.remote?.h === source.theirs.h &&
+          changedHashes.has(source.base!.h)) continue;
       // Our old name stays absent; the remote version of that name is
       // absorbed only when the replacement at our new name lands.
       source.plan = "none";
@@ -2160,7 +2172,8 @@ export class SyncEngine {
       if (!source || !target || !source.ours || target.ours) continue;
       if (!sameEntry(source.ours, source.base)) {
         const prior = outstanding.get(dest);
-        if (prior && !prior.movedFrom && prior.remote?.h === target.theirs?.h) continue;
+        if (prior && !prior.movedFrom && prior.remote?.h === target.theirs?.h &&
+            changedHashes.has(source.base!.h)) continue;
         target.source = { path: from, disk: source.diskPath, entry: source.ours };
       }
       source.plan = "delete-local";

@@ -252,3 +252,23 @@ it.each(["existing destination", "second source"])("does not infer a move across
   }
   expect(preview.pull).toEqual([{ path: dest, action: "write" }]);
 });
+
+it.each(["rename", "edit"])("recognizes a unique %s after an ordinary download was planned", async kind => {
+  await seed();
+  if (kind === "rename") peer.set("a.md", "edited");
+  else peer.rename("a.md", "b.md");
+  await other.sync();
+  api.beforeGetBlob = () => {
+    api.beforeGetBlob = null;
+    if (kind === "rename") disk.rename("a.md", "b.md");
+    else throw new Error("offline");
+  };
+  if (kind === "edit") {
+    await expect(device().sync()).rejects.toThrow("offline");
+    disk.set("a.md", "edited");
+  }
+  await device().sync();
+  await other.sync();
+  expect(names()).toEqual(["b.md"]);
+  for (const vault of [disk, peer]) expect(vault.text("b.md")).toBe("edited");
+});
