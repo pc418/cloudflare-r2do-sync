@@ -560,7 +560,7 @@ const ENCRYPTION_CHANGE_KEPT =
 const ENCRYPTION_RESUME_UNVERIFIED =
   "R2DO Sync could not confirm that the interrupted encryption change finished: the remote " +
   "snapshot does not prove it was written by this change. This device keeps its current key " +
-  "and the pending change, and checks again the next time R2DO Sync starts. If the vault was " +
+  "and the pending change, and checks again when you run \"Sync now\". If the vault was " +
   "changed from another device, apply a setup link from that device instead.";
 const FORCE_PULL_BLOCK =
   "The remote is being pulled over this vault. Wait for it to finish, then resolve this " +
