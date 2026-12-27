@@ -2611,7 +2611,7 @@ describe("vault identity and first-pass policy", () => {
     await plugin.onload();
     const pass = plugin.syncNow();
     await untilModal();
-    expect(lastModal().opts?.body).toEqual(expect.arrayContaining([expect.stringMatching(/push-only/i)]));
+    expect(lastModal().opts?.body).toEqual(expect.arrayContaining([expect.stringMatching(/only uploads/)]));
     rev++;
     answerConfirm(true);
     await vi.waitFor(() => expect(Modal.shown).toHaveLength(2));

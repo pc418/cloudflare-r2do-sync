@@ -383,16 +383,66 @@ export function needsFirstSyncConsent(opts: {
  * the disclaimer is actually in the dialog the user has to answer, rather than only in the
  * panel they may never look at.
  */
-export function firstSyncConsentBody(mode: EncryptionMode, server = ""): readonly string[] {
+export function firstSyncConsentBody(
+  mode: EncryptionMode,
+  server = "",
+  policy: FirstPassPolicy = DEFAULT_SETTINGS
+): readonly string[] {
   return [
-    "This device has not synced with the vault yet, so the first pass reconciles two " +
-      "collections of real files: everything the remote holds is merged into this vault, and " +
-      "everything here is published. Notes that cannot be merged are kept on both sides, but " +
-      "a copy of this vault is the only thing that makes a bad first pass fully undoable. " +
-      "Make one now if you have not.",
+    firstPassParagraph(policy),
+    ...scopeParagraph(policy),
     ...destinationParagraph(server),
     dataResponsibility(mode),
   ];
+}
+
+/** The settings that decide what a first pass does to the files on each side. */
+type FirstPassPolicy = Pick<
+  Settings,
+  "syncMode" | "conflictMode" | "onlyPaths" | "excludes" | "syncConfigDir"
+>;
+
+function firstPassParagraph({ syncMode, conflictMode }: FirstPassPolicy): string {
+  if (syncMode === "push-only") {
+    // The conflict setting has no say here: uploading always keeps the remote's version.
+    return (
+      "This device only uploads. The first pass publishes everything here and writes nothing " +
+      "into this vault. Where the remote holds a different version of a file, that version is " +
+      "kept in the vault's snapshot beside yours."
+    );
+  }
+  const direction =
+    syncMode === "pull-only"
+      ? "This device only downloads. The first pass writes everything the remote holds into " +
+        "this vault and publishes nothing from here."
+      : "This device has not synced with the vault yet, so the first pass reconciles two " +
+        "collections of real files: everything the remote holds is merged into this vault, and " +
+        "everything here is published.";
+  const undo =
+    "copy of this vault is the only thing that makes a bad first pass fully undoable. Make one " +
+    "now if you have not.";
+  if (conflictMode !== "keep-both") {
+    return (
+      `${direction} This vault is set to keep the ${conflictMode} version when a note cannot be ` +
+      `merged, and the other version is overwritten. A ${undo}`
+    );
+  }
+  const kept = syncMode === "pull-only" ? "in both versions" : "on both sides";
+  return `${direction} Notes that cannot be merged are kept ${kept}, but a ${undo}`;
+}
+
+/** What the first pass covers, where that is not what a new device starts with. */
+function scopeParagraph({ onlyPaths, excludes, syncConfigDir }: FirstPassPolicy): string[] {
+  const only = parseGlobs(onlyPaths).join(", ");
+  const out = parseGlobs(excludes).join(", ");
+  const sentences = [
+    ...(only === "" ? [] : [`Only these paths sync: ${only}.`]),
+    ...(out === "" || out === parseGlobs(DEFAULT_SETTINGS.excludes).join(", ")
+      ? []
+      : [`These paths are left out: ${out}.`]),
+    ...(syncConfigDir ? ["The Obsidian configuration folder syncs too."] : []),
+  ];
+  return sentences.length === 0 ? [] : [sentences.join(" ")];
 }
 
 /**
@@ -1957,7 +2007,11 @@ export default class LogSyncPlugin extends Plugin {
             title: pullOnly ? "Download the vault to this device?" : "Back up this vault before the first sync",
             body: pullOnly
               ? emptyVaultConsentBody(this.settings.encryptionMode, serverOrigin(this.settings.serverUrl))
-              : this.#firstPassBody(),
+              : firstSyncConsentBody(
+                  this.settings.encryptionMode,
+                  serverOrigin(this.settings.serverUrl),
+                  this.settings
+                ),
             confirmText: pullOnly ? "Download the vault" : "I have a backup — sync",
             cancelText: "Not yet",
             onConfirm: () => resolve(true),
@@ -1981,29 +2035,6 @@ export default class LogSyncPlugin extends Plugin {
     } finally {
       if (identity === this.#identity) this.#firstSyncModalOpen = false;
     }
-  }
-
-  #firstPassBody(): readonly string[] {
-    const { syncMode, conflictMode, encryptionMode, serverUrl } = this.settings;
-    const body = firstSyncConsentBody(encryptionMode, serverOrigin(serverUrl));
-    const { onlyPaths, excludes, syncConfigDir } = this.settings;
-    const scope = [
-      ...(onlyPaths.trim() ? [`Only sync matching paths: ${onlyPaths}`] : []),
-      ...(excludes.trim() ? [`Exclude globs: ${excludes}`] : []),
-      ...(syncConfigDir ? ["Sync Obsidian configuration directory"] : []),
-    ];
-    if (syncMode === "two-way" && conflictMode === "keep-both") return [...body, ...scope];
-    const direction = {
-      "two-way": "Two-way merges both sides.",
-      "pull-only": "Pull-only never commits.",
-      "push-only": "Push-only never writes local files and preserves remote conflicts in the snapshot.",
-    }[syncMode];
-    const conflicts = {
-      "keep-both": "Keep both (recommended)",
-      newest: "Newest wins — overwrite",
-      largest: "Largest wins — overwrite",
-    }[conflictMode];
-    return [direction, ...(syncMode === "push-only" ? [] : [conflicts]), ...scope, ...body.slice(1)];
   }
 
   async #acknowledge(identity: number): Promise<void> {

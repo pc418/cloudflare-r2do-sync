@@ -529,3 +529,74 @@ describe("settings fields staged for an earlier connection", () => {
     expect(plugin.settings).toMatchObject({ excludes: "from-another-device/**", onlyPaths: "shared/**" });
   });
 });
+
+describe("the first-sync question", () => {
+  const RECONCILES =
+    "This device has not synced with the vault yet, so the first pass reconciles two collections " +
+    "of real files: everything the remote holds is merged into this vault, and everything here " +
+    "is published.";
+  const DOWNLOADS =
+    "This device only downloads. The first pass writes everything the remote holds into this " +
+    "vault and publishes nothing from here.";
+  const COPY =
+    "opy of this vault is the only thing that makes a bad first pass fully undoable. Make one now " +
+    "if you have not.";
+  const overwrites = (mode: string) =>
+    `This vault is set to keep the ${mode} version when a note cannot be merged, and the other ` +
+    `version is overwritten. A c${COPY}`;
+  const UPLOADS =
+    "This device only uploads. The first pass publishes everything here and writes nothing into " +
+    "this vault. Where the remote holds a different version of a file, that version is kept in " +
+    "the vault's snapshot beside yours.";
+
+  /** The paragraphs of the question, as the window shows them. */
+  async function asked(settings: Partial<Settings>): Promise<string[]> {
+    const plugin = await boot({ firstSyncAcknowledged: false, syncSettings: false, ...settings });
+    const pass = plugin.syncNow();
+    await until(() => Modal.shown.length > 0, "the first-sync question");
+    const modal = Modal.shown[0];
+    const { headings, paragraphs, rows } = bodyOf(modal).log;
+    expect(headings).toEqual(["Back up this vault before the first sync"]);
+    expect(rows.flatMap((r) => r.buttons).map((b) => b.text)).toEqual(["I have a backup — sync", "Not yet"]);
+    const shown = [...paragraphs];
+    modal.close();
+    await pass;
+    expect(shown.at(-2)).toBe(`This first sync is with the server at ${FIRST}.`);
+    expect(shown.at(-1)).toContain("Keeping your own backups is yours to do");
+    return shown.slice(0, -2);
+  }
+
+  it.each<[string, Partial<Settings>, string]>([
+    ["two-way", {}, `${RECONCILES} Notes that cannot be merged are kept on both sides, but a c${COPY}`],
+    ["two-way, newest", { conflictMode: "newest" }, `${RECONCILES} ${overwrites("newest")}`],
+    ["two-way, largest", { conflictMode: "largest" }, `${RECONCILES} ${overwrites("largest")}`],
+    [
+      "pull-only",
+      { syncMode: "pull-only" },
+      `${DOWNLOADS} Notes that cannot be merged are kept in both versions, but a c${COPY}`,
+    ],
+    ["pull-only, newest", { syncMode: "pull-only", conflictMode: "newest" }, `${DOWNLOADS} ${overwrites("newest")}`],
+    ["push-only", { syncMode: "push-only" }, UPLOADS],
+    ["push-only, largest", { syncMode: "push-only", conflictMode: "largest" }, UPLOADS],
+  ])("describes what the pass will do: %s", async (_name, settings, paragraph) => {
+    expect(await asked(settings)).toEqual([paragraph]);
+  });
+
+  it.each<[string, Partial<Settings>, string[]]>([
+    ["an allow-list", { onlyPaths: "notes/**\n\nwork/**\n" }, ["Only these paths sync: notes/**, work/**."]],
+    ["excludes", { excludes: ".trash/**\nprivate/**" }, ["These paths are left out: .trash/**, private/**."]],
+    ["the configuration folder", { syncConfigDir: true }, ["The Obsidian configuration folder syncs too."]],
+    [
+      "all three",
+      { onlyPaths: "notes/**", excludes: "private/**", syncConfigDir: true },
+      [
+        "Only these paths sync: notes/**. These paths are left out: private/**. The Obsidian " +
+          "configuration folder syncs too.",
+      ],
+    ],
+    ["the default excludes with a trailing line", { excludes: ".trash/**\n" }, []],
+    ["no excludes at all", { excludes: "" }, []],
+  ])("adds the scope in one paragraph, only where it was changed: %s", async (_name, settings, scope) => {
+    expect((await asked({ syncMode: "push-only", ...settings })).slice(1)).toEqual(scope);
+  });
+});
