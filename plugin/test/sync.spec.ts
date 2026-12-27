@@ -285,23 +285,7 @@ describe("SyncEngine.sync — what a pass asks the server about", () => {
     expect(server.checked).toEqual([[await hex("one"), await hex("two")]]);
   });
 
-  it("re-uploads a carried blob the server lost, because commit still verifies", async () => {
-    vault.set("a.md", "one");
-    vault.set("b.md", "two");
-    await engine.sync();
-    // The pre-check no longer covers carried blobs, so this is the only thing standing
-    // between a lost blob and a manifest that references nothing.
-    server.blobs.delete(await hex("one"));
-    server.checked.length = 0;
 
-    vault.set("b.md", "two changed", now + 1);
-    const res = await engine.sync();
-
-    expect(res.status).toBe("committed");
-    expect(server.checked).toEqual([[await hex("two changed")]]);
-    expect(server.uploads).toContain(await hex("one"));
-    expect(server.blobs.has(await hex("one"))).toBe(true);
-  });
 });
 
 describe("SyncEngine.sync — filtering and limits", () => {
@@ -1431,26 +1415,6 @@ describe("SyncEngine.sync — encrypted", () => {
     expect(encrypt).toHaveBeenCalled();
     expect(encrypt.mock.calls.every(([, bytes]) => new TextDecoder().decode(bytes) === "one edited"))
       .toBe(true);
-  });
-
-  it("re-encrypts on demand when a cached blob has gone missing server-side", async () => {
-    vault.set("a.md", "one");
-    vault.set("b.md", "two");
-    await encEngine.sync();
-
-    // "a.md" is unchanged, so its bytes are not in this pass's cache: the recovery path
-    // must re-read the file and re-derive the same ciphertext.
-    const files = await decryptMap(headManifest());
-    const cA = files["a.md"].c!;
-    server.blobs.delete(cA);
-    server.uploads.length = 0;
-
-    vault.set("b.md", "two edited", now + 1000);
-    const res = await encEngine.sync();
-
-    expect(res.status).toBe("committed");
-    expect(server.uploads).toContain(cA);
-    expect(server.blobs.has(cA)).toBe(true);
   });
 
   it("refuses an ordinary sync when the master key changes", async () => {

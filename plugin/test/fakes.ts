@@ -314,8 +314,12 @@ export class FakeServer implements SyncApiLike {
       throw new Error("manifest.parent must equal expectedHead");
     }
     if (rerooting) this.reroots.push(manifest.id);
-    const refs = manifest.v === 1 ? Object.values(manifest.files).map(blobKey) : manifest.blobs;
-    const missing = refs.filter((h) => !this.blobs.has(h));
+    // Model a steady-state, indexed parent. A root has no inherited references.
+    const refs = (m: Manifest) => m.v === 1 ? Object.values(m.files).map(blobKey) : m.blobs;
+    const parent = manifest.parent === null ? undefined : this.manifests.get(manifest.parent);
+    if (manifest.parent !== null && !parent) throw new Error("parent manifest not found");
+    const inherited = new Set(parent && !this.unindexed.has(parent.id) ? refs(parent) : []);
+    const missing = refs(manifest).filter((h) => !inherited.has(h) && !this.blobs.has(h));
     if (missing.length > 0) throw new MissingBlobError("missing blobs", [...new Set(missing)]);
     this.manifests.set(manifest.id, manifest);
     this.head = manifest.id;

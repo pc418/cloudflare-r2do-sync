@@ -1405,10 +1405,8 @@ export class SyncEngine {
       const hashes = [...new Set(Object.values(finalFiles).map(blobKey))];
       // Ask only about the blobs this commit ADDS, which is the same rule the Durable
       // Object applies when it verifies the commit (`newHashes = manifest − parent`).
-      // Anything the parent already references is on the server: the parent is the head, so
-      // GC retains its blobs — and a reference inherited from the parent is not something
-      // this pass could repair anyway, since a carried remote-only path has no local bytes
-      // to re-upload. Commit still checks, and still fails loud, either way. A reroot
+      // GC retains the head's blobs. Neither this check nor a commit against an indexed
+      // parent detects or repairs a missing inherited blob. A reroot
       // parents onto nothing and an empty remote has nothing, so both ask about everything.
       const onParent = new Set(
         reroot === null && serverHead !== null ? Object.values(baseFiles).map(blobKey) : []

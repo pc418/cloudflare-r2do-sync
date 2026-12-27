@@ -130,3 +130,15 @@ describe("pull destinations", () => {
     expect(disk.text("p.md")).toBe("A\nb\nC\n");
   });
 });
+
+  it("does not ask an indexed parent to repair a missing inherited blob", async () => {
+    await paired();
+    const hash = head()["p.md"].h;
+    server.blobs.delete(hash);
+    server.uploads.length = 0;
+    disk.set("another.md", "different");
+    await device().sync();
+    expect(server.uploads).not.toContain(hash);
+    expect(server.blobs.has(hash)).toBe(false);
+  });
+});
