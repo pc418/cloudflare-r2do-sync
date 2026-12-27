@@ -4,6 +4,7 @@ import LogSyncPlugin, {
   DEFAULT_SETTINGS,
   type Settings,
 } from "../src/main";
+import { SyncDiagnostics } from "../src/sync-diagnostics";
 import { LEGACY_NOTICE_KEYS } from "../src/notify";
 import { encodeSetupPayload } from "../src/setup-link";
 import { LifecycleApp, Modal, Notice, Platform, requestUrlMock } from "./obsidian-fake";
@@ -270,21 +271,29 @@ describe("first-sync consent", () => {
       })
     );
 
-  it("syncNow() reaches no network at all until the gate is answered", async () => {
+  beforeEach(() => okServer(null));
+
+  function onlyPolicyRead(): void {
+    expect(requestUrlMock.calls).toEqual([expect.objectContaining({
+      method: "GET", url: `${CONFIGURED.serverUrl}/api/settings`,
+    })]);
+  }
+
+  it("syncNow() reads only the shared policy before consent", async () => {
     const { plugin, app } = unconsented();
     vaultWithANote(app);
     await plugin.onload();
 
     const pass = plugin.syncNow();
     await flush();
-    // The window is up and nothing has been sent.
+    // The window is up and no files or settings have been published.
     expect(lastModal()).toBeDefined();
-    expect(requestUrlMock.calls).toHaveLength(0);
+    onlyPolicyRead();
 
     answerConfirm(false);
     await pass;
 
-    expect(requestUrlMock.calls).toHaveLength(0);
+    onlyPolicyRead();
     expect(plugin.settings.firstSyncAcknowledged).toBe(false);
     expect((await flushToDisk(plugin)).settings?.firstSyncAcknowledged).toBe(false);
   });
@@ -380,14 +389,14 @@ describe("first-sync consent", () => {
     const push = plugin.forcePush();
     await flush();
     expect(lastModal()).toBeDefined();
-    expect(requestUrlMock.calls).toHaveLength(0);
+    onlyPolicyRead();
 
     answerConfirm(false);
     await push;
 
     // No preview, no typed-phrase window, nothing published.
     expect(Modal.shown).toHaveLength(1);
-    expect(requestUrlMock.calls).toHaveLength(0);
+    onlyPolicyRead();
   });
 
   it("rebuildHistory() asks too — it is the one action that deletes remote content", async () => {
@@ -397,13 +406,13 @@ describe("first-sync consent", () => {
     const rebuild = plugin.rebuildHistory();
     await flush();
     expect(lastModal()).toBeDefined();
-    expect(requestUrlMock.calls).toHaveLength(0);
+    onlyPolicyRead();
 
     answerConfirm(false);
     await rebuild;
 
     expect(Modal.shown).toHaveLength(1);
-    expect(requestUrlMock.calls).toHaveLength(0);
+    onlyPolicyRead();
   });
 
   it("forcePull() asks before it overwrites this device, not after", async () => {
@@ -416,13 +425,13 @@ describe("first-sync consent", () => {
     const pull = plugin.forcePull();
     await flush();
     expect(lastModal()).toBeDefined();
-    expect(requestUrlMock.calls).toHaveLength(0);
+    onlyPolicyRead();
 
     answerConfirm(false);
     await pull;
 
     expect(Modal.shown).toHaveLength(1);
-    expect(requestUrlMock.calls).toHaveLength(0);
+    onlyPolicyRead();
   });
 
 });
@@ -1095,9 +1104,7 @@ describe("the silent level", () => {
           noticeLevel: "silent",
           syncSettings: true,
         },
-        // No revision yet, so the push goes straight to the PUT below rather than dying on a
-        // fixture that never had one — the failure has to be the one this test names.
-        sharedSettings: null,
+        // The device has already read revision 1, so a settings edit may publish.
       })
     );
     emptyVault(app);
@@ -2404,5 +2411,195 @@ describe("startup readiness gate", () => {
 
     expect(headCalls()).toBe(0);
     expect(vault.reads).toEqual([]);
+  });
+});
+
+describe("vault identity and first-pass policy", () => {
+  const other = "https://second.example.dev";
+  const fresh = () => makePlugin(persisted({
+    state: null, sharedSettings: null,
+    settings: { ...CONFIGURED, firstSyncAcknowledged: false, retryAttempts: 0 },
+  }));
+  const policy = (plain: Record<string, unknown>, rev = 1) => ({
+    status: 200, text: "", json: { v: 1, updatedAt: rev, rev, device: "desktop", plain },
+  });
+
+  it("parks a token across a mistyped address, including across restart", async () => {
+    const { plugin } = makePlugin(persisted());
+    await plugin.onload();
+    plugin.settings.serverUrl = other;
+    await plugin.saveSettings();
+    for (const timer of live("timeout")) timer.fn();
+    await plugin.syncNow();
+    expect(requestUrlMock.calls).toEqual([]);
+    expect(lastSave(plugin).settings?.accessToken).toBe("");
+    plugin.onunload();
+    const next = makePlugin(lastSave(plugin)).plugin;
+    await next.onload();
+    next.settings.serverUrl = CONFIGURED.serverUrl;
+    await next.saveSettings();
+    expect(next.settings.accessToken).toBe(CONFIGURED.accessToken);
+  });
+
+  it("drops a superseded settings GET before adoption, publication or dispatch", async () => {
+    const { plugin, app } = makePlugin(persisted());
+    emptyVault(app);
+    await plugin.onload();
+    let release = () => {};
+    const gate = new Promise<void>(resolve => (release = resolve));
+    requestUrlMock.impl = async () => { await gate; return policy({ historyLimit: 17 }, 2); };
+    const pass = plugin.syncNow();
+    await vi.waitFor(() => expect(requestUrlMock.calls).toHaveLength(1));
+    plugin.settings.serverUrl = other;
+    plugin.settings.accessToken = "second";
+    await plugin.saveSettings();
+    release();
+    await pass;
+    expect(plugin.settings.historyLimit).toBe(DEFAULT_SETTINGS.historyLimit);
+    expect(requestUrlMock.calls).toHaveLength(1);
+    expect(lastSave(plugin).sharedSettings).toBeNull();
+  });
+
+  it("cannot accept a first-sync question for a different credential", async () => {
+    const { plugin, app } = fresh();
+    emptyVault(app);
+    okServer(null);
+    await plugin.onload();
+    const pass = plugin.syncNow();
+    await untilModal();
+    plugin.settings.accessToken = "replacement";
+    await plugin.saveSettings();
+    answerConfirm(true);
+    await pass;
+    expect(plugin.settings.firstSyncAcknowledged).toBe(false);
+  });
+
+  it("checks retirement again after the save checkpoint", async () => {
+    const { plugin, app } = makePlugin(persisted());
+    vaultWithANote(app);
+    okServer();
+    await plugin.onload();
+    const original = SyncDiagnostics.prototype.checkpoint;
+    let change: Promise<void> | undefined;
+    const spy = vi.spyOn(SyncDiagnostics.prototype, "checkpoint").mockImplementation(async function (
+      this: SyncDiagnostics, token, phase
+    ) {
+      if (phase === "save" && !change) {
+        plugin.settings.serverUrl = other;
+        change = plugin.saveSettings();
+      }
+      await original.call(this, token, phase);
+    });
+    try {
+      await plugin.syncNow();
+      expect(change).toBeDefined();
+      await change;
+      expect(lastSave(plugin).stateServerUrl).toBe(other);
+      expect(lastSave(plugin).state).toBeNull();
+      expect(plugin.hasSyncedSnapshot).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("asks about the effective direction and repeats after consequential policy changes", async () => {
+    const { plugin, app } = fresh();
+    emptyVault(app);
+    let rev = 1;
+    requestUrlMock.impl = async () => rev === 1 ? policy({ syncMode: "push-only" }) :
+      policy({ syncMode: "two-way", conflictMode: "largest" }, rev);
+    await plugin.onload();
+    const pass = plugin.syncNow();
+    await untilModal();
+    expect(lastModal().opts?.body).toEqual(expect.arrayContaining([expect.stringMatching(/push-only/i)]));
+    rev++;
+    answerConfirm(true);
+    await vi.waitFor(() => expect(Modal.shown).toHaveLength(2));
+    expect(lastModal().opts?.title).toMatch(/download/i);
+    answerConfirm(false);
+    await pass;
+    expect(plugin.settings.firstSyncAcknowledged).toBe(false);
+  });
+
+  it("does not promise to keep both versions under the largest policy", async () => {
+    const { plugin, app } = fresh();
+    vaultWithANote(app);
+    requestUrlMock.impl = async () => policy({ conflictMode: "largest" });
+    await plugin.onload();
+    const pass = plugin.syncNow();
+    await untilModal();
+    expect(String(lastModal().opts?.body)).toMatch(/largest/i);
+    expect(String(lastModal().opts?.body)).not.toMatch(/kept on both sides/);
+    answerConfirm(false);
+    await pass;
+  });
+
+  it("does not publish defaults from an unrelated settings edit before a first read", async () => {
+    const { plugin } = fresh();
+    await plugin.onload();
+    plugin.settings.deviceName = "phone";
+    await plugin.saveSettings();
+    for (const timer of live("timeout")) timer.fn();
+    await flush();
+    expect(requestUrlMock.calls).toEqual([]);
+  });
+
+  it("reads a winning settings revision instead of writing over it", async () => {
+    const { plugin } = makePlugin(persisted());
+    let puts = 0;
+    requestUrlMock.impl = async req => {
+      if ((req as { method: string }).method === "PUT") {
+        puts++;
+        return { status: 409, text: JSON.stringify({ error: { code: "stale_revision" }, rev: 2 }) };
+      }
+      return policy({ historyLimit: 29 }, 2);
+    };
+    await plugin.onload();
+    plugin.settings.historyLimit = 80;
+    await plugin.saveSettings();
+    for (const timer of live("timeout")) timer.fn();
+    await flush();
+    expect(puts).toBe(1);
+    expect(plugin.settings.historyLimit).toBe(29);
+  });
+
+  it("waits for policy even when the first GET fails", async () => {
+    const { plugin, app } = fresh();
+    emptyVault(app);
+    requestUrlMock.impl = async () => { throw new Error("offline"); };
+    await plugin.onload();
+    const pass = plugin.syncNow();
+    await flush();
+    if (Modal.shown.length) answerConfirm(true);
+    await pass;
+    expect(requestUrlMock.calls).toHaveLength(1);
+    expect(plugin.settings.firstSyncAcknowledged).toBe(false);
+    expect(Notice.shown.join()).toContain("offline");
+  });
+
+  it("reports an emptiness scan that could not finish", async () => {
+    const { plugin, app } = fresh();
+    okServer(null);
+    app.vault.adapter = { list: async () => { throw new Error("vanished"); } };
+    await plugin.onload();
+    await plugin.syncNow();
+    expect(Notice.shown.join()).toContain("vanished");
+    expect(plugin.settings.firstSyncAcknowledged).toBe(false);
+  });
+
+  it("does not spend an acknowledgement the device failed to save", async () => {
+    const { plugin, app } = fresh();
+    emptyVault(app);
+    plugin.settings.syncSettings = false;
+    await plugin.onload();
+    plugin.settings.syncSettings = false;
+    await plugin.saveSettings();
+    const pass = plugin.syncNow();
+    await untilModal();
+    vi.spyOn(plugin, "saveData").mockRejectedValueOnce(new Error("disk full"));
+    answerConfirm(true);
+    await pass;
+    expect(plugin.settings.firstSyncAcknowledged).toBe(false);
+    expect(Notice.shown.join()).toContain("disk full");
   });
 });

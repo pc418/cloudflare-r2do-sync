@@ -430,6 +430,8 @@ interface PersistedData {
   state: SyncState | null;
   /** Endpoint whose manifest head/file cache the state belongs to. */
   stateServerUrl?: string;
+  /** Inactive while an address is being corrected. Never an active credential on rollback. */
+  suspendedToken?: { endpoint: string; token: string } | null;
   /** Recent passes, newest first — the answer to "when did it stop working?". */
   log?: SyncLogEntry[];
   lastSuccessAt?: number;
@@ -609,6 +611,47 @@ export default class LogSyncPlugin extends Plugin {
   #scheduler: SyncScheduler | null = null;
   #engine: SyncEngine | null = null;
   #generation = 0;
+  // Rebuilding for a preference keeps the identity. Setup, even with identical fields, does not.
+  #identity = 0;
+  #credentials = this.#currentCredentials();
+  #suspendedToken: PersistedData["suspendedToken"] = null;
+
+  #currentCredentials() {
+    const { serverUrl, accessToken, masterKey, encryptionMode } = this.settings;
+    return { endpoint: endpointIdentity(serverUrl), accessToken, masterKey, encryptionMode };
+  }
+
+  #bindIdentity(setup = false): void {
+    const old = this.#credentials;
+    const next = this.#currentCredentials();
+    if (!setup && next.endpoint === old.endpoint && next.accessToken === old.accessToken &&
+        next.masterKey === old.masterKey && next.encryptionMode === old.encryptionMode) return;
+    this.#credentials = next;
+    this.#identity++;
+    this.#settingsLane = Promise.resolve();
+    this.#policyAbsent = false;
+    this.#interactive = 0;
+    this.#firstSyncModalOpen = false;
+    this.#backupModalOpen = false;
+    this.#keyMismatch = null;
+    this.#warnedSettingsDowngrade = false;
+    if (this.#settingsPushTimer !== null) window.clearTimeout(this.#settingsPushTimer);
+    this.#settingsPushTimer = null;
+  }
+
+  #checkIdentity(identity: number): void {
+    if (identity !== this.#identity || this.#unloaded) throw new Error("sync configuration changed");
+  }
+
+  #boundHttp(identity = this.#identity): HttpClient {
+    return async (url, req) => {
+      this.#checkIdentity(identity);
+      const res = await obsidianHttp(url, req);
+      this.#checkIdentity(identity);
+      return res;
+    };
+  }
+
   #schedulerDrain: Promise<void> = Promise.resolve();
   /**
    * Why a whole-vault rewrite currently forbids a conflict resolution, or null.
@@ -672,6 +715,8 @@ export default class LogSyncPlugin extends Plugin {
   #lastFailureAt: number | undefined;
   #sharedSettings: { rev: SettingsRev; fingerprint: string } | null = null;
   #settingsPushTimer: number | null = null;
+  #settingsLane = Promise.resolve();
+  #policyAbsent = false;
   /**
    * Automatic requests (startup, resume, timer, file event) a recovery cooldown refused, as a
    * running count; `#cooldownPaid` is the count the newest completed pass covered. While it is
@@ -753,6 +798,12 @@ export default class LogSyncPlugin extends Plugin {
       data?.stateServerUrl ?? data?.settings?.serverUrl ?? this.settings.serverUrl
     );
     const sameEndpoint = persistedStateServerUrl === this.#stateServerUrl;
+    this.#suspendedToken = data?.suspendedToken ?? null;
+    if (!sameEndpoint && this.settings.accessToken) {
+      this.#suspendedToken = { endpoint: persistedStateServerUrl, token: this.settings.accessToken };
+      this.settings.accessToken = "";
+    }
+    this.#bindIdentity();
     this.#state = sameEndpoint ? (data?.state ?? null) : null;
     // A hand-edited `data.json` can point this device at a different vault between loads.
     // Dropping the cached head without dropping the consent leaves the flag alone to
@@ -762,8 +813,8 @@ export default class LogSyncPlugin extends Plugin {
     this.#lastSuccessAt = data?.lastSuccessAt;
     this.#lastFailureAt = data?.lastFailureAt;
     this.#sharedSettings = sameEndpoint ? (data?.sharedSettings ?? null) : null;
-    this.#lastConflicts = data?.lastConflicts ?? [];
-    this.#pendingEncryptionTransition = data?.pendingEncryptionTransition ?? null;
+    this.#lastConflicts = sameEndpoint ? (data?.lastConflicts ?? []) : [];
+    this.#pendingEncryptionTransition = sameEndpoint ? (data?.pendingEncryptionTransition ?? null) : null;
 
     // Before any automatic trigger exists: a pass that never settled last time is counted, and
     // the third in a row holds them all for a cooldown.
@@ -1025,13 +1076,16 @@ export default class LogSyncPlugin extends Plugin {
     ) {
       return;
     }
+    const identity = this.#identity;
     try {
       await this.#syncSharedSettings();
     } catch (e) {
+      if (identity !== this.#identity) return;
       // No one is watching an unattended pass; a manual sync surfaces the same failure.
       console.error("R2DO Sync: shared settings check failed", e);
+      if (!this.hasSyncedSnapshot) return;
     }
-    if (!this.#scheduler) return; // an applied settings doc rebuilt into "unconfigured"
+    if (identity !== this.#identity || !this.#scheduler || this.#needsConsent()) return;
     try {
       // Never downgraded: this path already returned above if the first-sync gate was still
       // owed an answer, so an unattended pass is by definition not a device's first one.
@@ -1090,6 +1144,7 @@ export default class LogSyncPlugin extends Plugin {
 
   onunload(): void {
     this.#unloaded = true;
+    this.#identity++;
     if (this.#settingsPushTimer !== null) window.clearTimeout(this.#settingsPushTimer);
     if (this.#cooldownTimer !== null) window.clearTimeout(this.#cooldownTimer);
     if (this.#autoSyncTimer !== null) window.clearInterval(this.#autoSyncTimer);
@@ -1230,7 +1285,7 @@ export default class LogSyncPlugin extends Plugin {
       return new SyncApi({
         baseUrl: this.settings.serverUrl,
         token: this.settings.accessToken,
-        http: obsidianHttp,
+        http: this.#boundHttp(),
       });
     } catch {
       return null; // invalid URL — the engine rebuild already told the user
@@ -1241,24 +1296,38 @@ export default class LogSyncPlugin extends Plugin {
     return this.#keyMismatch;
   }
 
-  /** Pull a newer document if there is one, then publish unpublished local changes. */
-  async #syncSharedSettings(): Promise<void> {
-    try {
-      await this.#pullSharedSettings();
-    } catch (e) {
-      if (e instanceof WrongVaultKeyError) this.#keyMismatch = e.message;
-      throw e;
-    }
-    await this.#pushSharedSettings();
+  /** Keep timer PUTs and pull/apply/publish sequences ordered within one identity. */
+  #syncSharedSettings(action: "pull" | "push" | "sync" = "sync"): Promise<void> {
+    if (!this.settings.syncSettings) return Promise.resolve();
+    const identity = this.#identity;
+    const run = this.#settingsLane.then(async () => {
+      this.#checkIdentity(identity);
+      try {
+        if (action !== "push") await this.#pullSharedSettings(identity);
+        this.#checkIdentity(identity);
+        if (action !== "pull") await this.#pushSharedSettings(identity);
+      } catch (e) {
+        this.#checkIdentity(identity);
+        if (e instanceof WrongVaultKeyError) this.#keyMismatch = e.message;
+        // A winning revision isn't permission to overwrite its unseen contents.
+        if (!(e instanceof SettingsStaleError)) throw e;
+        await this.#pullSharedSettings(identity);
+      }
+    });
+    this.#settingsLane = run.catch(() => {});
+    return run;
   }
 
-  async #pullSharedSettings(): Promise<void> {
+  async #pullSharedSettings(identity: number): Promise<void> {
     const api = this.#settingsApi();
     if (api === null) return;
     // The endpoint this document came from, captured before any await can see the URL change.
     const endpoint = endpointIdentity(this.settings.serverUrl);
     const raw = await api.getSettingsDoc();
-    if (raw === null) return; // nothing shared yet; a local change will publish first
+    this.#checkIdentity(identity);
+    if (!this.settings.syncSettings) return;
+    this.#policyAbsent = raw === null;
+    if (raw === null) return;
     if (!isSettingsDoc(raw)) throw new Error("shared settings document is malformed");
     const rev: SettingsRev = { updatedAt: raw.updatedAt, device: raw.device, rev: raw.rev };
     const newer = this.#sharedSettings === null || isNewerRev(rev, this.#sharedSettings.rev);
@@ -1276,10 +1345,14 @@ export default class LogSyncPlugin extends Plugin {
         console.warn(`R2DO Sync: ${text}`);
         this.#say("problems", text, 15_000);
       }
+      if (this.#sharedSettings === null) throw new Error("shared settings document is malformed");
       return;
     }
 
     const plain = await this.#openSettingsDoc(raw);
+    this.#checkIdentity(identity);
+    if (!this.settings.syncSettings) return;
+    if (raw.v !== 1) this.#keyMismatch = null;
 
     // Only now, once the document has opened: a v3 envelope's salt is inside its AAD, so a
     // substituted salt fails the decryption above. v2 binds nothing outside its ciphertext,
@@ -1305,12 +1378,15 @@ export default class LogSyncPlugin extends Plugin {
         await this.#persist();
       }
     }
+    this.#checkIdentity(identity);
+    if (!this.settings.syncSettings) return;
     if (salt.changed) this.#adoptVaultSalt(salt);
     const changed = applySharedSettings(this.settings, plain) || salt.changed;
     this.#sharedSettings = { rev, fingerprint: sharedFingerprint(this.settings) };
     if (changed) {
       // Fingerprint already matches the doc, so the push scheduled by saveSettings no-ops.
       await this.saveSettings();
+      this.#checkIdentity(identity);
       // A change made to this device by another one, which is what "changes" covers — the
       // same category as a pulled file, and for the same reason.
       this.#say("changes", `settings updated from "${rev.device}"`, 5000);
@@ -1353,8 +1429,6 @@ export default class LogSyncPlugin extends Plugin {
           "a typed server URL and access token do not carry the key."
       );
     }
-    // Positive proof this device holds the vault's key, so any earlier verdict is stale.
-    this.#keyMismatch = null;
     // v3 authenticates the revision and identity around the ciphertext; v2 does not, and
     // stays readable so an upgrade does not strand a vault's existing policy document.
     return await crypto.decryptSettingsJson<Record<string, unknown>>(
@@ -1379,7 +1453,8 @@ export default class LogSyncPlugin extends Plugin {
     }
   }
 
-  async #pushSharedSettings(): Promise<void> {
+  async #pushSharedSettings(identity: number): Promise<void> {
+    if (this.#sharedSettings === null && !this.#policyAbsent) return;
     const api = this.#settingsApi();
     if (api === null) return;
     // The endpoint this PUT goes to, captured before any await can see the URL change.
@@ -1390,54 +1465,45 @@ export default class LogSyncPlugin extends Plugin {
     const shared = { ...extractSharedSettings(this.settings) } as Record<string, unknown>;
     const vaultSalt = this.settings.vaultSalt === "" ? {} : { vaultSalt: this.settings.vaultSalt };
 
-    // The document says which revision it replaces, so the server refuses it outright if
-    // another device wrote in the meantime. A rejection carries the revision that actually
-    // won, so one retry settles it without re-running the whole pull-and-apply path.
-    let nextRev = (this.#sharedSettings?.rev.rev ?? 0) + 1;
-    for (let attempt = 0; ; attempt++) {
-      const rev: SettingsRev = {
-        updatedAt: Date.now(),
-        device: this.settings.deviceName,
-        rev: nextRev,
+    const nextRev = (this.#policyAbsent ? 0 : this.#sharedSettings?.rev.rev ?? 0) + 1;
+    const rev: SettingsRev = {
+      updatedAt: Date.now(),
+      device: this.settings.deviceName,
+      rev: nextRev,
+    };
+    let doc: SettingsDoc;
+    if (this.encryptionEnabled) {
+      const crypto = await VaultCrypto.fromText(this.settings.masterKey);
+      const envelope = {
+        v: 3 as const,
+        ...rev,
+        ...vaultSalt,
+        keyId: crypto.keyId,
       };
-      let doc: SettingsDoc;
-      if (this.encryptionEnabled) {
-        const crypto = await VaultCrypto.fromText(this.settings.masterKey);
-        const envelope = {
-          v: 3 as const,
-          ...rev,
-          ...vaultSalt,
-          keyId: crypto.keyId,
-        };
-        doc = {
-          ...envelope,
-          enc: await crypto.encryptSettingsJson(
-            shared,
-            settingsAad({
-              v: 3,
-              rev: nextRev,
-              device: envelope.device,
-              keyId: envelope.keyId,
-              vaultSalt: envelope.vaultSalt,
-            })
-          ),
-        };
-      } else {
-        doc = { v: 1, ...rev, ...vaultSalt, plain: shared };
-      }
-      try {
-        await api.putSettingsDoc(doc);
-        this.#sharedSettings = { rev, fingerprint };
-        // Publishing an authenticated document is as good a proof as reading one: this vault
-        // has v3 settings, so a device that only ever publishes must refuse a replayed v2 too.
-        if (doc.v === 3) this.settings.authenticatedSettingsEndpoint = endpoint;
-        await this.#persist();
-        return;
-      } catch (e) {
-        if (attempt >= 1 || !(e instanceof SettingsStaleError)) throw e;
-        nextRev = e.rev + 1;
-      }
+      doc = {
+        ...envelope,
+        enc: await crypto.encryptSettingsJson(
+          shared,
+          settingsAad({
+            v: 3,
+            rev: nextRev,
+            device: envelope.device,
+            keyId: envelope.keyId,
+            vaultSalt: envelope.vaultSalt,
+          })
+        ),
+      };
+    } else {
+      doc = { v: 1, ...rev, ...vaultSalt, plain: shared };
     }
+    this.#checkIdentity(identity);
+    if (!this.settings.syncSettings) return;
+    await api.putSettingsDoc(doc);
+    this.#checkIdentity(identity);
+    this.#policyAbsent = false;
+    this.#sharedSettings = { rev, fingerprint };
+    if (doc.v === 3) this.settings.authenticatedSettingsEndpoint = endpoint;
+    await this.#persist();
   }
 
   /**
@@ -1446,11 +1512,15 @@ export default class LogSyncPlugin extends Plugin {
    */
   #schedulePushSharedSettings(): void {
     if (this.#settingsApi() === null) return;
+    if (this.#sharedSettings === null && !this.#policyAbsent) return;
+    const identity = this.#identity;
     if (this.#sharedSettings?.fingerprint === sharedFingerprint(this.settings)) return;
     if (this.#settingsPushTimer !== null) window.clearTimeout(this.#settingsPushTimer);
     this.#settingsPushTimer = window.setTimeout(() => {
+      if (identity !== this.#identity) return;
       this.#settingsPushTimer = null;
-      this.#pushSharedSettings().catch((e) => {
+      this.#syncSharedSettings("push").catch((e) => {
+        if (identity !== this.#identity) return;
         this.#sayUnwatched(
           "problems",
           `could not publish settings to other devices: ${message(e)}`,
@@ -1502,9 +1572,11 @@ export default class LogSyncPlugin extends Plugin {
       // Fresh hand configuration: create the key before any engine exists, persist it, and
       // keep sync blocked until the one-time backup gate is explicitly acknowledged.
       this.settings.masterKey = generateMasterKey();
+      this.#bindIdentity();
       this.settings.masterKeyBackedUp = false;
       if (this.settings.vaultSalt === "") this.settings.vaultSalt = generateVaultSalt();
       await this.#persist();
+      if (generation !== this.#generation) return;
       readiness = "backup-required";
     }
     if (readiness === "backup-required") {
@@ -1556,6 +1628,7 @@ export default class LogSyncPlugin extends Plugin {
       save: async (state) => {
         if (generation !== this.#generation) throw new Error("sync configuration changed");
         if (diagnostics !== null && pass !== null) await diagnostics.checkpoint(pass, "save");
+        if (generation !== this.#generation) throw new Error("sync configuration changed");
         this.#state = state;
         await this.#persist();
         if (generation !== this.#generation) throw new Error("sync configuration changed");
@@ -1567,7 +1640,7 @@ export default class LogSyncPlugin extends Plugin {
       api: new SyncApi({
         baseUrl: serverUrl,
         token: this.settings.accessToken,
-        http: obsidianHttp,
+        http: this.#boundHttp(),
         lanes: this.settings.lanes,
       }),
       store,
@@ -1584,14 +1657,16 @@ export default class LogSyncPlugin extends Plugin {
       protectPercent: this.settings.protectPercent,
       conflictMode: this.settings.conflictMode,
       lanes: this.settings.lanes,
-      decideMassChange: (s) =>
-        generation === this.#generation
-          ? this.#decideMassChange(s)
-          : Promise.resolve<MassChangeDecision>("cancel"),
-      decideContinuity: (s) =>
-        generation === this.#generation
-          ? this.#decideContinuity(s)
-          : Promise.resolve<ContinuityDecision>("stop"),
+      decideMassChange: async (s) => {
+        if (generation !== this.#generation) return "cancel";
+        const answer = await this.#decideMassChange(s);
+        return generation === this.#generation ? answer : "cancel";
+      },
+      decideContinuity: async (s) => {
+        if (generation !== this.#generation) return "stop";
+        const answer = await this.#decideContinuity(s);
+        return generation === this.#generation ? answer : "stop";
+      },
       onProgress: ({ phase, done, total }) => {
         if (generation !== this.#generation) return;
         this.#progress = `${phase === "pull" ? "pulling" : "uploading"} ${done}/${total}`;
@@ -1705,26 +1780,36 @@ export default class LogSyncPlugin extends Plugin {
     });
   }
 
-  /**
-   * The one-time "you are about to reconcile two real vaults" gate. Returns false when the
-   * pass must not proceed: either the user declined, or nobody is watching to be asked.
-   *
-   * Persisted with `#persist`, never `saveSettings` — the flag is device-local, and
-   * saveSettings retires the scheduler, which would deadlock the pass that called this.
-   */
+  #needsConsent(): boolean {
+    return needsFirstSyncConsent({
+      acknowledged: this.settings.firstSyncAcknowledged,
+      hasSyncedSnapshot: this.hasSyncedSnapshot,
+    });
+  }
+
+  #consentPolicy(): string {
+    const s = this.settings;
+    return JSON.stringify([s.syncSettings, s.syncMode, s.conflictMode, s.excludes, s.onlyPaths,
+      s.syncConfigDir, s.maxBlobMB, s.protectPercent, s.largeMarkdownAsText]);
+  }
+
+  /** Adopt policy before describing a first pass. A changed answer starts over. */
   async #confirmFirstSync({ mayPullOnly = false } = {}): Promise<FirstSyncConsent> {
-    if (
-      !needsFirstSyncConsent({
-        acknowledged: this.settings.firstSyncAcknowledged,
-        hasSyncedSnapshot: this.hasSyncedSnapshot,
-      })
-    ) {
-      if (!this.settings.firstSyncAcknowledged) {
-        // Already reconciled once, before this gate existed. Record it and never ask.
-        this.settings.firstSyncAcknowledged = true;
-        await this.#persist();
+    const identity = this.#identity;
+    const stop = { proceed: false, pullOnly: false };
+    const first = this.#needsConsent();
+    if (!first) {
+      if (!this.settings.firstSyncAcknowledged) await this.#acknowledge(identity);
+      if (mayPullOnly || !this.hasSyncedSnapshot) {
+        try {
+          await this.#syncSharedSettings();
+        } catch (e) {
+          this.#checkIdentity(identity);
+          this.#say("problems", `shared settings check failed: ${message(e)}`, 10_000);
+          if (!this.hasSyncedSnapshot) return stop;
+        }
       }
-      return { proceed: true, pullOnly: false };
+      return { proceed: identity === this.#identity && !this.#needsConsent(), pullOnly: false };
     }
     if (this.#interactive === 0 || this.#firstSyncModalOpen) {
       new Notice(
@@ -1734,38 +1819,81 @@ export default class LogSyncPlugin extends Plugin {
       );
       return { proceed: false, pullOnly: false };
     }
-    // Only an ordinary pass can be downgraded, and only from two-way: a forced push asked to
-    // publish, and a direction the operator set is not this gate's to reverse. A vault this
-    // cannot inspect is one the pass could not have scanned either, so the error propagates
-    // rather than being read as "not empty" — a wrong answer here publishes a blank note into
-    // somebody else's vault.
-    const pullOnly =
-      mayPullOnly &&
-      this.settings.syncMode === "two-way" &&
-      this.#engine !== null &&
-      (await this.#engine.isEffectivelyEmpty());
-
     this.#firstSyncModalOpen = true;
-    const accepted = await new Promise<boolean>((resolve) => {
-      new ConfirmModal(this.app, {
-        title: pullOnly ? "Download the vault to this device?" : "Back up this vault before the first sync",
-        body: pullOnly
-          ? emptyVaultConsentBody(this.settings.encryptionMode, serverOrigin(this.settings.serverUrl))
-          : firstSyncConsentBody(this.settings.encryptionMode, serverOrigin(this.settings.serverUrl)),
-        confirmText: pullOnly ? "Download the vault" : "I have a backup — sync",
-        cancelText: "Not yet",
-        onConfirm: () => resolve(true),
-        onCancel: () => resolve(false),
-      }).open();
-    });
-    this.#firstSyncModalOpen = false;
-    if (!accepted) {
-      new Notice("R2DO Sync did not sync. It will ask again the next time you sync.", 8000);
-      return { proceed: false, pullOnly: false };
+    try {
+      await this.#syncSharedSettings("pull");
+      while (identity === this.#identity && this.#engine !== null) {
+        const policy = this.#consentPolicy();
+        const pullOnly = mayPullOnly && this.settings.syncMode === "two-way" &&
+          await this.#engine.isEffectivelyEmpty();
+        if (identity !== this.#identity || policy !== this.#consentPolicy()) continue;
+        const accepted = await new Promise<boolean>((resolve) => {
+          new ConfirmModal(this.app, {
+            title: pullOnly ? "Download the vault to this device?" : "Back up this vault before the first sync",
+            body: pullOnly
+              ? emptyVaultConsentBody(this.settings.encryptionMode, serverOrigin(this.settings.serverUrl))
+              : this.#firstPassBody(),
+            confirmText: pullOnly ? "Download the vault" : "I have a backup — sync",
+            cancelText: "Not yet",
+            onConfirm: () => resolve(true),
+            onCancel: () => resolve(false),
+          }).open();
+        });
+        if (identity !== this.#identity) return stop;
+        if (!accepted) {
+          new Notice("R2DO Sync did not sync. It will ask again the next time you sync.", 8000);
+          return stop;
+        }
+        await this.#syncSharedSettings();
+        if (identity !== this.#identity || policy !== this.#consentPolicy()) continue;
+        await this.#acknowledge(identity);
+        if (policy === this.#consentPolicy()) return { proceed: true, pullOnly };
+        this.settings.firstSyncAcknowledged = false;
+        await this.#persist();
+      }
+      return stop;
+    } finally {
+      if (identity === this.#identity) this.#firstSyncModalOpen = false;
     }
+  }
+
+  #firstPassBody(): readonly string[] {
+    const { syncMode, conflictMode, encryptionMode, serverUrl } = this.settings;
+    const body = firstSyncConsentBody(encryptionMode, serverOrigin(serverUrl));
+    if (syncMode === "two-way" && conflictMode === "keep-both") return body;
+    const direction = {
+      "two-way": "Two-way merges both sides.",
+      "pull-only": "Pull-only never commits.",
+      "push-only": "Push-only never writes local files and preserves remote conflicts in the snapshot.",
+    }[syncMode];
+    const conflicts = {
+      "keep-both": "Keep both (recommended)",
+      newest: "Newest wins — overwrite",
+      largest: "Largest wins — overwrite",
+    }[conflictMode];
+    return [direction, conflicts, ...body.slice(1)];
+  }
+
+  async #acknowledge(identity: number): Promise<void> {
+    // Keep automatic entry points closed until the save has succeeded.
+    await this.#persist(true);
+    this.#checkIdentity(identity);
     this.settings.firstSyncAcknowledged = true;
-    await this.#persist();
-    return { proceed: true, pullOnly };
+  }
+
+  async #prepareFirstPass(mayPullOnly = false): Promise<FirstSyncConsent> {
+    const identity = this.#identity;
+    this.#interactive++;
+    try {
+      return await this.#confirmFirstSync({ mayPullOnly });
+    } catch (error) {
+      if (identity === this.#identity) {
+        new Notice(this.#prefixed(`error: ${message(error)}`), 10_000);
+      }
+      return { proceed: false, pullOnly: false };
+    } finally {
+      if (identity === this.#identity) this.#interactive--;
+    }
   }
 
   async syncNow(opts: { fromRewrite?: boolean } = {}): Promise<void> {
@@ -1790,6 +1918,9 @@ export default class LogSyncPlugin extends Plugin {
       );
       return;
     }
+    const identity = this.#identity;
+    const consent = await this.#prepareFirstPass(true);
+    if (!consent.proceed || identity !== this.#identity || !this.#scheduler || this.#needsConsent()) return;
     this.#interactive++;
     // Raised only once the consent gate is past — a "syncing…" toast behind a modal asking
     // whether to sync at all describes something that has not been agreed to yet. Held open
@@ -1798,8 +1929,6 @@ export default class LogSyncPlugin extends Plugin {
     let started: Notice | null = null;
     const startedAt = Date.now();
     try {
-      const consent = await this.#confirmFirstSync({ mayPullOnly: true });
-      if (!consent.proceed) return;
       this.#phase = "syncing";
       this.#renderStatus();
       if (
@@ -1811,13 +1940,6 @@ export default class LogSyncPlugin extends Plugin {
       ) {
         started = new Notice(this.#prefixed("syncing…"), 0);
       }
-      try {
-        await this.#syncSharedSettings();
-      } catch (e) {
-        // The file sync still runs — stale policy knobs beat not syncing notes at all.
-        this.#say("problems", `shared settings check failed: ${message(e)}`, 10_000);
-      }
-      if (!this.#scheduler) return;
       // `pullOnly` is set only for the first pass of a device with nothing of its own to
       // publish, and `firstSyncAcknowledged` is true by now, so it can never repeat.
       await this.#scheduler.syncNow(manualPass({ fullScan: true, pullOnly: consent.pullOnly }));
@@ -1825,7 +1947,7 @@ export default class LogSyncPlugin extends Plugin {
       // reported through onError
     } finally {
       this.#dismissStartNotice(started, startedAt);
-      this.#interactive--;
+      if (identity === this.#identity) this.#interactive--;
     }
   }
 
@@ -2144,6 +2266,7 @@ export default class LogSyncPlugin extends Plugin {
       );
       return;
     }
+    const identity = this.#identity;
     const vault = new ObsidianVault(this.app, this.settings.lanes);
     const inScope = makeFolderScopeFilter({
       excludes: parseGlobs(this.settings.excludes),
@@ -2182,7 +2305,9 @@ export default class LogSyncPlugin extends Plugin {
       list: found,
       confirmText: "Remove them",
       cancelText: "Keep them",
-      onConfirm: () => this.#removeFoldersOnDisk(found),
+      onConfirm: async () => {
+        if (identity === this.#identity) await this.#removeFoldersOnDisk(found);
+      },
     }).open();
   }
 
@@ -2254,6 +2379,7 @@ export default class LogSyncPlugin extends Plugin {
       new Notice("R2DO Sync: set the server URL and access token in settings first");
       return;
     }
+    const identity = this.#identity;
     const engine = this.#engine;
     new HistoryModal(this.app, {
       listHistory: (limit, opts) => engine.listHistory(limit, opts),
@@ -2271,10 +2397,13 @@ export default class LogSyncPlugin extends Plugin {
       // `#persist`, never `saveSettings`: this is device-local and saveSettings retires the
       // scheduler and schedules a shared-settings push, neither of which a dropdown warrants.
       rememberGranularity: (g) => {
+        if (identity !== this.#identity) return;
         this.settings.historyGranularity = g;
         void this.#persist();
       },
-      syncNow: () => this.syncNow(),
+      syncNow: async () => {
+        if (identity === this.#identity) await this.syncNow();
+      },
     }).open();
   }
 
@@ -2284,26 +2413,16 @@ export default class LogSyncPlugin extends Plugin {
    * side that ordinary sync would have preserved.
    */
   async forcePull(): Promise<void> {
-    const engine = this.#engine;
-    if (engine === null) {
+    if (!this.#scheduler) {
       new Notice("R2DO Sync: set the server URL and access token in settings first");
       return;
     }
-    // Ahead of the pull, not after it. This used to reach the gate only through the
-    // `syncNow()` that publishes the result — by which point the remote had already been
-    // written over this vault. The consent body is what states the self-hosting disclaimer
-    // and asks for a backup, and it is worth nothing once the files it warns about are gone.
-    this.#interactive++;
-    let consented: boolean;
-    try {
-      consented = (await this.#confirmFirstSync()).proceed;
-    } finally {
-      this.#interactive--;
-    }
-    if (!consented) return;
-
+    const identity = this.#identity;
+    if (!(await this.#prepareFirstPass()).proceed || identity !== this.#identity) return;
+    const engine = this.#engine;
+    if (!engine || !this.#scheduler || this.#needsConsent()) return;
     const summary = await this.#summarise(() => engine.forcePullSummary(), "pull the remote over this device");
-    if (summary === null) return;
+    if (summary === null || engine !== this.#engine) return;
 
     new ConfirmModal(this.app, {
       title: "Pull the remote over this device?",
@@ -2318,6 +2437,7 @@ export default class LogSyncPlugin extends Plugin {
         } The snapshot this replaces stays in history.`,
       phrase: "PULL REMOTE",
       onConfirm: async () => {
+        if (engine !== this.#engine) return;
         const notice = new Notice("R2DO Sync: pulling the remote over this vault…", 0);
         this.#interactive++;
         try {
@@ -2335,13 +2455,13 @@ export default class LogSyncPlugin extends Plugin {
                 "Publishing the result…",
               8000
             );
-            await this.syncNow({ fromRewrite: true });
+            if (identity === this.#identity) await this.syncNow({ fromRewrite: true });
           });
         } catch (e) {
           notice.hide();
           new Notice(`R2DO Sync could not pull the remote over this device: ${message(e)}`, 0);
         } finally {
-          this.#interactive--;
+          if (identity === this.#identity) this.#interactive--;
         }
       },
     }).open();
@@ -2349,27 +2469,17 @@ export default class LogSyncPlugin extends Plugin {
 
   /** Publish this device's files as the next snapshot without merging what others added. */
   async forcePush(): Promise<void> {
-    const engine = this.#engine;
-    const scheduler = this.#scheduler;
-    if (engine === null || scheduler === null) {
+    if (!this.#scheduler) {
       new Notice("R2DO Sync: set the server URL and access token in settings first");
       return;
     }
-    // Publishing is publishing, however it is spelled. `syncNow` owns this gate, but this
-    // path talks to the scheduler directly — so without asking here a device that has never
-    // consented can overwrite the remote with its whole vault. Asked before the preview, so
-    // the two dialogs do not stack. `forcePull` asks for itself, for the same reason.
-    this.#interactive++;
-    let consented: boolean;
-    try {
-      consented = (await this.#confirmFirstSync()).proceed;
-    } finally {
-      this.#interactive--;
-    }
-    if (!consented) return;
-
+    const identity = this.#identity;
+    if (!(await this.#prepareFirstPass()).proceed || identity !== this.#identity) return;
+    const engine = this.#engine;
+    const scheduler = this.#scheduler;
+    if (!engine || !this.#scheduler || this.#needsConsent()) return;
     const summary = await this.#summarise(() => engine.forcePushSummary(), "push this device over the remote");
-    if (summary === null) return;
+    if (summary === null || engine !== this.#engine) return;
 
     new ConfirmModal(this.app, {
       title: "Push this device over the remote?",
@@ -2385,6 +2495,7 @@ export default class LogSyncPlugin extends Plugin {
         "files are not touched.",
       phrase: "PUSH LOCAL",
       onConfirm: async () => {
+        if (engine !== this.#engine) return;
         this.#phase = "syncing";
         this.#renderStatus();
         // Unconditional, like the one `forcePull` raises and for the same reason: this is the
@@ -2399,10 +2510,10 @@ export default class LogSyncPlugin extends Plugin {
           // over the other from an event journal would push a vault the operator never saw.
           await scheduler.syncNow(manualPass({ keepLocal: true, previewedHead: summary.head, fullScan: true }));
         } catch (e) {
-          await this.#reportUnlessReported(e);
+          if (identity === this.#identity) await this.#reportUnlessReported(e);
         } finally {
           notice.hide();
-          this.#interactive--;
+          if (identity === this.#identity) this.#interactive--;
         }
       },
     }).open();
@@ -2420,28 +2531,20 @@ export default class LogSyncPlugin extends Plugin {
    * runs, the old snapshots are unreachable but still stored.
    */
   async rebuildHistory(): Promise<void> {
-    const engine = this.#engine;
-    const scheduler = this.#scheduler;
-    if (engine === null || scheduler === null) {
+    if (!this.#scheduler) {
       new Notice("R2DO Sync: set the server URL and access token in settings first");
       return;
     }
-    // Publishing is publishing: the same first-sync gate `forcePush` asks, for the same
-    // reason, and asked before the preview so the two windows do not stack.
-    this.#interactive++;
-    let consented: boolean;
-    try {
-      consented = (await this.#confirmFirstSync()).proceed;
-    } finally {
-      this.#interactive--;
-    }
-    if (!consented) return;
-
+    const identity = this.#identity;
+    if (!(await this.#prepareFirstPass()).proceed || identity !== this.#identity) return;
+    const engine = this.#engine;
+    const scheduler = this.#scheduler;
+    if (!engine || !this.#scheduler || this.#needsConsent()) return;
     const summary = await this.#summarise(
       () => engine.rerootSummary(this.settings.historyLimit),
       "rebuild the remote history"
     );
-    if (summary === null) return;
+    if (summary === null || engine !== this.#engine) return;
     if (summary.head === null) {
       new Notice("R2DO Sync: the remote has no snapshot yet, so there is no history to rebuild.");
       return;
@@ -2466,6 +2569,7 @@ export default class LogSyncPlugin extends Plugin {
       ],
       phrase: "REBUILD HISTORY",
       onConfirm: async () => {
+        if (engine !== this.#engine) return;
         this.#phase = "syncing";
         this.#renderStatus();
         // Same rule as the two forced directions: the answer to a typed confirmation is never
@@ -2479,10 +2583,10 @@ export default class LogSyncPlugin extends Plugin {
           // delete it rather than merge it.
           await scheduler.syncNow(manualPass({ reroot: { previewedHead: summary.head }, fullScan: true }));
         } catch (e) {
-          await this.#reportUnlessReported(e);
+          if (identity === this.#identity) await this.#reportUnlessReported(e);
         } finally {
           notice.hide();
-          this.#interactive--;
+          if (identity === this.#identity) this.#interactive--;
         }
       },
     }).open();
@@ -2602,6 +2706,8 @@ export default class LogSyncPlugin extends Plugin {
     const before = {
       settings: { ...this.settings },
       pending: this.#pendingEncryptionTransition,
+      suspendedToken: this.#suspendedToken,
+      conflicts: this.#lastConflicts,
       state: this.#state,
       shared: this.#sharedSettings,
       mismatch: this.#keyMismatch,
@@ -2610,10 +2716,17 @@ export default class LogSyncPlugin extends Plugin {
       // believing it had moved endpoint.
       stateServerUrl: this.#stateServerUrl,
     };
+    const url = normalizeServerUrl(payload.url);
+    const saving = this.#applySetupFields({ ...payload, url }, opts);
+    const identity = this.#identity;
     try {
-      await this.#applySetupFields(payload, opts);
+      await saving;
     } catch (error) {
+      this.#checkIdentity(identity);
       Object.assign(this.settings, before.settings);
+      this.#bindIdentity(true);
+      this.#suspendedToken = before.suspendedToken;
+      this.#lastConflicts = before.conflicts;
       this.#pendingEncryptionTransition = before.pending;
       this.#state = before.state;
       this.#sharedSettings = before.shared;
@@ -2629,12 +2742,14 @@ export default class LogSyncPlugin extends Plugin {
       throw error;
     }
 
+    if (identity !== this.#identity) return;
     try {
       const head = await new SyncApi({
         baseUrl: this.settings.serverUrl,
         token: this.settings.accessToken,
-        http: obsidianHttp,
+        http: this.#boundHttp(),
       }).getHead();
+      if (identity !== this.#identity) return;
       new Notice(
         `R2DO Sync configured as "${payload.name}"${payload.mode === "encrypted" ? " (encrypted)" : " (plaintext)"}. Remote head: ${head === null ? "(empty vault)" : shortSnapshot(head)}`,
         10_000
@@ -2643,13 +2758,14 @@ export default class LogSyncPlugin extends Plugin {
       // Interactive, so the mass-change guard may ask instead of silently parking.
       void this.syncNow();
     } catch (e) {
+      if (identity !== this.#identity) return;
       new Notice(`R2DO Sync configured, but the connection test failed: ${message(e)}`, 0);
     }
   }
 
   /** The mutation half of `applySetup`, so its caller can roll the whole thing back. */
   async #applySetupFields(payload: SetupPayload, opts: { backedUp?: boolean }): Promise<void> {
-    this.settings.serverUrl = normalizeServerUrl(payload.url);
+    this.settings.serverUrl = payload.url;
     this.settings.accessToken = payload.token;
     this.settings.deviceName = payload.name;
     this.settings.encryptionMode = payload.mode;
@@ -2666,15 +2782,11 @@ export default class LogSyncPlugin extends Plugin {
     this.#pendingEncryptionTransition = null;
     this.#state = null;
     this.#sharedSettings = null;
-    this.#keyMismatch = null;
+    this.#lastConflicts = [];
+    this.#suspendedToken = null;
+    this.#stateServerUrl = endpointIdentity(payload.url);
+    this.#bindIdentity(true);
     await this.saveSettings();
-    // A just-configured device must ADOPT the vault's shared settings, not publish its own
-    // defaults over them — cancel the push saveSettings scheduled and let the first sync's
-    // pull-then-push ordering decide.
-    if (this.#settingsPushTimer !== null) {
-      window.clearTimeout(this.#settingsPushTimer);
-      this.#settingsPushTimer = null;
-    }
   }
 
   /**
@@ -2685,7 +2797,8 @@ export default class LogSyncPlugin extends Plugin {
    * SyncApi` at each call site, so the transport stays injectable the way `api.ts` intends.
    */
   apiFor(baseUrl: string, token: string): SyncApi {
-    return new SyncApi({ baseUrl, token, http: obsidianHttp });
+    if (!token.trim()) throw new Error("set the server URL and access token in settings first");
+    return new SyncApi({ baseUrl, token, http: this.#boundHttp() });
   }
 
   /** Opens the mandatory one-time backup gate for the current generated key. */
@@ -2889,7 +3002,7 @@ export default class LogSyncPlugin extends Plugin {
     return new SyncApi({
       baseUrl: this.settings.serverUrl,
       token: this.settings.accessToken,
-      http: obsidianHttp,
+      http: this.#boundHttp(),
     });
   }
 
@@ -3498,11 +3611,12 @@ export default class LogSyncPlugin extends Plugin {
     return `R2DO Sync — last pass ${last.status} at ${when}\n${last.detail || "no changes"}\nClick to sync now`;
   }
 
-  async #persist(): Promise<void> {
+  async #persist(acknowledge = false): Promise<void> {
     const data = {
-      settings: { ...this.settings },
+      settings: { ...this.settings, firstSyncAcknowledged: acknowledge || this.settings.firstSyncAcknowledged },
       state: this.#state,
       stateServerUrl: this.#stateServerUrl,
+      suspendedToken: this.#suspendedToken,
       log: this.#log,
       lastSuccessAt: this.#lastSuccessAt,
       lastFailureAt: this.#lastFailureAt,
@@ -3510,7 +3624,10 @@ export default class LogSyncPlugin extends Plugin {
       lastConflicts: this.#lastConflicts,
       pendingEncryptionTransition: this.#pendingEncryptionTransition,
     } satisfies PersistedData;
-    const save = this.#persistChain.then(() => this.saveData(data));
+    const identity = this.#identity;
+    const save = this.#persistChain.then(() => {
+      if (identity === this.#identity) return this.saveData(data);
+    });
     this.#persistChain = save.catch(() => {});
     await save;
   }
@@ -3520,7 +3637,19 @@ export default class LogSyncPlugin extends Plugin {
     // mutate the object just before calling this method.
     const generation = this.#retireScheduler();
     const nextStateServerUrl = endpointIdentity(this.settings.serverUrl);
+    const previous = this.#credentials;
+    if (this.settings.accessToken !== previous.accessToken) this.#suspendedToken = null;
     if (nextStateServerUrl !== this.#stateServerUrl) {
+      if (this.settings.accessToken && this.settings.accessToken === previous.accessToken) {
+        this.#suspendedToken = { endpoint: previous.endpoint, token: previous.accessToken };
+        this.settings.accessToken = "";
+      }
+      if (this.#suspendedToken?.endpoint === nextStateServerUrl) {
+        this.settings.accessToken = this.#suspendedToken.token;
+        this.#suspendedToken = null;
+      }
+      this.#lastConflicts = [];
+      this.#pendingEncryptionTransition = null;
       this.#state = null;
       // A different server's settings document has nothing to do with this one.
       this.#sharedSettings = null;
@@ -3530,12 +3659,14 @@ export default class LogSyncPlugin extends Plugin {
       this.settings.firstSyncAcknowledged = false;
     }
     this.#stateServerUrl = nextStateServerUrl;
+    this.#bindIdentity();
     await this.#persist();
+    if (generation !== this.#generation) return;
     // Before the rebuild's awaits: a new interval is live as soon as the value is stored,
     // whether or not the engine behind it could be rebuilt.
     this.#restartAutoSyncTimer();
     await this.#finishRebuild(generation);
-    this.#schedulePushSharedSettings();
+    if (generation === this.#generation) this.#schedulePushSharedSettings();
   }
 }
 
