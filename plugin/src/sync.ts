@@ -3569,34 +3569,59 @@ export class SyncEngine {
     // A force pull absorbs the current parent; restoring a historical snapshot is
     // a deliberate local edit and must never advance the sync base to that snapshot.
     let record: RecordPull | undefined;
+    const pending = new Map<string, PullIntent>();
     if (parked) {
       const original = new Map(Object.entries(target.aliases ?? {}).map(([path, disk]) => [disk, path]));
       const intents: PullIntent[] = wanted.map(([disk, remote]) => ({
         path: original.get(disk) ?? disk, disk, remote,
       }));
       for (const path of remove) intents.push({ path, disk: path, remote: null });
-      for (const intent of intents) {
-        const copy = plan.backups.get(intent.disk);
-        if (copy) intent.backup = { path: copy, hash: local.files[intent.disk].h };
+      for (const intent of intents) pending.set(intent.disk, intent);
+      for (const path of plan.park) {
+        pending.get(path)!.backup = { path: plan.backups.get(path)!, hash: local.files[path].h };
       }
       if (intents.length) record = await this.#beginPull(plan.base, local, intents);
-      for (const path of plan.park) {
-        const copy = plan.backups.get(path)!;
-        await this.#park(copy, await this.#readExpected(path, local.files[path]), local);
-        parked.push(copy);
-      }
     }
+    const check = (path: string) => this.#expect(path, local.files[path], pending.get(path)?.backup?.path);
     const removed: string[] = [];
     try {
-      await mapPool(fetched, this.#lanes, async ({ path, bytes }) => {
-        await this.#vault.write(path, bytes, this.#expect(path, local.files[path]));
-        await record?.(path);
-      });
-      await mapPool(remove, this.#lanes, async (path) => {
-        await this.#vault.remove(path, this.#expect(path, local.files[path]));
-        removed.push(path);
-        await record?.(path);
-      });
+      const toPark = parked ? [...plan.park].reverse() : [];
+      for (let attempt = 0; ; attempt++) {
+        try {
+          while (toPark.length) {
+            const path = toPark.pop()!;
+            const copy = pending.get(path)!.backup!.path;
+            await this.#park(copy, await this.#readExpected(path, local.files[path]), local);
+          }
+          await mapPool(fetched, this.#lanes, async ({ path, bytes }) => {
+            if (pending.get(path)?.applied) return;
+            await this.#vault.write(path, bytes, check(path));
+            await record?.(path);
+          });
+          await mapPool(remove, this.#lanes, async (path) => {
+            if (pending.get(path)?.applied) return;
+            await this.#vault.remove(path, check(path));
+            removed.push(path);
+            await record?.(path);
+          });
+          break;
+        } catch (error) {
+          if (!(error instanceof FileChangedError) || attempt >= MAX_RESCAN_ATTEMPTS) throw error;
+          // Only replan the lost backup. The other lanes have settled; don't replay
+          // them or extend a force confirmation to newly arrived files or edits.
+          const path = plan.park.find(p => pending.get(p)?.backup?.path === error.path);
+          if (!path) throw error;
+          const occupied = reservations(local, target.files, files);
+          const folders: string[] = [];
+          for (const file of await this.#vault.list(folders)) occupied.add(foldPath(file.path));
+          for (const folder of folders) occupied.add(foldPath(folder));
+          for (const p of plan.park) occupied.add(foldPath(pending.get(p)!.backup!.path));
+          pending.get(path)!.backup!.path = reserveConflict(occupied, path, this.#deviceName, this.#now());
+          await this.#saveSnapshot(this.#state!);
+          toPark.push(path);
+        }
+      }
+      if (parked) for (const path of plan.park) parked.push(pending.get(path)!.backup!.path);
     } catch (error) {
       try {
         if (parked) await this.#failedPull(removed);
@@ -3733,8 +3758,9 @@ export class SyncEngine {
 
   // Bind every destructive operation to the bytes we actually reconciled, including
   // an expected absence. The adapter calls this after its own asynchronous setup.
-  #expect(path: string, entry?: FileEntry): () => Promise<void> {
+  #expect(path: string, entry?: FileEntry, backup?: string): () => Promise<void> {
     return async () => {
+      if (backup) await this.#expect(backup, entry)();
       const stat = await this.#vault.stat(path);
       if (stat === null && !entry) return;
       if (!stat || !entry || (Number.isFinite(stat.size) && stat.size !== entry.size)) throw changed(path);
@@ -3759,8 +3785,8 @@ export class SyncEngine {
     await this.#vault.write(copy, bytes, this.#expect(copy));
   }
 
-  async #writePlanned({ diskPath, ours }: PlannedAction, bytes: Uint8Array): Promise<void> {
-    await this.#vault.write(diskPath, bytes, this.#expect(diskPath, ours));
+  async #writePlanned({ diskPath, ours }: PlannedAction, bytes: Uint8Array, backup?: string): Promise<void> {
+    await this.#vault.write(diskPath, bytes, this.#expect(diskPath, ours, backup));
   }
 
   async #mergeOne(
@@ -3815,7 +3841,7 @@ export class SyncEngine {
       const loser = action.copy!;
       const oursBytes = await this.#readExpected(path, ours);
       await this.#park(loser, oursBytes, local);
-      await this.#writePlanned(action, theirsBytes);
+      await this.#writePlanned(action, theirsBytes, loser);
       out.conflicts.push(loser);
       out.conflictDetails.push({ path, copy: loser, kept: "theirs", ...sides });
       out.pulledChanges.push(

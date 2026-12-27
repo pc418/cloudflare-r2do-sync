@@ -693,3 +693,64 @@ it("retains landed evidence but not an absorbed parent when the receipt write fa
   await device().sync();
   expect([...disk.files.keys()]).toEqual(["b.md"]);
 });
+
+describe("the last copy of an unpublished binary", () => {
+  it.each(["merge", "force replace", "force remove"])("rechecks the parked bytes before %s", async kind => {
+    peer.set("p.bin", "base");
+    await other.sync();
+    await device().sync();
+    const initial = store.state!.lastSyncedHead;
+    disk.set("p.bin", "mine");
+    if (kind === "force remove") peer.delete("p.bin");
+    else peer.set("p.bin", "remote", now + 1);
+    await other.sync();
+
+    const write = disk.write.bind(disk);
+    const copies: string[] = [];
+    disk.write = async (path, data, check) => {
+      await write(path, data, check);
+      if (path.includes(".conflict-")) {
+        copies.push(path);
+        // Same length but no longer the backup that justified the destructive step.
+        disk.set(path, "late");
+      }
+    };
+    const engine = device();
+    const run = () => kind === "merge" ? engine.sync() : engine.forcePull(server.head!);
+    const result = run();
+    await expect(result).rejects.toBeInstanceOf(FileChangedError);
+    expect(copies.length).toBeGreaterThan(1);
+    expect(disk.text("p.bin")).toBe("mine");
+    expect(store.state?.lastSyncedHead).toBe(initial);
+    for (const copy of copies) expect(disk.text(copy)).toBe("late");
+
+    disk.write = write;
+    await run();
+    expect([...disk.files.keys()].some(path => path.includes(".conflict-") && disk.text(path) === "mine")).toBe(true);
+    if (kind === "force remove") expect(disk.files.has("p.bin")).toBe(false);
+    else expect(disk.text("p.bin")).toBe("remote");
+  });
+
+  it("replans only a vanished backup, without replaying completed force writes", async () => {
+    peer.set("a.bin", "first");
+    peer.set("p.bin", "remote");
+    await other.sync();
+    disk.set("p.bin", "mine");
+    const write = disk.write.bind(disk);
+    let parks = 0;
+    disk.write = async (path, data, check) => {
+      if (path.includes(".conflict-")) {
+        expect(disk.text("p.bin")).toBe("mine");
+        expect(store.state?.pendingPull?.find(i => i.disk === "p.bin")?.backup?.path).toBe(path);
+        await write(path, data, check);
+        if (++parks === 1) disk.delete(path);
+      } else await write(path, data, check);
+    };
+    const result = await device({ lanes: 1 }).forcePull();
+    expect(parks).toBe(2);
+    expect(result.parked).toHaveLength(1);
+    expect(disk.text(result.parked[0])).toBe("mine");
+    expect(disk.text("p.bin")).toBe("remote");
+    expect(disk.writes.filter(p => p === "a.bin")).toHaveLength(1);
+  });
+});
