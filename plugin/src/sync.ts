@@ -1797,7 +1797,7 @@ export class SyncEngine {
 
       // If the vault already contains a different spelling, writing any remote member at
       // its original path is an overwrite on case-insensitive filesystems. The existing
-      // local spelling stays canonical; every remote spelling is parked. When that local
+      // local spelling stays canonical; park distinct remote contents. When that local
       // path is tracked, include its current entry in the normalized snapshot so a remote
       // case-only rename is not mistaken for a deletion. Excluded/skipped paths are merely
       // protected on disk and remain outside the manifest.
@@ -1816,6 +1816,17 @@ export class SyncEngine {
           continue;
         }
         for (const source of group) {
+          // A single tracked alias with the same size and plaintext hash already
+          // holds these bytes. Keep the local spelling without creating a copy.
+          if (
+            group.length === 1 &&
+            localGroup.length === 1 &&
+            canonicalEntry !== undefined &&
+            !this.#notScanned(canonical) &&
+            !this.#notScanned(source) &&
+            canonicalEntry.size === remote[source].size &&
+            sameEntry(canonicalEntry, remote[source])
+          ) continue;
           park(source, canonical, "ours", canonicalEntry, remote[source]);
         }
         continue;

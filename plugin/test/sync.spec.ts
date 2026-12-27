@@ -679,6 +679,29 @@ describe("SyncEngine.sync — config-directory alias spellings", () => {
 });
 
 describe("SyncEngine.sync — pull", () => {
+  it("does not recreate a removed conflict copy when only directory case differs", async () => {
+    vault.set("images/icon.png", "abc");
+    vault.set("images/icon.conflict-peer-260101-1000.png", "abc");
+    await engine.sync();
+
+    const head = await server.seedRemoteCommit({ "Images/icon.png": "abc" });
+    expect((await engine.sync()).conflicts).toEqual([]);
+    expect([...vault.files.keys()]).toEqual(["images/icon.png"]);
+    expect(vault.text("images/icon.png")).toBe("abc");
+    expect((await engine.sync()).status).toBe("unchanged");
+    expect(server.head).toBe(head);
+  });
+
+  it("keeps both case variants when equal-sized files have different bytes", async () => {
+    vault.set("images/icon.png", "abc");
+    await server.seedRemoteCommit({ "Images/icon.png": "xyz" });
+
+    const { conflicts } = await engine.sync();
+    expect(conflicts).toHaveLength(1);
+    expect(vault.text("images/icon.png")).toBe("abc");
+    expect(vault.text(conflicts[0])).toBe("xyz");
+  });
+
   it("parks a case-variant remote path instead of overwriting a local path", async () => {
     vault.set("Note.md", "local");
     await server.seedRemoteCommit({ "note.md": "remote" });
@@ -1238,6 +1261,34 @@ describe("SyncEngine.sync — encrypted", () => {
   beforeEach(async () => {
     crypto_ = await VaultCrypto.create(KEY_A);
     encEngine = makeEngine({ crypto: crypto_ });
+  });
+
+  it("keeps each local spelling of identical content across unrelated commits", async () => {
+    const peer = new FakeVault();
+    const other = makeEngine({
+      vault: peer, store: new FakeStore(), deviceName: "peer", crypto: crypto_,
+    });
+    vault.set("Images/icon.png", "abc");
+    peer.set("images/icon.png", "abc");
+    await encEngine.sync();
+
+    const head = server.head;
+    expect((await other.sync()).conflicts).toEqual([]);
+    expect(server.head).toBe(head);
+    for (const [writer, reader, files, note] of [
+      [other, encEngine, peer, "a.md"],
+      [encEngine, other, vault, "b.md"],
+    ] as const) {
+      files.set(note, "edit");
+      expect((await writer.sync()).status).toBe("committed");
+      const committed = server.head;
+      expect((await reader.sync()).conflicts).toEqual([]);
+      expect(server.head).toBe(committed);
+    }
+    expect(vault.text("Images/icon.png")).toBe("abc");
+    expect(peer.text("images/icon.png")).toBe("abc");
+    expect(vault.files.has("images/icon.png")).toBe(false);
+    expect(peer.files.has("Images/icon.png")).toBe(false);
   });
 
   it("commits a v3 snapshot whose encrypted map round-trips", async () => {
