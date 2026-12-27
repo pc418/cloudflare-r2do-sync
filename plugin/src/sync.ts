@@ -1172,7 +1172,9 @@ export class SyncEngine {
 
       if (serverHead === null && baseHead !== null) {
         const gap = emptyChain(baseHead, outcome.pulled);
-        if (!forceKeepLocal && await this.#decideContinuity?.(gap) !== "continue") {
+        // A force preview authorizes its original target, not repopulating
+        // a vault that lost that target while the commit was in flight.
+        if ((!forceKeepLocal || casAttempt > 1) && await this.#decideContinuity?.(gap) !== "continue") {
           this.status = { phase: "idle" };
           return this.#result({ status: "needs-continuity", continuity: gap, ...outcome });
         }

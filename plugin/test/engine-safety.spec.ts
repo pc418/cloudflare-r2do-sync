@@ -483,3 +483,18 @@ it("carries a pair when only its disk spelling is excluded, including across rel
   expect(disk.text("images/a.bin")).toBe("private");
   expect(head()["images/a.bin"]).toBeUndefined();
 });
+
+it("stops a forced push when the server loses the previewed head during CAS", async () => {
+  await paired();
+  const previewedHead = server.head;
+  disk.set("p.md", "edit");
+  const commit = server.commit.bind(server);
+  vi.spyOn(server, "commit").mockImplementationOnce((...args) => {
+    server.head = null;
+    return commit(...args);
+  });
+  const result = await device().sync({ keepLocal: true, previewedHead });
+  expect(result).toMatchObject({ status: "needs-continuity", continuity: { reason: "empty" } });
+  expect(server.head).toBeNull();
+  expect(store.state?.lastSyncedHead).toBe(previewedHead);
+});
