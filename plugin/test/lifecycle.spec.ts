@@ -2017,16 +2017,16 @@ describe("applySetup called programmatically", () => {
     // Settings alone are not the device: applySetup also clears the synced state, the shared
     // settings and the key-mismatch flag. A rollback that restored only the fields would leave
     // a device that had forgotten its merge base while reporting it was untouched.
+    //
+    // The device starts with a synced head and an acknowledgement, because the join clears
+    // both: starting from none, a rollback that put nothing back would look the same.
     const { plugin } = makePlugin(
-      persisted({ settings: { ...CONFIGURED, retryAttempts: 0 }, state: null })
+      persisted({ settings: { ...CONFIGURED, firstSyncAcknowledged: true, retryAttempts: 0 } })
     );
     await plugin.onload();
-    await plugin.syncNow();
-    await flush();
-
-    const stateBefore = (plugin as unknown as { syncState: unknown }).syncState;
-    const urlBefore = plugin.settings.serverUrl;
-    const ackBefore = plugin.settings.firstSyncAcknowledged;
+    const before = structuredClone(await flushToDisk(plugin));
+    expect(before.state).toMatchObject({ lastSyncedHead: "01HEAD" });
+    expect(before.sharedSettings).toMatchObject({ device: "other" });
 
     // The save is what fails — the shape the review named, where the write can reject after
     // every field has already been assigned.
@@ -2041,10 +2041,13 @@ describe("applySetup called programmatically", () => {
     await expect(plugin.applySetup(PAYLOAD)).rejects.toThrow(/disk full/);
     expect(failed).toBe(true);
 
-    expect(plugin.settings.serverUrl).toBe(urlBefore);
+    expect(plugin.settings.serverUrl).toBe(CONFIGURED.serverUrl);
     expect(plugin.settings.accessToken).toBe(CONFIGURED.accessToken);
-    expect(plugin.settings.firstSyncAcknowledged).toBe(ackBefore);
-    expect((plugin as unknown as { syncState: unknown }).syncState).toBe(stateBefore);
+    expect(plugin.settings.firstSyncAcknowledged).toBe(true);
+    const after = await flushToDisk(plugin);
+    expect(after.state).toEqual(before.state);
+    expect(after.sharedSettings).toEqual(before.sharedSettings);
+    expect(after.stateServerUrl).toBe(before.stateServerUrl);
   });
 });
 
