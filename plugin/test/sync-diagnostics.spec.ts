@@ -169,6 +169,15 @@ describe("SyncDiagnostics", () => {
     expect(storage.record().streak).toBe(0);
   });
 
+  it("does not report its own refusal to write after retirement as a failure", async () => {
+    const { diagnostics, failures } = make();
+    await diagnostics.load();
+    const token = await diagnostics.beginPass();
+    diagnostics.retire();
+    await diagnostics.finishPass(token, { error: new Error("stopped") });
+    expect(failures).toEqual([]);
+  });
+
   it("writes nothing after retirement", async () => {
     const { diagnostics, storage } = make();
     await diagnostics.load();

@@ -637,6 +637,8 @@ export class SyncDiagnostics {
   }
 
   #fail(failure: DiagnosticFailure, error: unknown): void {
+    // Refusing to write after retirement is this class's own rule, not a broken record.
+    if (this.#retired) return;
     const transition = this.#failure === null;
     this.#failure = failure;
     if (transition) this.#onFailure?.(failure, error);
