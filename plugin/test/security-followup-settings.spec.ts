@@ -4,7 +4,7 @@
 // Every test drives the real plugin through `onload()` against an HTTP-level fake server, and
 // asserts only what survives: settings, what `saveData()` wrote, what was committed or written
 // into the vault, and what the user was told.
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import LogSyncPlugin, { DEFAULT_SETTINGS, type Settings } from "../src/main";
 import {
   VaultCrypto,
@@ -13,7 +13,7 @@ import {
   settingsAad,
 } from "../src/crypto";
 import { sha256Hex } from "../src/hash";
-import { SyncEngine } from "../src/sync";
+import { SyncEngine, type SyncPreview } from "../src/sync";
 import { FakeServer, FakeStore, FakeVault } from "./fakes";
 import { buildManifest, type FileEntry, type Manifest } from "../src/types";
 import type { SettingsDoc } from "../src/settings-doc";
@@ -80,6 +80,11 @@ function serve(server: Server): Server {
     const method = r.method ?? "GET";
     server.requests.push(`${method} ${path}`);
     if (path === "/api/head") return json(200, { head: server.head });
+    if (path === "/api/history" && server instanceof FakeServer) {
+      const params = new URL(r.url).searchParams;
+      const page = await server.getHistory(Number(params.get("limit")), { before: params.get("before") ?? undefined });
+      return page ? json(200, page) : missing();
+    }
     if (path === "/api/settings") {
       if (method === "PUT") {
         const doc = JSON.parse(r.body as string) as SettingsDoc;
@@ -1183,4 +1188,217 @@ it("holds a retry while the encryption change is being saved", async () => {
   expect(heads).toBe(1);
   expect(Notice.shown).toContain("Syncing is paused until the encryption change is finished. Run \"Sync now\" to finish it.");
   plugin.onunload();
+});
+
+describe("setting up the same vault again", () => {
+  const original = "first\nold\nlast\n";
+  const theirs = "first\nnew\nlast\n";
+  const mine = "first\nold\nlocal\n";
+
+  async function pair(
+    change: "key" | "on" | "off" | "same", notes: Record<string, string>,
+    opts: { alias?: string; conflictMode?: Settings["conflictMode"] } = {}
+  ) {
+    const api = Object.assign(new FakeServer(), newServer());
+    serve(api);
+    const a = new FakeVault();
+    const b = new FakeVault();
+    if (opts.alias) b.set(opts.alias, notes[NOTE]);
+    const store = new FakeStore();
+    const old = change === "on" ? "" : generateMasterKey();
+    const key = change === "same" ? old : change === "off" ? "" : generateMasterKey();
+    const crypto = old ? await VaultCrypto.fromText(old) : null;
+    const target = key ? await VaultCrypto.fromText(key) : null;
+    const peer = (cipher: VaultCrypto | null) => new SyncEngine({
+      api, store, vault: a, deviceName: "A", crypto: cipher, protectPercent: 100,
+    });
+    for (const [path, text] of Object.entries(notes)) a.set(path, text);
+    const source = peer(crypto);
+    await source.sync();
+
+    const disk = (app: LifecycleApp) => {
+      app.vault.adapter = {
+        list: async () => ({ files: [...b.files.keys()], folders: [] }),
+        stat: async (path: string) => {
+          const file = await b.stat(path);
+          return file && { ...file, type: "file", ctime: 1 };
+        },
+        readBinary: async (path: string) => (await b.read(path)).slice().buffer,
+        writeBinary: async (path: string, data: ArrayBuffer) => b.write(path, new Uint8Array(data)),
+        trashSystem: async (path: string) => { await b.remove(path); return true; },
+      } as never;
+    };
+    let { plugin } = await boot({ settings: baseSettings({
+      encryptionMode: old ? "encrypted" : "plaintext", masterKey: old, masterKeyBackedUp: true,
+      vaultSalt: old ? SALT : "", syncSettings: false, deviceName: "B", protectPercent: 100,
+      conflictMode: opts.conflictMode ?? "keep-both",
+    }) }, disk);
+    await plugin.syncNow();
+    expect(plugin.hasSyncedSnapshot).toBe(true);
+    for (const [path, text] of Object.entries(notes)) {
+      expect(b.text(path === NOTE && opts.alias ? opts.alias : path)).toBe(text);
+    }
+    if (old !== key) await source.migrateEncryption(target);
+    const remote = peer(target);
+    const common = store.state!.files;
+
+    async function setup(restart = false, url = SERVER) {
+      Modal.shown.length = 0;
+      const link = { v: 2 as const, url, token: "replacement", name: "B" };
+      await plugin.applySetup(key ? { ...link, mode: "encrypted", key, vaultSalt: SALT } :
+        { ...link, mode: "plaintext" });
+      await until(() => Modal.shown.length > 0, "first sync after setup");
+      type Question = { opts: { title: string; onConfirm: () => void; onCancel: () => void } };
+      let question = Modal.shown.at(-1) as unknown as Question;
+      expect(question.opts.title).toContain("first sync");
+      expect(plugin.hasSyncedSnapshot).toBe(false);
+      expect(plugin.settings.firstSyncAcknowledged).toBe(false);
+      if (restart) {
+        question.opts.onCancel();
+        await flush();
+        const data = saves(plugin).at(-1)!;
+        plugin.onunload();
+        ({ plugin } = await boot(data, disk));
+        Modal.shown.length = 0;
+        void plugin.syncNow();
+        await until(() => Modal.shown.length > 0, "first sync after restart");
+        question = Modal.shown.at(-1) as unknown as Question;
+        expect(question.opts.title).toContain("first sync");
+      }
+      await plugin.previewSync();
+      const { preview } = Modal.shown.at(-1) as unknown as { preview: SyncPreview };
+      expect(preview.continuity).toBeUndefined();
+      expect(preview.guard).toBeNull();
+      expect(api.commits).toHaveLength(0);
+      question.opts.onConfirm();
+      await until(() => saves(plugin).some(s => (s as { log?: unknown[] }).log?.length === 2), "setup pass");
+      expect(plugin.hasSyncedSnapshot).toBe(true);
+      expect(saves(plugin).at(-1)?.state).not.toHaveProperty("setupBase");
+      return { preview, plugin };
+    }
+    return { a, b, api, setup, remote, common };
+  }
+
+  it.each(["key", "on", "off", "same"] as const)("takes a peer edit without republishing old lines (%s)", async change => {
+    const { a, b, api, remote, setup } = await pair(change, { [NOTE]: original });
+    a.set(NOTE, theirs);
+    await remote.sync();
+    const { plugin, preview } = await setup(change !== "key");
+    expect(b.text(NOTE)).toBe(theirs);
+    expect(api.commits).toHaveLength(0);
+    expect(preview).toMatchObject({ pull: [{ path: NOTE, action: "write" }], push: [] });
+    expect((await remote.sync()).status).toBe("unchanged");
+    expect(a.text(NOTE)).toBe(theirs);
+    plugin.onunload();
+  });
+
+  it("publishes local edits and restores either missing side, even across a new root", async () => {
+    const { a, b, remote, setup, api } = await pair("key", {
+      [NOTE]: original, "a.md": "only there", "b.md": "only here", "peer.md": original,
+    });
+    a.delete("b.md");
+    b.delete("a.md");
+    b.set(NOTE, mine);
+    a.set("peer.md", theirs);
+    await remote.sync({ reroot: { previewedHead: api.head } });
+    expect(api.manifests.get(api.head!)?.parent).toBeNull();
+    const { plugin, preview } = await setup(true);
+    await remote.sync();
+    for (const disk of [a, b]) {
+      expect(disk.text(NOTE)).toBe(mine);
+      expect(disk.text("peer.md")).toBe(theirs);
+      expect(disk.text("a.md")).toBe("only there");
+      expect(disk.text("b.md")).toBe("only here");
+    }
+    expect(preview.pull).toEqual([{ path: "a.md", action: "write" }, { path: "peer.md", action: "write" }]);
+    expect(preview.push).toEqual([{ path: "b.md", action: "add" }, { path: NOTE, action: "update" }]);
+    b.delete("a.md");
+    await plugin.syncNow();
+    await remote.sync();
+    expect(a.files.has("a.md")).toBe(false);
+    await remote.sync({ reroot: { previewedHead: api.head } });
+    await plugin.previewSync();
+    const next = Modal.shown.at(-1) as unknown as { preview: SyncPreview };
+    expect(next.preview.continuity?.reason).toBe("replaced");
+    plugin.onunload();
+  });
+
+  it.each(["key", "same", "on", "off"] as const)("merges two edits on readable common bytes (%s)", async change => {
+    const { a, b, remote, setup } = await pair(change, { [NOTE]: original });
+    a.set(NOTE, "peer\nold\nlast\n");
+    b.set(NOTE, mine);
+    await remote.sync();
+    const { plugin, preview } = await setup(true);
+    expect(b.text(NOTE)).toBe("peer\nold\nlocal\n");
+    expect(preview).toMatchObject({ pull: [{ path: NOTE, action: "merge" }], push: [{ path: NOTE, action: "update" }] });
+    await remote.sync();
+    expect(a.text(NOTE)).toBe(b.text(NOTE));
+    plugin.onunload();
+  });
+
+  it("takes the peer edit at the disk spelling verified before setup", async () => {
+    const { a, b, remote, setup } = await pair("key", { [NOTE]: original }, { alias: "Note.md" });
+    a.set(NOTE, theirs);
+    await remote.sync();
+    const { plugin, preview } = await setup(true);
+    expect([...b.files.keys()]).toEqual(["Note.md"]);
+    expect(b.text("Note.md")).toBe(theirs);
+    expect(preview).toMatchObject({ pull: [{ path: "Note.md", action: "write" }], push: [] });
+    plugin.onunload();
+  });
+
+  it("finds the common bytes in a retained migration behind a collected parent", async () => {
+    const { a, b, api, remote, setup } = await pair("key", { [NOTE]: original });
+    const migrated = api.head!;
+    a.set(NOTE, "draft");
+    await remote.sync();
+    const gap = api.head!;
+    a.set(NOTE, "peer\nold\nlast\n");
+    b.set(NOTE, mine);
+    await remote.sync();
+    api.serveHistoryIndex = true;
+    api.manifests.delete(gap);
+    api.splices.set(api.head!, { spliceParent: migrated, pruned: 1 });
+    const { plugin, preview } = await setup();
+    expect(b.text(NOTE)).toBe("peer\nold\nlocal\n");
+    expect(preview.pull).toEqual([{ path: NOTE, action: "merge" }]);
+    plugin.onunload();
+  });
+
+  it.each(["blob", "history"])("keeps both edits without the common %s", async missing => {
+    // Both engines capture their clock at construction. Keep the conflict
+    // name stable even if the preview and pass straddle a minute boundary.
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    onTestFinished(() => { clock.mockRestore(); });
+    const { a, b, remote, setup, common, api } = await pair("key", { [NOTE]: original }, {
+      conflictMode: missing === "history" ? "largest" : "keep-both",
+    });
+    a.set(NOTE, theirs);
+    b.set(NOTE, mine);
+    await remote.sync();
+    if (missing === "blob") api.blobs.delete(common[NOTE].c!);
+    else await remote.sync({ reroot: { previewedHead: api.head } });
+    const { plugin, preview } = await setup(true);
+    const copy = plugin.lastConflicts[0]?.copy;
+    expect(copy).toMatch(/^note\.conflict-/);
+    expect(preview.pull).toEqual([{ path: copy, action: "write" }]);
+    expect(preview.push).toEqual([{ path: copy, action: "add" }, { path: NOTE, action: "update" }]);
+    await remote.sync();
+    for (const disk of [a, b]) {
+      expect(disk.text(NOTE)).toBe(mine);
+      expect(disk.text(copy!)).toBe(theirs);
+    }
+    plugin.onunload();
+  });
+
+  it("does not use another address's common version", async () => {
+    const { a, b, remote, setup } = await pair("same", { [NOTE]: original });
+    a.set(NOTE, theirs);
+    await remote.sync();
+    const { plugin, preview } = await setup(true, "https://other.example.net");
+    expect(preview.pull).toEqual([{ path: NOTE, action: "merge" }]);
+    expect(b.text(NOTE)).toContain("old");
+    expect(b.text(NOTE)).toContain("new");
+    plugin.onunload();
+  });
 });

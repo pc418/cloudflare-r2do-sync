@@ -862,6 +862,8 @@ interface PlannedAction {
   /** Never trash this source until the destination has the expected bytes. */
   after?: { disk: string; entry: FileEntry };
   copy?: string;
+  /** A known common version after setup. Missing base here means unreadable, not empty. */
+  setupMerge?: boolean;
   base: FileEntry | undefined;
   ours: FileEntry | undefined;
   theirs: FileEntry | undefined;
@@ -1295,7 +1297,9 @@ export class SyncEngine {
         const reconcile = upgrade?.state ?? this.#withTracking(prior, local);
         remoteSkipped = local.skipped;
         const mergeBase = trackedFiles(reconcile, local);
-        const paths = this.#casePaths(remoteFiles, local, previous, { tracked: mergeBase });
+        const paths = this.#casePaths(remoteFiles, local, previous, {
+          tracked: mergeBase, matched: forceKeepLocal || pushOnly ? undefined : reconcile.setupBase?.aliases,
+        });
         skippedDuringPlan = paths.skippedPaths;
         matched = paths.aliases;
         const ours = toRemote(local.files, paths.planAliases);
@@ -1334,13 +1338,14 @@ export class SyncEngine {
             )
           );
         } else {
-          const plan = this.#planRemote(
+          const plan = await this.#planRemote(
             mergeBase,
             ours,
             collisionResolution.files,
             paths.skippedPaths,
             paths.planAliases,
-            reconcile
+            reconcile,
+            remote
           );
 
           const guard = massChangeSummary(plan, ours, this.#protectPercent);
@@ -1424,6 +1429,9 @@ export class SyncEngine {
         }
         // No publication scan follows a quiet pull-only pass. Finish the
         // upgrade here, refreshing the device mtimes saved by older pulls.
+        if (serverHead === null && prior.setupBase) {
+          await this.#saveSnapshot({ lastSyncedHead: null, files: baseFiles, keyId, remoteOnly: [] });
+        }
         if (serverHead !== null && prior.remoteOnly === undefined) {
           if (upgrade) {
             const parent = await this.#api.getManifest(serverHead);
@@ -2126,14 +2134,15 @@ export class SyncEngine {
    * execution is what lets the mass-change guard veto a plan, and what lets `preview()`
    * report one without side effects.
    */
-  #planRemote(
+  async #planRemote(
     base: Record<string, FileEntry>,
     ours: Record<string, FileEntry>,
     theirs: Record<string, FileEntry>,
     untouchablePaths: Set<string>,
     aliases: Aliases,
-    state: SyncState
-  ): PlannedAction[] {
+    state: SyncState,
+    remote: Manifest | null
+  ): Promise<PlannedAction[]> {
     // While the conversion was out of scope, a peer edit could have been
     // carried as remote-only. The unchanged replacement still proves the
     // original ancestor for this plan, not for the saved parent snapshot.
@@ -2238,7 +2247,71 @@ export class SyncEngine {
         saved.plan = "none";
       }
     }
+    // Apply the old evidence only AFTER move detection, and only to a
+    // divergence at a path present on both sides. Absences stay first-sync
+    // additions. A landed journal entry already has a newer merge base.
+    if (state.setupBase) {
+      const { files, keyId } = state.setupBase;
+      const missing = new Map<string, PlannedAction[]>();
+      for (const action of actions.values()) {
+        if (action.plan !== "merge" || action.base || !Object.hasOwn(files, action.path)) continue;
+        const prior = files[action.path];
+        action.plan = planFile(prior, action.ours, action.theirs);
+        if (action.plan !== "merge" || !isMergeableText(action.diskPath)) continue;
+        action.setupMerge = true;
+        if (!this.#crypto) action.base = { ...prior, c: undefined };
+        else if (keyId === this.#crypto.keyId && prior.c) action.base = prior;
+        else {
+          const group = missing.get(prior.h) ?? [];
+          group.push(action);
+          missing.set(prior.h, group);
+        }
+      }
+      if (missing.size && remote) await this.#findMigratedBases(missing, theirs, remote);
+    }
     return [...actions.values()].filter(action => action.plan !== "none");
+  }
+
+  /** Migration preserves plaintext hashes but changes blob addresses.
+   * Find the new ciphertext in readable history, once for all divergent
+   * notes. Never ask an encrypted server for a plaintext digest or keep
+   * the former master key. A gap leaves a known but unreadable ancestor. */
+  async #findMigratedBases(
+    missing: Map<string, PlannedAction[]>, files: Record<string, FileEntry>, snapshot: Manifest
+  ): Promise<void> {
+    const read = async (id: string) => {
+      try {
+        return await this.#api.getManifest(id);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) return null;
+        throw error;
+      }
+    };
+    const seen = new Set<string>();
+    for (;;) {
+      for (const entry of Object.values(files)) {
+        const group = missing.get(entry.h);
+        if (!group || !entry.c) continue;
+        for (const action of group) action.base = entry;
+        missing.delete(entry.h);
+      }
+      if (!missing.size || !this.#envelopeIsAuthenticated(snapshot) || !snapshot.parent ||
+          seen.size >= MAX_DESCENT_STEPS || seen.has(snapshot.id)) return;
+      seen.add(snapshot.id);
+      let ancestor = await read(snapshot.parent);
+      if (!ancestor) {
+        // A retained snapshot may still supply the bytes behind a GC gap.
+        // The cursor is only a locator: verify the envelope and match the
+        // old plaintext digest; never use this as proof of descent.
+        const page = await this.#api.getHistory(1, { before: snapshot.id });
+        const next = page?.entries[0]?.id;
+        if (!next || seen.has(next) || next === snapshot.parent) return;
+        ancestor = await read(next);
+      }
+      if (!ancestor || !this.#envelopeIsAuthenticated(ancestor)) return;
+      snapshot = ancestor;
+      files = await this.#remoteFiles(snapshot);
+    }
   }
 
   /**
@@ -2308,7 +2381,7 @@ export class SyncEngine {
         const blocker = isUnderDir(from, to) ? to : isUnderDir(to, from) ? from : null;
         if (blocker) action.stage = reserveConflict(occupied, blocker, this.#deviceName, this.#now());
       }
-      if (action.plan !== "merge" || this.#conflictMode !== "keep-both") continue;
+      if (action.plan !== "merge" || (!action.setupMerge && this.#conflictMode !== "keep-both")) continue;
       const device = parkOurs(action) ? this.#deviceName : remoteDevice;
       action.copy = (parkOurs(action) ? backups.get(action.diskPath) : undefined) ??
         reserveConflict(occupied, action.diskPath, device, this.#now());
@@ -2503,7 +2576,7 @@ export class SyncEngine {
     }
 
     let remoteFiles: Record<string, FileEntry> | null = null;
-    let remoteDevice: string | null = null;
+    let remote: Manifest | null = null;
     let continuity = serverHead === null && state.lastSyncedHead !== null
       ? emptyChain(state.lastSyncedHead, 0) : undefined;
     if (serverHead === null) {
@@ -2513,7 +2586,7 @@ export class SyncEngine {
     }
     const upgrade = await this.#upgradeOnSameHead(state, serverHead);
     if (serverHead !== null && this.#needsPlan(upgrade?.state ?? state, serverHead)) {
-      const remote = await this.#api.getManifest(serverHead);
+      remote = await this.#api.getManifest(serverHead);
       const mismatch = this.#modeError(remote, serverHead);
       if (mismatch !== null) {
         return { head: serverHead, pull: [], push: [], skipped: [], guard: null, halted: mismatch };
@@ -2527,28 +2600,29 @@ export class SyncEngine {
       if (state.lastSyncedHead !== null && serverHead !== state.lastSyncedHead) {
         continuity = (await this.#verifyDescent(remote, state.lastSyncedHead, 0)) ?? undefined;
       }
-      remoteDevice = remote.device;
     }
 
     const local = upgrade?.local ?? await this.#buildSnapshot();
     const parent = remoteFiles ?? state.files;
     const mergeBase = trackedFiles(upgrade?.state ?? this.#withTracking(state, local), local);
-    const paths = this.#casePaths(parent, local, state, { tracked: mergeBase });
+    const paths = this.#casePaths(parent, local, state, {
+      tracked: mergeBase, matched: this.#mode === "push-only" ? undefined : state.setupBase?.aliases,
+    });
     const ours = toRemote(local.files, paths.planAliases);
     const finalFiles = mergePathMaps(
       this.#carry(parent, paths.skippedPaths),
       toRemote(local.files, paths.aliases)
     );
-    if (remoteFiles !== null && remoteDevice !== null) {
-      const resolved = this.#resolveRemoteCaseCollisions(parent, remoteDevice, local, paths);
+    if (remoteFiles !== null && remote !== null) {
+      const resolved = this.#resolveRemoteCaseCollisions(parent, remote.device, local, paths);
       remoteFiles = resolved.files;
       Object.assign(finalFiles, resolved.snapshotOnly);
     }
 
     if (this.#mode === "push-only") {
-      if (remoteFiles !== null && remoteDevice !== null) {
+      if (remoteFiles !== null && remote !== null) {
         const planned = this.#planPushOnly(
-          mergeBase, ours, remoteFiles, remoteDevice, paths.skippedPaths, local
+          mergeBase, ours, remoteFiles, remote.device, paths.skippedPaths, local
         );
         Object.assign(finalFiles, planned.files);
       }
@@ -2562,11 +2636,11 @@ export class SyncEngine {
       };
     }
 
-    const plan = this.#planRemote(
-      mergeBase, ours, remoteFiles ?? parent, paths.skippedPaths, paths.planAliases, state
+    const plan = await this.#planRemote(
+      mergeBase, ours, remoteFiles ?? parent, paths.skippedPaths, paths.planAliases, state, remote
     );
-    if (remoteDevice !== null && remoteFiles !== null) {
-      this.#reserveCopies(plan, state, local, remoteDevice, parent, remoteFiles);
+    if (remote !== null && remoteFiles !== null) {
+      this.#reserveCopies(plan, state, local, remote.device, parent, remoteFiles);
       this.#shapeChanges(plan, local);
     }
     const pull: PreviewAction[] = [];
@@ -2584,11 +2658,18 @@ export class SyncEngine {
           finalFiles[a.path] = a.source?.entry ?? a.theirs!;
           break;
         case "merge": {
-          if (isMergeableText(a.diskPath)) {
+          if (a.setupMerge) {
+            const merged = await this.#mergedBytes(a, await this.#fetch(a.theirs!));
+            if (merged) {
+              pull.push({ path: a.diskPath, action: "merge" });
+              finalFiles[a.path] = { ...a.ours!, h: await sha256Hex(merged) };
+              break;
+            }
+          } else if (isMergeableText(a.diskPath)) {
             pull.push({ path: a.diskPath, action: "merge" });
             break;
           }
-          const takeRemote = this.#conflictMode === "keep-both"
+          const takeRemote = a.setupMerge || this.#conflictMode === "keep-both"
             ? parkOurs(a) : conflictWinner(this.#conflictMode, a.ours!, a.theirs!) === "theirs";
           if (takeRemote) {
             pull.push({ path: a.diskPath, action: "write" });
@@ -3799,30 +3880,31 @@ export class SyncEngine {
     await this.#vault.write(diskPath, bytes, this.#expect(diskPath, ours, backup));
   }
 
+  async #mergedBytes(action: PlannedAction, theirsBytes: Uint8Array): Promise<Uint8Array | null> {
+    if (!isMergeableText(action.diskPath) || (action.setupMerge && !action.base)) return null;
+    const oursText = decodeText(await this.#readExpected(action.diskPath, action.ours!));
+    const theirsText = decodeText(theirsBytes);
+    const baseText = await this.#baseText(action.base);
+    if (oursText === null || theirsText === null || baseText === null) return null;
+    const merged = mergeText(baseText, oursText, theirsText);
+    return merged.clean ? new TextEncoder().encode(merged.text) : null;
+  }
+
   async #mergeOne(
     action: PlannedAction, local: Snapshot, out: MergeOutcome, record: RecordPull
   ): Promise<void> {
-    const { diskPath: path, base } = action;
+    const path = action.diskPath;
     const ours = action.ours!;
     const theirs = action.theirs!;
     const theirsBytes = await this.#fetch(theirs);
-
-    if (isMergeableText(path)) {
-      const oursText = decodeText(await this.#readExpected(path, ours));
-      const theirsText = decodeText(theirsBytes);
-      const baseText = await this.#baseText(base);
-      if (oursText !== null && theirsText !== null && baseText !== null) {
-        const merged = mergeText(baseText, oursText, theirsText);
-        if (merged.clean) {
-          const mergedBytes = new TextEncoder().encode(merged.text);
-          await record(path, await sha256Hex(mergedBytes));
-          await this.#writePlanned(action, mergedBytes);
-          out.merged++;
-          out.pulled++;
-          out.pulledChanges.push(this.#localChange(action, "merge", mergedBytes));
-          return;
-        }
-      }
+    const mergedBytes = await this.#mergedBytes(action, theirsBytes);
+    if (mergedBytes) {
+      await record(path, await sha256Hex(mergedBytes));
+      await this.#writePlanned(action, mergedBytes);
+      out.merged++;
+      out.pulled++;
+      out.pulledChanges.push(this.#localChange(action, "merge", mergedBytes));
+      return;
     }
 
     // No automatic resolution from here on.
@@ -3831,7 +3913,7 @@ export class SyncEngine {
       theirs: { mtime: theirs.mtime, size: theirs.size },
     };
 
-    if (this.#conflictMode !== "keep-both") {
+    if (!action.setupMerge && this.#conflictMode !== "keep-both") {
       // Overwrite mode: the loser is DISCARDED by explicit, twice-confirmed user choice.
       // Theirs stays recoverable from the snapshot chain; a local edit that was never
       // committed does not — the settings UI says so before this mode can be enabled.

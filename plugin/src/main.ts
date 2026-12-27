@@ -383,6 +383,24 @@ export function needsFirstSyncConsent(opts: {
   return !opts.acknowledged && !opts.hasSyncedSnapshot;
 }
 
+/** Even the same address may now serve an unrelated root. Retain only
+ * the merge evidence, including across a second link before the first pass. */
+function setupState(state: SyncState | null): SyncState | null {
+  if (!state) return null;
+  let setupBase = state.setupBase;
+  if (state.lastSyncedHead !== null) {
+    const files = { ...state.files };
+    const aliases = { ...state.aliases };
+    for (const path of state.remoteOnly ?? []) {
+      delete files[path];
+      delete aliases[path];
+    }
+    if (!Object.keys(files).length) return null;
+    setupBase = { files, keyId: state.keyId, aliases };
+  }
+  return setupBase ? { lastSyncedHead: null, files: {}, setupBase } : null;
+}
+
 /**
  * The one-time first-sync gate, one paragraph per entry. Exported as data so a test can prove
  * the disclaimer is actually in the dialog the user has to answer, rather than only in the
@@ -3102,7 +3120,8 @@ export default class LogSyncPlugin extends Plugin {
 
   /** The mutation half of `applySetup`, so its caller can roll the whole thing back. */
   async #applySetupFields(payload: SetupPayload, opts: { backedUp?: boolean }): Promise<void> {
-    if (endpointIdentity(payload.url) !== this.#stateServerUrl) {
+    const sameEndpoint = endpointIdentity(payload.url) === this.#stateServerUrl;
+    if (!sameEndpoint) {
       // A new vault may have no document, or only a subset of the shared keys.
       Object.assign(this.settings, extractSharedSettings(DEFAULT_SETTINGS));
       delete this.settings.carriedPolicy;
@@ -3123,7 +3142,7 @@ export default class LogSyncPlugin extends Plugin {
     // again: the reconciliation ahead of it is with a different set of remote files.
     this.settings.firstSyncAcknowledged = false;
     this.#pendingEncryptionTransition = null;
-    this.#state = null;
+    this.#state = sameEndpoint ? setupState(this.#state) : null;
     this.#sharedSettings = null;
     this.#lastConflicts = [];
     this.#suspendedToken = null;

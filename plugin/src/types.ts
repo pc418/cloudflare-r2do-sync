@@ -252,6 +252,9 @@ export interface SyncState {
   lastSyncedHead: string | null;
   /** Exact snapshot at lastSyncedHead, never rewritten to match this disk. */
   files: Record<string, FileEntry>;
+  /** Same-address setup only. Content evidence for two present versions,
+   * never a synced head, publication cache, move source or deletion authority. */
+  setupBase?: Pick<SyncState, "files" | "keyId" | "aliases">;
   /** Snapshot entries never reconciled with this disk. Missing on legacy states. */
   remoteOnly?: string[];
   /** Plugin conversions awaiting publication. The hash is the original snapshot's,
