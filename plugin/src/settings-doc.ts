@@ -57,7 +57,8 @@ const SHARED_KEYS: readonly (keyof SharedSettings)[] = [
  * Bounds a value from a *remote* document is clamped into. The settings UI refuses
  * out-of-range input instead; a peer (possibly a newer build with wider limits) already
  * accepted these, so clamping beats rejecting the whole document. Mirrors the UI ranges
- * and the worker's 100 MiB body cap; retries mirror `RETRY_DELAYS_MS` in main.ts.
+ * and the worker's 100 MiB body cap; retries mirror `RETRY_DELAYS_MS` in
+ * ui-common.ts.
  */
 const NUMBER_BOUNDS: Partial<Record<keyof SharedSettings, { min: number; max: number }>> = {
   debounceSeconds: { min: 0, max: 3600 },

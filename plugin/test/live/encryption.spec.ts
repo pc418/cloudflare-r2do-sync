@@ -38,7 +38,7 @@ async function fetchManifest(id: string): Promise<ManifestShape> {
 }
 
 /**
- * The secret textarea `secretField()` (main.ts) draws directly into a modal's content — not
+ * The secret textarea `secretField()` (modals.ts) draws directly into a modal's content — not
  * through a `Setting`, so it will not show up in `content.log.rows`. Mirrors `linkField()` in
  * device-setup.spec.ts, the offline test for the sibling export this modal shares a pattern with.
  */

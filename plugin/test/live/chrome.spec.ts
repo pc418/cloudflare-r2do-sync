@@ -10,7 +10,7 @@
 // deliberately does not alias "obsidian" — see its own comment), even though at runtime it is
 // built against the fake. So: reach the fake Plugin's recording surface through
 // `harness.recorded` (never cast `harness.plugin` directly), and never use a modal class
-// exported from src/main.ts (`DeviceSetupModal`, `ApplySetupModal`, `PasteSetupModal`, …) as a
+// exported from src/modals.ts (`DeviceSetupModal`, `ApplySetupModal`, `PasteSetupModal`, …) as a
 // type or in `instanceof` — those type against the real `Modal` and lack `contentEl.log`. Take
 // whatever is on top of `Modal.shown` (the fake, imported from `../obsidian-fake`) instead.
 import { afterEach, describe, expect, it } from "vitest";

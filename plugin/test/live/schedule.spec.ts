@@ -185,7 +185,7 @@ describe.skipIf(config === null)("How and when it syncs", () => {
     field.inputEl.fire("blur");
     expect(harness.plugin.settings.debounceSeconds).toBe(3600);
 
-    // Out of range is REFUSED, not rounded to the boundary — main.ts's `#number` control
+    // Out of range is REFUSED, not rounded to the boundary — settings-tab.ts's `#number` control
     // documents this explicitly ("refused rather than rounded"). A value sliding to the
     // nearest bound would look identical to acceptance from the notice alone.
     field.change("3601");

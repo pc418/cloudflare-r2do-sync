@@ -91,8 +91,8 @@ describe.skipIf(config === null)("This device", () => {
   it('has no "Set up another device" row at all when unconfigured — the page swaps to first-run instead', async () => {
     // FINDING vs. plan: the plan describes this as "button disabled, description says why".
     // In fact `LogSyncSettingTab.display()` swaps the whole page for `#renderFirstRun()` and
-    // returns before ever calling `#renderThisDevice()` (main.ts, the `fresh` branch around
-    // line 4414-4428) — there is no "Set up another device" row to be disabled. The real
+    // returns before ever calling `#renderThisDevice()` (settings-tab.ts, the `fresh`
+    // branch) — there is no "Set up another device" row to be disabled. The real
     // behaviour is arguably better (no dead-end button), but it is not what the plan says, so
     // this asserts what actually renders: the first-run panel's own hand-in route.
     harness = await LiveHarness.start(config!, {
