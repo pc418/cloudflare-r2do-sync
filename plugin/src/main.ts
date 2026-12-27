@@ -807,6 +807,13 @@ export default class LogSyncPlugin extends Plugin {
     });
   }
 
+  /** The next pass must cover the whole vault, but this alone must not start one. */
+  #oweAudit(): void {
+    if (this.#auditOwed) return;
+    this.#auditOwed = true;
+    this.#rememberWork();
+  }
+
   #resetWork(): void {
     this.#auditOwed = false;
     this.#eventOwed = false;
@@ -1164,10 +1171,7 @@ export default class LogSyncPlugin extends Plugin {
     if (this.#phase === "decision" || this.#unloaded) return;
     this.#journalVersion++;
     if (!this.#layoutReady) {
-      if (!this.#auditOwed) {
-        this.#auditOwed = true;
-        this.#rememberWork();
-      }
+      this.#oweAudit();
       return;
     }
     this.#engine?.markDirty(paths, { fullScan });
@@ -2346,8 +2350,8 @@ export default class LogSyncPlugin extends Plugin {
     const engine = this.#engine;
     this.#journalVersion++;
     if (engine !== null) engine.markDirty([from, to]);
-    if (!schedule) this.#auditOwed = true;
     if (schedule) this.#scheduleChanged([from, to], false);
+    else this.#oweAudit();
   }
 
   /**

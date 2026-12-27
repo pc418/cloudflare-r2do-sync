@@ -453,6 +453,35 @@ describe("the load's sweep", () => {
     expect(server.requests).not.toContain("GET /api/manifests/01HEAD");
   });
 
+  it("carries an unscheduled sweep across reload without a vault-load burst", async () => {
+    const big = bytesOf(OVER, "big");
+    const first = await syncedDevice({ "big.md": big, "small.md": bytesOf(10, "small") });
+    const { vault, server } = first;
+    // Without remoteOnly even an unrelated edit forces a full scan.
+    Object.assign(first.state, { remoteOnly: [] });
+    await first.plugin.onload();
+    layoutReady(first.app);
+    await elapse();
+    expect(vault.files.has("big.txt")).toBe(true);
+    first.plugin.onunload();
+
+    const next = makePlugin(null);
+    const saved = (first.plugin as unknown as { persisted: unknown }).persisted;
+    (next.plugin as unknown as { persisted: unknown }).persisted = JSON.parse(JSON.stringify(saved));
+    const reloaded = memoryVault(next.app, Object.fromEntries(vault.files));
+    await next.plugin.onload();
+    layoutReady(next.app);
+    await elapse(DEBOUNCE_MS * 2);
+    expect(server.requests).toEqual([]);
+    edit(next.app, reloaded, "small.md", bytesOf(12, "small v2"));
+    await elapse(DEBOUNCE_MS * 2);
+    await until(() => (lastSave(next.plugin)?.state?.files["small.md"] as Entry | undefined)?.size === 12);
+    expect(server.commits).toHaveLength(1);
+    const published = server.commits[0].files;
+    expect(Object.keys(published).sort()).toEqual(["big.txt", "small.md"]);
+    expect(published["big.txt"].h).toBe(await sha256Hex(big));
+  });
+
   it("falls back to the pre-pass sweep when the startup attempt failed, and says so", async () => {
     const big = bytesOf(OVER, "big");
     const { plugin, app, vault, server } = await syncedDevice({ "big.md": big }, { syncOnStartup: true });
