@@ -53,6 +53,23 @@ describe("pull destinations", () => {
     expect([...peer.files.keys()].map(p => peer.text(p)).join(" ")).toContain("local");
   });
 
+  it("preserves an arrival at the destination of a remote move", async () => {
+    await paired();
+    peer.rename("p.md", "moved.md");
+    await other.sync();
+    server.beforeGetBlob = () => {
+      server.beforeGetBlob = null;
+      disk.set("moved.md", "independent");
+    };
+    await device().sync();
+    await other.sync();
+    for (const vault of [disk, peer]) {
+      const text = [...vault.files.keys()].map(path => vault.text(path)).join(" ");
+      expect(text).toContain("independent");
+      expect(text).toContain("base");
+    }
+  });
+
   it("replans a deletion after the user saves during approval", async () => {
     await paired();
     peer.delete("p.md");
@@ -175,9 +192,11 @@ describe("remote-only entries", () => {
     disk.set("p.md", "ours");
     disk.set("upload.md", "initial");
     if (reason === "rescan") {
-      disk.beforeRead = (p, n) => {
-        if (p === "upload.md" && n === 3) disk.set(p, "changed");
-      };
+      const check = server.checkBlobs.bind(server);
+      vi.spyOn(server, "checkBlobs").mockImplementationOnce(async hashes => {
+        disk.set("upload.md", "changed");
+        return check(hashes);
+      });
     } else {
       const commit = server.commit.bind(server);
       vi.spyOn(server, "commit").mockImplementationOnce(async (...args) => {
@@ -189,6 +208,7 @@ describe("remote-only entries", () => {
     const pass = await device({ mode: "push-only" }).sync();
     expect(pass.conflicts).toHaveLength(1);
     expect(head()[pass.conflicts[0]]).toEqual(remote);
+    if (reason === "rescan") expect(server.blobs.get(head()["upload.md"].h)).toEqual(new TextEncoder().encode("changed"));
     await device().sync();
     expect(disk.text(pass.conflicts[0])).toBe("theirs");
   });

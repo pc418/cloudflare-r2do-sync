@@ -284,8 +284,6 @@ describe("SyncEngine.sync — what a pass asks the server about", () => {
 
     expect(server.checked).toEqual([[await hex("one"), await hex("two")]]);
   });
-
-
 });
 
 describe("SyncEngine.sync — filtering and limits", () => {

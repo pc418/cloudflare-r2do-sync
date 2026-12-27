@@ -1064,7 +1064,7 @@ export class SyncEngine {
    * mismatched inventory in memory only, so rollback starts with a listing. */
   async #saveSnapshot(state: SyncState): Promise<void> {
     this.#state = state;
-    const mismatched = Object.keys(state.aliases ?? {}).length > 0 || state.remoteOnly?.length;
+    const mismatched = Object.keys(state.aliases ?? {}).length > 0 || (state.remoteOnly?.length ?? 0) > 0;
     await this.#store.save(mismatched ? { ...state, inventory: undefined } : state);
   }
 
@@ -1194,6 +1194,7 @@ export class SyncEngine {
       let remoteSkipped: SkippedFile[] = [];
       const deleted: string[] = [];
       let skippedDuringPlan: Set<string> | undefined;
+      let pushCandidate: Snapshot | undefined;
       let pushOnlyConflictFiles = pathMap<FileEntry>();
       const pushAttemptOutcome: MergeOutcome = {
         pulled: 0,
@@ -1261,6 +1262,9 @@ export class SyncEngine {
           // the operator has explicitly overruled, and the guard would ask a question they
           // have already answered.
         } else if (pushOnly) {
+          // This branch never changes disk. Publish the same scan that decided
+          // what to preserve, not a second scan with different local edits.
+          pushCandidate = local;
           const planned = this.#planPushOnly(
             mergeBase,
             ours,
@@ -1380,8 +1384,8 @@ export class SyncEngine {
       }
 
       // What our commit will be layered on: the snapshot we are about to parent onto.
-      if (checkpoint) await checkpoint("scan");
-      const local = await buildSnapshot();
+      if (checkpoint && !pushCandidate) await checkpoint("scan");
+      const local = pushCandidate ?? await buildSnapshot();
       const { files, skipped, inventory } = local;
       let paths = this.#casePaths(baseFiles, local, previous, { matched });
       // A skipped path that became eligible during the pull has not been
@@ -2052,9 +2056,7 @@ export class SyncEngine {
       conflictDetails: [],
     };
     const paths = new Set([...Object.keys(base), ...Object.keys(ours), ...Object.keys(theirs)]);
-    const occupied = new Set(
-      [...occupiedPaths, ...Object.keys(base), ...Object.keys(theirs)].map(foldPath)
-    );
+    const occupied = reservations({ occupiedPaths }, base, theirs);
 
     for (const path of [...paths].sort()) {
       if (this.#notScanned(path) || untouchablePaths.has(path)) continue;
@@ -2332,7 +2334,9 @@ export class SyncEngine {
     if (state.remoteOnly) return state.remoteOnly.some(path => !this.#notScanned(path));
     // Old states without a complete inventory cannot prove that a missing
     // file was ever here. An empty parent has nothing to reconcile.
-    return Object.keys(state.files).some(path => !Object.hasOwn(state.inventory ?? {}, diskPath(path, state.aliases)));
+    return Object.keys(state.files).some(path =>
+      !Object.hasOwn(state.inventory ?? {}, diskPath(path, state.aliases))
+    );
   }
 
   /**
@@ -3193,7 +3197,13 @@ export class SyncEngine {
     const before = toDisk(tracked, base.aliases);
     const protectedPaths = new Set(resolved.protectedLocalPaths);
     const backups = priorBackups(base, local, remote, files);
-    for (const copy of backups.values()) protectedPaths.add(copy);
+    // A sibling lane may have failed after replacing the original. Its backup
+    // is already safe; don't move the backup itself into a nested conflict.
+    for (const { backup } of base.pendingPull ?? []) {
+      if (backup && !files[backup.path] && local.files[backup.path]?.h === backup.hash) {
+        protectedPaths.add(backup.path);
+      }
+    }
     const park = Object.keys(local.files).filter(path =>
       !protectedPaths.has(path) && !sameEntry(local.files[path], files[path]) &&
       !sameEntry(local.files[path], before[path])
@@ -3924,7 +3934,7 @@ function priorBackups(
   return copies;
 }
 
-function reservations(local: Snapshot, ...maps: Record<string, FileEntry>[]): Set<string> {
+function reservations(local: Pick<Snapshot, "occupiedPaths">, ...maps: Record<string, FileEntry>[]): Set<string> {
   const occupied = new Set<string>();
   for (const path of [...local.occupiedPaths, ...maps.flatMap(map => Object.keys(map))]) {
     occupied.add(foldPath(path));
