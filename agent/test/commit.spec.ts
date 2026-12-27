@@ -42,7 +42,7 @@ describe("uncertain commit", () => {
 
   it("recognizes its own ancestor after losing the response and another device committing", async () => {
     const { vault, append, posts, crypto } = await fixture();
-    let saved;
+    let saved: string | null = null;
     const result = await append(async (url, req) => {
       await vault.http(url, req);
       saved = vault.head;
@@ -68,6 +68,20 @@ describe("uncertain commit", () => {
     const { vault, append, posts } = await fixture();
     await expect(append(async (url, req) => vault.http(url.replace("/commit", "/head"), req)))
       .rejects.toThrow("The server did not confirm this write, so it may or may not be saved. Read the note before trying again.");
+    expect(posts()).toBe(1);
+  });
+
+  it("does not trust an unauthenticated link claiming another device won", async () => {
+    const { vault, append, crypto, posts } = await fixture();
+    const base = vault.head;
+    await expect(append(async (url, req) => {
+      await vault.http(url, req);
+      const id = await seed(vault, crypto, { "note.md": "device" });
+      const child = vault.manifests.get(id);
+      if (child === undefined) throw new Error("missing fixture");
+      vault.manifests.set(id, { ...child, parent: base });
+      throw new Error("lost reply");
+    })).rejects.toThrow(/may or may not be saved/);
     expect(posts()).toBe(1);
   });
 
