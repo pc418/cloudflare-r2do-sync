@@ -149,6 +149,17 @@ describe("shared settings document", () => {
     );
   });
 
+  it("does not insert an established salt into an authenticated v3 envelope", async () => {
+    const { token } = await mintToken();
+    const original = encDoc({ v: 3, rev: 1, vaultSalt: VAULT_SALT });
+    expect((await put(token, original)).status).toBe(200);
+    const res = await put(token, encDoc({ v: 3, rev: 2 }));
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: { code: "vault_salt_conflict" } });
+    expect(await (await SELF.fetch(URL, authed(token))).json()).toEqual(original);
+    expect((await put(token, encDoc({ ...original, rev: 2 }))).status).toBe(200);
+  });
+
   it("allows a valid vault salt to be established after saltless settings", async () => {
     const { token } = await mintToken();
     expect((await put(token, plainDoc())).status).toBe(200);

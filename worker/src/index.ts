@@ -70,7 +70,8 @@ async function putSettings(env: Env, incoming: SettingsDoc): Promise<SettingsPut
 
     if (
       existing?.vaultSalt !== undefined &&
-      incoming.vaultSalt !== undefined &&
+      // A missing salt is authenticated too. Only legacy documents can inherit it.
+      (incoming.v === 3 || incoming.vaultSalt !== undefined) &&
       incoming.vaultSalt !== existing.vaultSalt
     ) {
       return { ok: false, code: "vault_salt_conflict" };
