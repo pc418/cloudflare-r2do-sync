@@ -80,7 +80,7 @@ function persisted(over: PersistedData = {}): PersistedData {
     settings: { ...CONFIGURED, firstSyncAcknowledged: true },
     state: { lastSyncedHead: "01HEAD", files: {}, keyId: null, lines: {} },
     stateServerUrl: CONFIGURED.serverUrl,
-    sharedSettings: { updatedAt: 5, device: "other" },
+    sharedSettings: { rev: { rev: 1, updatedAt: 5, device: "other" }, fingerprint: "old" },
     ...over,
   };
 }
@@ -104,6 +104,12 @@ function lastSave(plugin: LogSyncPlugin): PersistedData {
   return saves[saves.length - 1];
 }
 
+/** Outcomes of the passes that ran, oldest first, from what the device persisted. */
+const outcomes = (plugin: LogSyncPlugin): string[] =>
+  ((lastSave(plugin) as { log?: { status: string }[] } | undefined)?.log ?? [])
+    .map((e) => e.status)
+    .reverse();
+
 /**
  * An ordinary load decides what to keep in memory and writes nothing; the next save is what
  * commits that decision. Flushing through the public method is how a test observes it
@@ -114,16 +120,24 @@ async function flushToDisk(plugin: LogSyncPlugin): Promise<PersistedData> {
   return lastSave(plugin);
 }
 
-/** A server that answers an empty vault, so a consented pass can run to completion. */
-function okServer(): void {
+/** Match persisted() unless the test explicitly starts with no snapshot. */
+function okServer(head: string | null = "01HEAD"): void {
   requestUrlMock.impl = async (req) => {
-    const url = (req as { url: string }).url;
-    if (url.endsWith("/api/head")) return { status: 200, text: '{"head":null}', json: { head: null } };
-    if (url.endsWith("/api/settings")) {
+    const { url, method } = req as { url: string; method: string };
+    if (url.endsWith("/api/head")) return { status: 200, text: JSON.stringify({ head }), json: { head } };
+    if (url.endsWith("/api/manifests/01HEAD")) {
+      const manifest = {
+        v: 1, id: "01HEAD", parent: null, device: "other", createdAt: "2026-08-20T00:00:00.000Z", files: {},
+      };
+      return { status: 200, text: JSON.stringify(manifest), json: manifest };
+    }
+    if (url.endsWith("/api/settings") && method !== "PUT") {
       return { status: 404, text: "{}", json: { error: { code: "not_found", message: "none" } } };
     }
+    if (url.endsWith("/api/blobs/check")) return { status: 200, text: "{}", json: { missing: [] } };
     if (url.endsWith("/api/commit")) {
-      return { status: 200, text: "{}", json: { head: "01NEWHEAD" } };
+      head = "01NEWHEAD";
+      return { status: 200, text: JSON.stringify({ head }), json: { head } };
     }
     return { status: 200, text: "{}", json: {} };
   };
@@ -292,7 +306,7 @@ describe("first-sync consent", () => {
     const { plugin, app } = unconsented();
     await plugin.onload();
     emptyVault(app);
-    okServer();
+    okServer(null);
 
     const pass = plugin.syncNow();
     await flush();
@@ -309,7 +323,7 @@ describe("first-sync consent", () => {
     const { plugin, app } = unconsented();
     await plugin.onload();
     emptyVault(app);
-    okServer();
+    okServer(null);
 
     const pass = plugin.syncNow();
     await flush();
@@ -331,7 +345,7 @@ describe("first-sync consent", () => {
     const { plugin, app } = unconsented();
     vaultWithANote(app);
     await plugin.onload();
-    okServer();
+    okServer(null);
 
     void plugin.syncNow();
     await flush();
@@ -635,8 +649,10 @@ describe("registration and teardown", () => {
     const sinceLastPass = Date.now() - lastPassAt;
     await plugin.onload();
     layoutReady(app);
-    await flush();
-    await flush();
+    if (plugin.settings.syncOnStartup) {
+      // Start the gap at a completed pass, not a request still inside the scheduler.
+      await vi.waitFor(() => expect(outcomes(plugin)).toEqual(["unchanged"]));
+    }
     const now = Date.now();
     const clock = vi.spyOn(Date, "now").mockReturnValue(now + sinceLastPass);
     try {
@@ -644,6 +660,9 @@ describe("registration and teardown", () => {
       resumeHandler(plugin)();
       await flush();
       await flush();
+      if (requestUrlMock.calls.length > 0) {
+        await vi.waitFor(() => expect(outcomes(plugin)).toEqual(["unchanged", "unchanged"]));
+      }
       return requestUrlMock.calls.length;
     } finally {
       clock.mockRestore();
@@ -1076,7 +1095,7 @@ describe("the silent level", () => {
       if (url.endsWith("/api/head")) {
         fireSettingsPush?.();
         fireSettingsPush = null;
-        return { status: 200, text: '{"head":null}', json: { head: null } };
+        return { status: 200, text: '{"head":"01HEAD"}', json: { head: "01HEAD" } };
       }
       if (url.endsWith("/api/commit")) return { status: 200, text: "{}", json: { head: "01NEWHEAD" } };
       return { status: 200, text: "{}", json: {} };
@@ -1115,23 +1134,7 @@ describe("the silent level", () => {
       syncSettings: false,
     });
     vaultWithANote(app);
-    // A server that can actually take a commit: `okServer` answers `{}` to the blob check,
-    // and a pass that cannot upload never reaches a snapshot id to print.
-    let head: string | null = null;
-    requestUrlMock.impl = async (req) => {
-      const { url } = req as { url: string };
-      if (url.endsWith("/api/head")) {
-        return { status: 200, text: "{}", json: { head } };
-      }
-      if (url.endsWith("/api/blobs/check")) {
-        return { status: 200, text: "{}", json: { missing: [] } };
-      }
-      if (url.endsWith("/api/commit")) {
-        head = "01NEWHEAD";
-        return { status: 200, text: "{}", json: { head } };
-      }
-      return { status: 200, text: "{}", json: {} };
-    };
+    okServer();
     await plugin.onload();
     Notice.shown.length = 0;
 
@@ -2026,7 +2029,7 @@ describe("applySetup called programmatically", () => {
     await plugin.onload();
     const before = structuredClone(await flushToDisk(plugin));
     expect(before.state).toMatchObject({ lastSyncedHead: "01HEAD" });
-    expect(before.sharedSettings).toMatchObject({ device: "other" });
+    expect(before.sharedSettings).toMatchObject({ rev: { rev: 1, updatedAt: 5, device: "other" } });
 
     // The save is what fails — the shape the review named, where the write can reject after
     // every field has already been assigned.
@@ -2120,12 +2123,6 @@ describe("startup readiness gate", () => {
 
   const headCalls = () =>
     requestUrlMock.calls.filter((c) => (c as { url: string }).url.endsWith("/api/head")).length;
-
-  /** Outcomes of the passes that ran, oldest first, from what the device persisted. */
-  const outcomes = (plugin: LogSyncPlugin): string[] =>
-    ((lastSave(plugin) as { log?: { status: string }[] } | undefined)?.log ?? [])
-      .map((e) => e.status)
-      .reverse();
 
   /** Every event the vault fires for its existing files while it loads. */
   function vaultLoadBurst(app: LifecycleApp): void {
