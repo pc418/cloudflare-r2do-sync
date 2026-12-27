@@ -279,10 +279,9 @@ describe("renameLargeMarkdown", () => {
 
   it("stops between files when asked, and names what it did not reach", async () => {
     const fs = memoryFs({ "a.md": bytesOf(OVER, "a"), "b.md": bytesOf(OVER, "b"), "c.md": bytesOf(OVER, "c") });
-    let checks = 0;
     const out = await renameLargeMarkdown(fs.files.keys(), fs, {
       rules: RULES,
-      shouldStop: () => (++checks > 1 ? "the vault is being rewritten" : null),
+      shouldStop: () => (fs.files.has("a.txt") ? "the vault is being rewritten" : null),
     });
     expect(out.renamed).toEqual([{ from: "a.md", to: "a.txt" }]);
     expect(out.stopped).toBe("the vault is being rewritten");

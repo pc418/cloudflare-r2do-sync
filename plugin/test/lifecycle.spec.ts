@@ -1872,6 +1872,31 @@ describe("removing empty folders", () => {
     expect(Notice.shown.join(" ")).toContain("no empty folders");
   });
 
+  it("blocks a replacement scheduler behind cleanup started during a rebuild", async () => {
+    const { plugin, app } = idle({ syncSettings: false });
+    const tree = vaultTree(app, { folders: ["ghost"] });
+    okServer();
+    await plugin.onload();
+    await plugin.removeEmptyFolders();
+    let releaseSave = () => {};
+    vi.spyOn(plugin, "saveData").mockImplementationOnce(() => new Promise<void>(r => (releaseSave = r)));
+    const save = plugin.saveSettings();
+    let releaseRemoval = () => {};
+    let started = false;
+    tree.beforeRmdir = () => new Promise<void>(r => { started = true; releaseRemoval = r; });
+    const cleanup = confirmAndWait();
+    await vi.waitFor(() => expect(started).toBe(true));
+    releaseSave();
+    await save;
+    const pass = plugin.syncNow();
+    await flush();
+    expect(requestUrlMock.calls).toEqual([]);
+    releaseRemoval();
+    await Promise.all([cleanup, pass]);
+    expect(tree.removed).toEqual(["ghost"]);
+    expect(requestUrlMock.calls.length).toBeGreaterThan(0);
+  });
+
   it("says it is waiting, not removing, while something else holds the lane", async () => {
     // The wait can be a whole sync pass plus its retry backoff. Two cleanups are the cheapest
     // way to occupy the lane deterministically; what is being pinned is the wording, which
@@ -2282,6 +2307,7 @@ describe("startup readiness gate", () => {
     await elapse(DEBOUNCE_MS * 4);
     expect(headCalls()).toBe(0);
 
+    await plugin.saveSettings(); // Retiring the engine must not discharge the audit.
     // The first edit after layout-ready runs a pass, and that pass audits the whole vault —
     // including the startup change nobody journaled for it.
     vault.content.set("n0.md", text("n0.md", 2));
@@ -2304,6 +2330,30 @@ describe("startup readiness gate", () => {
     expect(vault.lists).toBe(1);
     expect(vault.reads).toEqual(["n1.md"]);
     expect(outcomes(plugin)).toEqual(["committed", "committed"]);
+  });
+
+  it.each(["before", "during", "restart"])("preserves a debounced edit %s a rebuild", async when => {
+    const { plugin, app } = startup({ syncOnStartup: false });
+    await plugin.onload();
+    layoutReady(app);
+    if (when !== "during") app.vault.fire("modify", { path: "n0.md" });
+    plugin.settings.deviceName = "phone";
+    const save = plugin.saveSettings();
+    if (when === "during") app.vault.fire("modify", { path: "n0.md" });
+    await save;
+    let active = plugin;
+    if (when === "restart") {
+      plugin.onunload();
+      const next = makePlugin(lastSave(plugin));
+      active = next.plugin;
+      countingVault(next.app);
+      await active.onload();
+      layoutReady(next.app);
+    }
+    await elapse(DEBOUNCE_MS * 2);
+    expect(headCalls()).toBe(1);
+    await awaitRecordedPasses(active, 1);
+    expect(outcomes(active)).toEqual(["committed"]);
   });
 
   it("keeps the periodic timer and the mobile resume from starting a pass before layout-ready", async () => {

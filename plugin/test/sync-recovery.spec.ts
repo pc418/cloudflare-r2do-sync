@@ -701,6 +701,29 @@ describe("a pass that never settled", () => {
     expect(headCalls()).toBe(1);
   });
 
+  it("remembers a refused edit across restart and discharges it only once", async () => {
+    fakeClock();
+    const { device, disk } = await launchCoolingDown({ intervalMinutes: 0, syncOnStartup: false });
+    layoutReady(device.app);
+    device.app.vault.fire("modify", { path: PATHS[0] });
+    await elapse(DEBOUNCE_MS);
+    device.plugin.onunload();
+    const next = boot(dataJsonOf(device), disk);
+    await next.plugin.onload();
+    layoutReady(next.app);
+    await vi.advanceTimersByTimeAsync(record(disk).cooldown!.until - Date.now());
+    expect(headCalls()).toBe(1);
+    await until(() => completedPasses(next) === 1, "replacement audit");
+    await elapse(DEBOUNCE_MS);
+    expect(next.vault.reads).toContain(PATHS[1]);
+    next.plugin.onunload();
+    const again = boot(dataJsonOf(next), disk);
+    await again.plugin.onload();
+    layoutReady(again.app);
+    await elapse(DEBOUNCE_MS * 2);
+    expect(headCalls()).toBe(1);
+  });
+
   it("runs nothing at the deadline when the cooldown refused nothing", async () => {
     fakeClock();
     const { device, disk } = await launchCoolingDown({ intervalMinutes: 0, syncOnStartup: false });

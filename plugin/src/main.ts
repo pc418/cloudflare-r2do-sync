@@ -304,6 +304,8 @@ export interface Settings {
    * because it relieves this device's indexer. The explicit rename button ignores it.
    */
   largeMarkdownAsText: boolean;
+  /** Path-free local obligations. Older releases carry unknown settings through a save. */
+  automaticWork?: "event" | "cooldown" | "audit";
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -686,7 +688,32 @@ export default class LogSyncPlugin extends Plugin {
    * A vault event arrived before layout-ready. It cannot be told apart from the load burst, so
    * instead of a pass it leaves a full audit owed, which the next pass of any kind pays.
    */
-  #auditOwedBeforeReady = false;
+  #auditOwed = false;
+  #eventOwed = false;
+  #journalVersion = 0;
+
+  #rememberWork(): void {
+    void this.#persist().catch((error: unknown) => {
+      this.#sayUnwatched("problems", `error: ${message(error)}`, 10_000);
+    });
+  }
+
+  #resetWork(): void {
+    this.#auditOwed = false;
+    this.#eventOwed = false;
+    this.#cooldownPaid = this.#cooldownRefused;
+    this.#largeMdPending.clear();
+    this.#largeMdFullOwed = true;
+    if (this.#cooldownTimer !== null) window.clearTimeout(this.#cooldownTimer);
+    this.#cooldownTimer = null;
+  }
+
+  #resumeWork(): void {
+    if (!this.#layoutReady || this.#unloaded || this.#needsConsent()) return;
+    if (this.#cooldownOwed) this.#armOwedPass();
+    else if (this.#eventOwed && !this.automaticSyncPaused) this.#scheduler?.notifyChange();
+  }
+
   /**
    * The recovery record: an active marker around every scheduled pass, the streak of passes
    * that never settled, and the cooldown a long streak starts. Loaded before any automatic
@@ -699,8 +726,6 @@ export default class LogSyncPlugin extends Plugin {
   #largeMdFullOwed = true;
   /** A drain is already queued, so further events only add paths for it to take. */
   #largeMdDrainQueued = false;
-  /** A rename happened with no engine to journal it, so the next engine owes a full audit. */
-  #largeMdAuditOwed = false;
   /** Destinations and matching sources of our renames; an unrelated event must not be hidden. */
   readonly #ownRenames = new Map<string, string>();
   /**
@@ -804,6 +829,13 @@ export default class LogSyncPlugin extends Plugin {
       this.settings.accessToken = "";
     }
     this.#bindIdentity();
+    if (sameEndpoint) {
+      const work = this.settings.automaticWork;
+      if (work === "cooldown") this.#cooldownRefused++;
+      this.#eventOwed = work === "event";
+      this.#auditOwed = work === "audit" || this.#eventOwed || this.#cooldownOwed;
+    }
+    delete this.settings.automaticWork;
     this.#state = sameEndpoint ? (data?.state ?? null) : null;
     // A hand-edited `data.json` can point this device at a different vault between loads.
     // Dropping the cached head without dropping the consent leaves the flag alone to
@@ -946,8 +978,7 @@ export default class LogSyncPlugin extends Plugin {
     // user's choice is the one in force when the pass would start.
     this.app.workspace.onLayoutReady(() => {
       this.#layoutReady = true;
-      if (this.#auditOwedBeforeReady) {
-        this.#auditOwedBeforeReady = false;
+      if (this.#auditOwed) {
         // Not scheduled, only owed: with "Sync on startup" off nothing may start here, and
         // with it on the startup pass below is already a full audit and pays this.
         this.#engine?.markDirty([], { fullScan: true });
@@ -956,6 +987,7 @@ export default class LogSyncPlugin extends Plugin {
       // the lane first; it schedules nothing, so "Sync on startup" off stays off.
       this.#requestLargeMarkdownDrain();
       if (this.settings.syncOnStartup) void this.#autoSync();
+      else this.#resumeWork();
     });
 
     // Deferred to layout-ready: the status bar and the mobile nav bar are both Obsidian's own
@@ -1006,9 +1038,13 @@ export default class LogSyncPlugin extends Plugin {
   #scheduleChanged(paths: readonly string[], fullScan: boolean): void {
     // While a decision is pending, an automatic pass would re-run the whole plan and
     // silently re-park it. Manual syncs still work — that is how the user answers.
-    if (this.#phase === "decision") return;
+    if (this.#phase === "decision" || this.#unloaded) return;
+    this.#journalVersion++;
     if (!this.#layoutReady) {
-      this.#auditOwedBeforeReady = true;
+      if (!this.#auditOwed) {
+        this.#auditOwed = true;
+        this.#rememberWork();
+      }
       return;
     }
     this.#engine?.markDirty(paths, { fullScan });
@@ -1024,6 +1060,10 @@ export default class LogSyncPlugin extends Plugin {
         hasSyncedSnapshot: this.hasSyncedSnapshot,
       })
     ) return;
+    if (!this.#eventOwed) {
+      this.#eventOwed = true;
+      this.#rememberWork();
+    }
     this.#scheduler?.notifyChange();
   }
 
@@ -1103,7 +1143,9 @@ export default class LogSyncPlugin extends Plugin {
    */
   #oweAfterCooldown(): void {
     if (!this.recoveryPaused) return;
+    const first = !this.#cooldownOwed;
     this.#cooldownRefused++;
+    if (first) this.#rememberWork();
     // Edits refused meanwhile are journaled, but startup and resume owe a whole-vault audit.
     this.#engine?.markDirty([], { fullScan: true });
     this.#armOwedPass();
@@ -1238,7 +1280,7 @@ export default class LogSyncPlugin extends Plugin {
     if (resumed) this.#engine?.markDirty([], { fullScan: true });
     this.#renderStatus();
     // Ending a cooldown early ends it: a request it refused is answered now, not at the deadline.
-    if (resumed) this.#armOwedPass();
+    if (resumed) this.#resumeWork();
     return resumed;
   }
 
@@ -1682,8 +1724,7 @@ export default class LogSyncPlugin extends Plugin {
     // scheduler's serialisation. The marker is on disk before the engine does any work, and is
     // cleared only once the pass settles; a process killed in between leaves it for the next load.
     const engine = this.#engine;
-    if (this.#largeMdAuditOwed) {
-      this.#largeMdAuditOwed = false;
+    if (this.#auditOwed || this.#eventOwed || this.#cooldownOwed) {
       engine.markDirty([], { fullScan: true });
     }
     const marked = {
@@ -1707,13 +1748,21 @@ export default class LogSyncPlugin extends Plugin {
           }
           // The engine takes its journal as it starts: refusals up to here are in this pass.
           const covers = this.#cooldownRefused;
+          const version = this.#journalVersion;
           const result = await engine.sync(opts);
           await this.#largeMarkdownInPass(generation, result);
           if (token !== null) await diagnostics?.finishPass(token, { result });
-          this.#cooldownPaid = Math.max(this.#cooldownPaid, covers);
+          if (generation !== this.#generation) return result;
+          if (result.status === "committed" || result.status === "pulled" || result.status === "unchanged") {
+            this.#cooldownPaid = Math.max(this.#cooldownPaid, covers);
+            if (version === this.#journalVersion) {
+              this.#eventOwed = false;
+              this.#auditOwed = false;
+            }
+          }
           // Refused after this pass took its journal: owed a pass of its own, now that the
           // cooldown this one settled has ended, not at the old deadline.
-          this.#armOwedPass();
+          if (this.#cooldownRefused > covers) this.#armOwedPass();
           return result;
         } catch (error) {
           if (token !== null) await diagnostics?.finishPass(token, { error });
@@ -1752,8 +1801,7 @@ export default class LogSyncPlugin extends Plugin {
     this.#renderStatus();
     // Work that a retired scheduler dropped, or that a settings change just switched on.
     this.#requestLargeMarkdownDrain();
-    // A cooldown's owed pass that came due while there was no scheduler to take it.
-    this.#armOwedPass();
+    this.#resumeWork();
   }
 
   /**
@@ -2153,8 +2201,9 @@ export default class LogSyncPlugin extends Plugin {
   /** Journals one of our renames, and asks for a pass through the ordinary event gates. */
   #journalRename(from: string, to: string, schedule: boolean): void {
     const engine = this.#engine;
+    this.#journalVersion++;
     if (engine !== null) engine.markDirty([from, to]);
-    else this.#largeMdAuditOwed = true;
+    if (!schedule) this.#auditOwed = true;
     if (schedule) this.#scheduleChanged([from, to], false);
   }
 
@@ -2164,7 +2213,7 @@ export default class LogSyncPlugin extends Plugin {
    * scheduler created after it, and a pass never waits for maintenance queued after it
    * started, so neither can end up waiting on the other.
    */
-  #runMaintenance<T>(op: () => Promise<T>): Promise<T> {
+  #runMaintenance<T>(op: () => Promise<T>, hooks?: ExclusiveHooks): Promise<T> {
     if (this.#unloaded) return Promise.reject(new Error("the plugin was unloaded"));
     const local = this.#localMaintenance;
     const scheduler = this.#scheduler;
@@ -2172,13 +2221,14 @@ export default class LogSyncPlugin extends Plugin {
       return scheduler.runExclusive(async () => {
         await local;
         return await op();
-      });
+      }, hooks);
     }
     // A rebuild hides its scheduler before the old pass has drained; wait for that pass.
     const drain = this.#schedulerDrain;
     const run = local.then(async () => {
       await drain;
       if (this.#unloaded) throw new Error("the plugin was unloaded");
+      hooks?.onStart?.();
       return await op();
     });
     this.#localMaintenance = run.then(
@@ -2707,6 +2757,9 @@ export default class LogSyncPlugin extends Plugin {
       settings: { ...this.settings },
       pending: this.#pendingEncryptionTransition,
       suspendedToken: this.#suspendedToken,
+      auditOwed: this.#auditOwed,
+      eventOwed: this.#eventOwed,
+      cooldownPaid: this.#cooldownPaid,
       conflicts: this.#lastConflicts,
       state: this.#state,
       shared: this.#sharedSettings,
@@ -2726,6 +2779,9 @@ export default class LogSyncPlugin extends Plugin {
       Object.assign(this.settings, before.settings);
       this.#bindIdentity(true);
       this.#suspendedToken = before.suspendedToken;
+      this.#auditOwed = before.auditOwed;
+      this.#eventOwed = before.eventOwed;
+      this.#cooldownPaid = before.cooldownPaid;
       this.#lastConflicts = before.conflicts;
       this.#pendingEncryptionTransition = before.pending;
       this.#state = before.state;
@@ -2784,6 +2840,7 @@ export default class LogSyncPlugin extends Plugin {
     this.#sharedSettings = null;
     this.#lastConflicts = [];
     this.#suspendedToken = null;
+    this.#resetWork();
     this.#stateServerUrl = endpointIdentity(payload.url);
     this.#bindIdentity(true);
     await this.saveSettings();
@@ -3296,22 +3353,12 @@ export default class LogSyncPlugin extends Plugin {
     // Checked before anything is queued: these rewrites run for as long as they run, and a
     // button that waits minutes is the dead-button complaint again rather than a fix for it.
     if (this.#vaultRewrite !== null) throw new Error(this.#vaultRewrite);
-    const scheduler = this.#scheduler;
-    if (scheduler !== null) return await scheduler.runExclusive(run, hooks);
-    // A rebuild hides its scheduler immediately, then drains the old one before installing
-    // the replacement. Waiting here avoids racing the old pass; re-checking afterwards lets
-    // the operation join the replacement's lane if configuration is still usable. With no
-    // scheduler after the drain, no pass can overlap a direct local mutation.
-    //
-    // Deliberately no `onQueued`: on a device that cannot sync at all — no server URL, no
-    // key — this is the ordinary path and the drain is already resolved, so announcing a wait
-    // for "the current sync" would describe a pass that does not exist.
-    await this.#schedulerDrain;
-    if (this.#vaultRewrite !== null) throw new Error(this.#vaultRewrite);
-    const replacement = this.#scheduler;
-    if (replacement !== null) return await replacement.runExclusive(run, hooks);
-    hooks?.onStart?.();
-    return await run();
+    const identity = this.#identity;
+    return await this.#runMaintenance(async () => {
+      this.#checkIdentity(identity);
+      if (this.#vaultRewrite !== null) throw new Error(this.#vaultRewrite);
+      return await run();
+    }, hooks);
   }
 
   /**
@@ -3613,7 +3660,11 @@ export default class LogSyncPlugin extends Plugin {
 
   async #persist(acknowledge = false): Promise<void> {
     const data = {
-      settings: { ...this.settings, firstSyncAcknowledged: acknowledge || this.settings.firstSyncAcknowledged },
+      settings: {
+        ...this.settings,
+        automaticWork: this.#cooldownOwed ? "cooldown" : this.#eventOwed ? "event" : this.#auditOwed ? "audit" : undefined,
+        firstSyncAcknowledged: acknowledge || this.settings.firstSyncAcknowledged,
+      },
       state: this.#state,
       stateServerUrl: this.#stateServerUrl,
       suspendedToken: this.#suspendedToken,
@@ -3626,7 +3677,7 @@ export default class LogSyncPlugin extends Plugin {
     } satisfies PersistedData;
     const identity = this.#identity;
     const save = this.#persistChain.then(() => {
-      if (identity === this.#identity) return this.saveData(data);
+      if (identity === this.#identity || (this.#unloaded && identity === this.#identity - 1)) return this.saveData(data);
     });
     this.#persistChain = save.catch(() => {});
     await save;
@@ -3648,6 +3699,7 @@ export default class LogSyncPlugin extends Plugin {
         this.settings.accessToken = this.#suspendedToken.token;
         this.#suspendedToken = null;
       }
+      this.#resetWork();
       this.#lastConflicts = [];
       this.#pendingEncryptionTransition = null;
       this.#state = null;
