@@ -215,3 +215,18 @@ it.each([true, false])("a partial pull does not turn an ambiguous move into a un
   expect(disk.text("b.md")).toBe("edited");
   expect(disk.text("z.md")).toBe("base");
 });
+
+it.each(["b.md", "A.md"])("preserves an edit exceeding the scan limit after moving to %s", async dest => {
+  await seed();
+  disk.rename("a.md", dest);
+  peer.set("a.md", "larger edit");
+  await other.sync();
+  const engine = device({ maxBlobBytes: 5 });
+  const preview = await engine.preview();
+  const pass = await engine.sync();
+  await other.sync();
+  expect(peer.text("a.md")).toBe("larger edit");
+  expect(disk.text(dest === "A.md" ? dest : "a.md")).toBe("larger edit");
+  expect(names()).toEqual(dest === "A.md" ? ["a.md"] : ["a.md", dest]);
+  expect(preview.push).toEqual(pass.pushedChanges.map(({ path, action }) => ({ path, action })));
+});

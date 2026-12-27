@@ -1958,7 +1958,12 @@ export class SyncEngine {
           if (movedThere.get(path) === priorPath) aliases[path] = disk;
         } else if (priorPath === path && prior !== disk) {
           movedHere ??= movePairs(tracked, toRemote(local.files, base.aliases ?? {}));
-          if (movedHere.get(disk) === path) renames[path] = prior!;
+          if (movedHere.get(disk) === path) {
+            // A case-only move cannot keep two physical paths on every
+            // device. Use the verified spelling and carry the old key.
+            if (remote[path].size > this.#maxBlobBytes) aliases[path] = disk;
+            else renames[path] = prior!;
+          }
         }
       }
     }
@@ -2135,6 +2140,10 @@ export class SyncEngine {
       const target = actions.get(dest);
       const source = actions.get(from);
       if (!source || !target || !source.theirs || target.theirs || sameEntry(source.theirs, source.base)) continue;
+      // The publication scan cannot carry an oversized result under a new
+      // key: it can only carry entries already on the parent. Keep both
+      // paths under the ordinary edit-vs-delete rule in that case.
+      if (source.theirs.size > this.#maxBlobBytes) continue;
       const prior = outstanding.get(from);
       if (prior?.disk === source.diskPath && prior.remote?.h === source.theirs.h) continue;
       // Our old name stays absent; the remote version of that name is
