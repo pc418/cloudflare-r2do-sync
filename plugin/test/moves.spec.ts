@@ -138,3 +138,19 @@ it("keeps the source until a remote move has a verified destination", async () =
   await device().sync();
   expect([...disk.files.keys()]).toEqual(["z.md"]);
 });
+
+it.each([true, false])("keeps one spelling when an edit follows a case change (remote move: %s)", async remoteMove => {
+  await seed();
+  (remoteMove ? peer : disk).rename("a.md", "A.md");
+  (remoteMove ? disk : peer).set("a.md", "edited");
+  await other.sync();
+  const engine = device();
+  expect((await engine.preview()).push.some(item => item.path.includes(".conflict-"))).toBe(false);
+  await engine.sync();
+  await other.sync();
+  expect(names()).toEqual(["A.md"]);
+  for (const v of [peer, disk]) {
+    expect(v.files.size).toBe(1);
+    expect(v.text([...v.files.keys()][0])).toBe("edited");
+  }
+});

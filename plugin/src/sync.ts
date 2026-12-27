@@ -1870,6 +1870,10 @@ export class SyncEngine {
     const skippedPaths = untouchable(local.skipped);
     const onDisk = groupPaths(local.occupiedPaths);
     const inSnapshot = groupPaths(Object.keys(remote).sort());
+    // Establish a new, case-only correspondence across an edit only with
+    // the same unique content evidence required for an ordinary move.
+    let movedHere: Map<string, string> | undefined;
+    let movedThere: Map<string, string> | undefined;
     const before = remote === tracked ? inSnapshot : groupPaths(Object.keys(tracked));
     for (const [fold, group] of inSnapshot) {
       const diskGroup = onDisk.get(fold);
@@ -1914,6 +1918,14 @@ export class SyncEngine {
         renames[path] = prior;
       } else if (identical) {
         aliases[path] = disk;
+      } else if (!materialising && priorPath && this.#mode !== "push-only") {
+        if (prior === disk && priorPath !== path) {
+          movedThere ??= movePairs(tracked, remote);
+          if (movedThere.get(path) === priorPath) aliases[path] = disk;
+        } else if (priorPath === path && prior !== disk) {
+          movedHere ??= movePairs(tracked, toRemote(local.files, base.aliases ?? {}));
+          if (movedHere.get(disk) === path) renames[path] = prior!;
+        }
       }
     }
 
@@ -1982,7 +1994,14 @@ export class SyncEngine {
     };
 
     for (const [fold, group] of paths.inSnapshot) {
-      if (paths.renames[group[0]]) continue;
+      if (paths.renames[group[0]]) {
+        // An edit to the old remote name still has to follow a local move.
+        const path = group[0];
+        if (this.#mode !== "push-only" && !sameEntry(paths.base.files[path], remote[path])) {
+          files[path] = remote[path];
+        }
+        continue;
+      }
       if (paths.aliases[group[0]] || (
         group.length === 1 && paths.skippedPaths.has(group[0])
       )) {
