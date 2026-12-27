@@ -391,20 +391,23 @@ describe("runGc", () => {
     expect(rebuilt.retainedManifests).toBe(2);
   });
 
-  it.each([false, true])("refuses a legacy broken ordinary link (already indexed: %s)", async (ready) => {
+  it.each([false, true])("refuses a legacy broken ordinary link beside a harmless extra (already indexed: %s)", async (ready) => {
     const h = await seedBlob("only older history names me");
     const a = makeManifest({ files: { note: { h } } });
     const b = makeManifest({ parent: a.id, files: {} });
     const c = makeManifest({ parent: b.id, files: {} });
     for (const m of [a, b, c]) await publish(m, m.parent);
     await env.VAULT.delete(`manifests/${b.id}.json`);
+    const extra = makeManifest({ parent: c.id, files: {} });
+    await env.VAULT.put(`manifests/${extra.id}.json`, JSON.stringify(extra));
     await runInDurableObject(env.VAULT_LOCK.getByName("default"), (_instance, state) => {
       state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_tail'");
       state.storage.sql.exec("DELETE FROM manifest_ids");
       state.storage.sql.exec("DELETE FROM manifest_index WHERE id = ?", b.id);
       if (!ready) state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_index_backfilled'");
     });
-    await expect(runGc(env, { now: Date.now() + 2 * DAY })).rejects.toThrow(/missing parent/);
+    await expect(runGc(env, { now: Date.now() + 2 * DAY })).rejects.toThrow(a.id);
+    expect(await env.VAULT.head(`manifests/${extra.id}.json`)).not.toBeNull();
     expect(await env.VAULT.head(`manifests/${a.id}.json`)).not.toBeNull();
     expect(await env.VAULT.head(`blobs/${h}`)).not.toBeNull();
   });
@@ -431,6 +434,87 @@ describe("runGc", () => {
     });
     expect((await runGc(env, opts)).skipped).toBeNull();
     expect((await lock.listHistory(10)).complete).toBe(true);
+  });
+
+  it("reconciles an interrupted commit on a pre-index flat cut and ages the extra normally", async () => {
+    const h = await seedBlob("unpublished");
+    const head = makeManifest({ parent: ulid(), files: {} });
+    const extra = makeManifest({ id: ulid(1), parent: head.id, files: { note: { h } } });
+    // The extra has both the earlier ID and the earlier upload, as after a restore.
+    for (const m of [extra, head]) await env.VAULT.put(`manifests/${m.id}.json`, JSON.stringify(m));
+    const lock = env.VAULT_LOCK.getByName("default");
+    await runInDurableObject(lock, (_instance, state) => {
+      state.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('head', ?)", head.id);
+    });
+    const fresh = await runGc(env);
+    expect(fresh.skipped).toBeNull();
+    expect(fresh.deletedManifests).toBe(0);
+    expect(await lock.listHistory(10, { before: head.id })).toEqual({ entries: [], complete: true });
+    const aged = await runGc(env, { now: Date.now() + 2 * DAY });
+    expect(aged.deletedManifests).toBe(1);
+    expect(await env.VAULT.head(`manifests/${extra.id}.json`)).toBeNull();
+    expect(await env.VAULT.head(`blobs/${h}`)).toBeNull();
+    expect(await env.VAULT.head(`manifests/${head.id}.json`)).not.toBeNull();
+  });
+
+  it("resumes proof of thinned extras left after a splice, before deletes, on a legacy flat cut", async () => {
+    const root = makeManifest({ files: {} });
+    const a = makeManifest({ parent: root.id, files: {} });
+    const x = makeManifest({ id: ulid(2), parent: a.id, files: {} });
+    const y = makeManifest({ id: ulid(1), parent: x.id, files: {} });
+    const head = makeManifest({ parent: y.id, files: {} });
+    for (const m of [root, a, x, y, head]) await publish(m, m.parent);
+    await env.VAULT.delete(`manifests/${root.id}.json`);
+    const lock = env.VAULT_LOCK.getByName("default");
+    await runInDurableObject(lock, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec("DELETE FROM meta WHERE key = 'gc_tail'");
+      sql.exec("DELETE FROM manifest_ids");
+      sql.exec("DELETE FROM manifest_index WHERE id = ?", root.id);
+      sql.exec("INSERT INTO manifest_splices (survivor_id, splice_parent, spliced) VALUES (?, ?, 2)", head.id, a.id);
+    });
+    const opts = { now: Date.now() + 2 * DAY, indexChunk: 1 };
+    expect((await runGc(env, opts)).skipped).toBe("index_backfilling");
+    expect((await lock.listHistory(10, { splices: true })).complete).toBe(false);
+    for (const m of [x, y]) expect(await env.VAULT.head(`manifests/${m.id}.json`)).not.toBeNull();
+    let report = await runGc(env, opts);
+    for (let i = 0; i < 3 && report.skipped === "index_backfilling"; i++) report = await runGc(env, opts);
+    expect(report.deletedManifests).toBe(2);
+    for (const m of [x, y]) expect(await env.VAULT.head(`manifests/${m.id}.json`)).toBeNull();
+    const page = await lock.listHistory(10, { splices: true });
+    expect(page.complete).toBe(true);
+    expect(page.entries.map((entry) => entry.id)).toEqual([head.id, a.id]);
+  });
+
+  it("accepts an extra ending at the missing parent even after registry backfill", async () => {
+    const a = makeManifest({ files: {} });
+    const b = makeManifest({ parent: a.id, files: {} });
+    await publish(a, null);
+    await publish(b, a.id);
+    const extra = makeManifest({ parent: a.id, files: {} });
+    await env.VAULT.put(`manifests/${extra.id}.json`, JSON.stringify(extra));
+    await env.VAULT.delete(`manifests/${a.id}.json`);
+    await runInDurableObject(env.VAULT_LOCK.getByName("default"), (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_tail'");
+      state.storage.sql.exec("DELETE FROM manifest_index WHERE id = ?", a.id);
+    });
+    expect((await runGc(env, { now: Date.now() + 2 * DAY })).deletedManifests).toBe(1);
+    expect(await env.VAULT.head(`manifests/${extra.id}.json`)).toBeNull();
+    expect(await env.VAULT.head(`manifests/${b.id}.json`)).not.toBeNull();
+  });
+
+  it("refuses a cycle among extras and names an unproven manifest", async () => {
+    const head = makeManifest({ parent: ulid(), files: {} });
+    const x = makeManifest({ parent: ulid(), files: {} });
+    const y = makeManifest({ id: x.parent!, parent: x.id, files: {} });
+    for (const m of [head, x, y]) await env.VAULT.put(`manifests/${m.id}.json`, JSON.stringify(m));
+    const lock = env.VAULT_LOCK.getByName("default");
+    await runInDurableObject(lock, (_instance, state) => {
+      state.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('head', ?)", head.id);
+    });
+    await expect(runGc(env, { now: Date.now() + 2 * DAY })).rejects.toThrow(new RegExp(`${x.id}|${y.id}`));
+    for (const m of [x, y]) expect(await env.VAULT.head(`manifests/${m.id}.json`)).not.toBeNull();
+    expect((await lock.listHistory(10)).complete).toBe(false);
   });
 
   it("reserves legacy IDs before a sweep preceding the first commit, even off-chain", async () => {
