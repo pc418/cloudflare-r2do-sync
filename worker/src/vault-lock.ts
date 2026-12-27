@@ -18,9 +18,10 @@ export type CommitResult =
  */
 export type GcLeaseResult =
   | { ok: true; head: string | null; leaseId: string; expiresAt: number }
-  | { ok: false; reason: "commit_in_flight" | "already_leased" };
+  | { ok: false; reason: "commit_in_flight" | "already_leased" | "index_changed" };
 
 export interface GcPlan {
+  generation: string | null;
   head: string | null;
   retainedIds: string[];
   liveHashes: string[];
@@ -528,6 +529,7 @@ export class VaultLock extends DurableObject<Env> {
    * next sweep would then collect them as unreferenced.
    */
   #resetGcIndex(): void {
+    this.#setMeta("gc_generation", crypto.randomUUID());
     this.ctx.storage.sql.exec("DELETE FROM manifest_blob_deltas");
     this.ctx.storage.sql.exec("DELETE FROM manifest_index");
     this.ctx.storage.sql.exec("DELETE FROM current_blob_refs");
@@ -1050,9 +1052,10 @@ export class VaultLock extends DurableObject<Env> {
    */
   async getGcPlan(opts: { keepCount: number; ageCutoff: number; dailyCutoff: number }): Promise<GcPlan> {
     if (!this.#gcIndexReady()) throw new Error("GC reference index is not initialized");
+    const generation = this.#meta("gc_generation");
     const head = this.#storedHead();
     if (head === null) {
-      return { head: null, retainedIds: [], liveHashes: [], retainedEtags: [], splices: [], thinned: 0 };
+      return { generation, head: null, retainedIds: [], liveHashes: [], retainedEtags: [], splices: [], thinned: 0 };
     }
 
     const retainedIds: string[] = [];
@@ -1085,7 +1088,7 @@ export class VaultLock extends DurableObject<Env> {
         if ((await this.env.VAULT.head(`manifests/${cursor}.json`)) !== null) {
           const reason = `manifest ${cursor} is in R2 but missing from the GC index`;
           await this.#invalidateGcIndex(reason);
-          return { head, retainedIds: [], liveHashes: [], retainedEtags: [], splices: [], thinned: 0, incomplete: reason };
+          return { generation, head, retainedIds: [], liveHashes: [], retainedEtags: [], splices: [], thinned: 0, incomplete: reason };
         }
         if (depth === 0) throw new Error(`head manifest ${cursor} is missing from R2 and the GC index`);
         // A splice promises its parent was kept; finding it collected is corruption.
@@ -1136,7 +1139,7 @@ export class VaultLock extends DurableObject<Env> {
     // splice onto, so it is simply dropped: the oldest survivor keeps a link to collected
     // history, exactly as the oldest snapshot has always done, and nothing inverts a delta
     // past the end of the walk.
-    return { head, retainedIds, liveHashes: [...liveHashes], retainedEtags, splices, thinned };
+    return { generation, head, retainedIds, liveHashes: [...liveHashes], retainedEtags, splices, thinned };
   }
 
   /**
@@ -1253,10 +1256,16 @@ export class VaultLock extends DurableObject<Env> {
    * The lease is durable and expires on its own: a scheduled run killed mid-sweep must not
    * be able to block every commit until someone notices.
    */
-  async acquireGcLease(opts: { nowMs: number; ttlMs: number }): Promise<GcLeaseResult> {
+  async acquireGcLease(opts: { nowMs: number; ttlMs: number; generation?: string | null }): Promise<GcLeaseResult> {
     if (this.#commitInFlight > 0) return { ok: false, reason: "commit_in_flight" };
     if (this.#gcLeaseUntil() > opts.nowMs) return { ok: false, reason: "already_leased" };
+    // A sweep can change the chain without moving its head. Invalidate outstanding
+    // plans before the first possible edit, even if the lease later expires mid-run.
+    if (opts.generation !== undefined && opts.generation !== this.#meta("gc_generation")) {
+      return { ok: false, reason: "index_changed" };
+    }
     const leaseId = crypto.randomUUID();
+    this.#setMeta("gc_generation", leaseId);
     const expiresAt = opts.nowMs + opts.ttlMs;
     this.#setMeta("gc_lease_id", leaseId);
     this.#setMeta("gc_lease_until", String(expiresAt));

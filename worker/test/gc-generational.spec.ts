@@ -525,6 +525,27 @@ describe("bounded and fenced", () => {
     expect(await stored(ids[1])).toBe(true);
   });
 
+  it("does not revive an obsolete splice after a competing sweep left the head unchanged", async () => {
+    const now = Date.now() + MINUTE;
+    const ids = await chain([
+      { blobs: [], uploadedAt: inWeek(now, 4, 1, 1) },
+      { blobs: [], uploadedAt: inWeek(now, 2, 1, 1) },
+      { blobs: [], uploadedAt: inWeek(now, 2, 4, 1) },
+      { blobs: [], uploadedAt: inWeek(now, 2, 4, 2) },
+      { blobs: [], uploadedAt: now - 1000 },
+    ]);
+    const opts = { now, minAgeMs: 0, keepCount: 1, keepDays: 1 };
+    const stale = await runGc(env, {
+      ...opts, dailyDays: 30,
+      testHookBeforeLease: async () => {
+        expect((await runGc(env, { ...opts, dailyDays: 1 })).deletedManifests).toBe(2);
+      },
+    });
+    expect(stale.skipped).toBe("index_changed");
+    expect(await splices()).toEqual([{ survivor: ids[3], parent: ids[0], spliced: 2 }]);
+    expect((await runGc(env, { ...opts, dailyDays: 1 })).skipped).toBeNull();
+  });
+
   it("refuses to redirect a link without the lease that fenced the plan", async () => {
     const now = Date.now() + MINUTE;
     const blobs = await Promise.all(

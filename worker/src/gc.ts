@@ -200,6 +200,7 @@ export async function runGc(env: Env, opts: GcOptions = {}): Promise<GcReport> {
   if (plan.head === null) {
     await opts.testHookBeforeLease?.();
     const lease = await lock.acquireGcLease({
+      generation: plan.generation,
       nowMs: Date.now(),
       ttlMs: opts.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS,
     });
@@ -238,7 +239,7 @@ export async function runGc(env: Env, opts: GcOptions = {}): Promise<GcReport> {
   await opts.testHookBeforeLease?.();
 
   const ttlMs = opts.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
-  const lease = await lock.acquireGcLease({ nowMs: Date.now(), ttlMs });
+  const lease = await lock.acquireGcLease({ nowMs: Date.now(), ttlMs, generation: plan.generation });
   if (!lease.ok) {
     console.log(`gc: declined the lease (${lease.reason}); skipping this run`);
     report.skipped = lease.reason;
