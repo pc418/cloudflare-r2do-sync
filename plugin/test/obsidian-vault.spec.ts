@@ -445,3 +445,22 @@ it("recovers a completed lane from the active plugin folder after a restart", as
   expect(await read("b.md")).toBe("waiting");
   expect(Object.keys(store.state!.files)).toEqual(["b.md"]);
 });
+
+it.each(["before stat", "between levels"])("restarts a listing split by a move %s", async when => {
+  const adapter = new FakeDataAdapter();
+  adapter.addFile("D/k", "original");
+  const engine = new SyncEngine({ vault: vault(adapter), api: new FakeServer(), store: new FakeStore(),
+    deviceName: "phone", protectPercent: 100, maxBlobBytes: 1024 });
+  await engine.sync();
+  const list = adapter.list.bind(adapter);
+  adapter.list = async path => {
+    const result = await list(path);
+    if (path === (when === "before stat" ? "D" : "")) {
+      adapter.entries.delete("D/k");
+      adapter.addFile("k", "original");
+      adapter.list = list;
+    }
+    return result;
+  };
+  expect((await engine.sync()).pushedChanges.map(change => change.path)).toEqual(["D/k", "k"]);
+});

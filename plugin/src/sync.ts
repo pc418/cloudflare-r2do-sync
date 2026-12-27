@@ -902,6 +902,7 @@ export class SyncEngine {
   readonly #historyRows = new Map<string, SnapshotInfo>();
 
   #state: SyncState | null = null;
+  #revision = 0;
   readonly #dirtyPaths = new Set<string>();
   #dirtyRequiresFullScan = false;
   /**
@@ -964,6 +965,7 @@ export class SyncEngine {
 
   /** Records exact event paths. Folder events request a full scan because they cover a subtree. */
   markDirty(paths: readonly string[], opts: { fullScan?: boolean } = {}): void {
+    this.#revision++;
     for (const path of paths) {
       if (path !== "") this.#dirtyPaths.add(path);
     }
@@ -1096,17 +1098,33 @@ export class SyncEngine {
       Object.entries(baseAliases).every(([path, disk]) =>
         !this.#notScanned(path) && !this.#notScanned(disk)
       );
-    const buildSnapshot = (): Promise<Snapshot> =>
-      this.#buildSnapshot(
-        incrementalScan
-          ? {
-              dirtyPaths: requestedScan.dirtyPaths,
-              baseFiles: toDisk(this.#scannedEntries(state), baseAliases),
-              baseLines: diskLines,
-              baseInventory: state.inventory!,
-            }
-          : undefined
-      );
+    // Events already queued after capture belong to the next pass too. Never
+    // let a partial journal win this CAS in the meantime. Start a fresh epoch
+    // for the publication scan *after* our own pull writes.
+    let scannedAt = this.#revision;
+    const checkRevision = () => {
+      if (this.#revision !== scannedAt) throw changed([...this.#dirtyPaths][0] ?? "");
+    };
+    const buildSnapshot = async (): Promise<Snapshot> => {
+      for (;;) {
+        if (this.#dirtyPaths.size || this.#dirtyRequiresFullScan) incrementalScan = false;
+        scannedAt = this.#revision;
+        try {
+          const snapshot = await this.#buildSnapshot(incrementalScan ? {
+            dirtyPaths: requestedScan.dirtyPaths,
+            baseFiles: toDisk(this.#scannedEntries(state), baseAliases),
+            baseLines: diskLines,
+            baseInventory: state.inventory!,
+          } : undefined);
+          checkRevision();
+          return snapshot;
+        } catch (error) {
+          if (!(error instanceof FileChangedError) || rescans >= MAX_RESCAN_ATTEMPTS) throw error;
+          incrementalScan = false;
+          rescans++;
+        }
+      }
+    };
 
     const outcome: MergeOutcome = { pulled: 0, merged: 0, pulledChanges: [], conflicts: [], conflictDetails: [] };
 
@@ -1187,7 +1205,7 @@ export class SyncEngine {
       const prior = this.#state ?? state;
       // A moved head already requires a full plan. On the old head we need
       // the upgrade scan to decide whether a plan is necessary at all.
-      const upgrade = forceKeepLocal ? undefined : await this.#upgradeOnSameHead(prior, serverHead, checkpoint);
+      const upgrade = forceKeepLocal ? undefined : await this.#upgradeOnSameHead(prior, serverHead, checkpoint, buildSnapshot);
       // With remote-only paths the inventory survives only in this engine, under
       // the same policy. An unrelated edit need not reconcile them again.
       if (serverHead !== null && (serverHead !== baseHead ||
@@ -1482,6 +1500,7 @@ export class SyncEngine {
         if (checkpoint) await checkpoint("commit");
         const manifest = await this.#buildManifest(reroot !== null ? null : serverHead, finalFiles, hashes);
         try {
+          checkRevision();
           head = await this.#api.commit(manifest, serverHead, { reroot: reroot !== null });
         } catch (e) {
           if (!(e instanceof MissingBlobError)) throw e;
@@ -1490,6 +1509,7 @@ export class SyncEngine {
             await this.#uploadHash(hash, pathByBlob, files);
             uploaded++;
           });
+          checkRevision();
           head = await this.#api.commit(manifest, serverHead, { reroot: reroot !== null });
         }
       } catch (e) {
@@ -1504,6 +1524,7 @@ export class SyncEngine {
               { cause: e }
             );
           }
+          incrementalScan = false;
           rescans++;
           continue;
         }
@@ -2390,13 +2411,14 @@ export class SyncEngine {
   }
 
   async #upgradeOnSameHead(
-    state: SyncState, head: string | null, checkpoint?: SyncEngineOptions["onCheckpoint"]
+    state: SyncState, head: string | null, checkpoint?: SyncEngineOptions["onCheckpoint"],
+    scan = () => this.#buildSnapshot()
   ): Promise<{ state: TrackedState; local: Snapshot } | undefined> {
     if (state.remoteOnly || !head || head !== state.lastSyncedHead || !Object.keys(state.files).length) {
       return undefined;
     }
     if (checkpoint) await checkpoint("scan");
-    const local = await this.#buildSnapshot();
+    const local = await scan();
     return { state: this.#withTracking(state, local), local };
   }
 
@@ -3866,6 +3888,22 @@ export class SyncEngine {
       }
       files[item.path] = item.entry;
       if (item.lines !== null) lines[item.path] = item.lines;
+    }
+    // A newly listed name can precede the old name's deletion event. And a
+    // child can move into a directory we already walked, leaving neither name
+    // in the listing. Check the namespace, not the contents, before treating
+    // a one-sided journal or a missing tracked file as a real addition/loss.
+    const before = this.#state;
+    const verifyNames = options
+      ? Object.keys(options.baseInventory).length !== occupiedPaths.length
+      : before && Object.keys(before.files).some(path =>
+          !this.#notScanned(path) && !inventory[diskPath(path, before.aliases)]);
+    if (verifyNames) {
+      const listedNow = new Set((await this.#vault.list()).map(file => file.path));
+      for (const path of occupiedPaths) {
+        if (!listedNow.delete(path) && !this.#notScanned(path)) throw changed(path);
+      }
+      for (const path of listedNow) if (!this.#notScanned(path)) throw changed(path);
     }
     return { files, skipped, lines, occupiedPaths, folders, inventory };
   }

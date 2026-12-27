@@ -32,14 +32,22 @@ export class ObsidianVault implements VaultAdapter {
     const files: VaultFile[] = [];
     let folders = [""];
     while (folders.length > 0) {
-      const listings = await mapPool(folders, this.#lanes, async (folder) =>
-        this.app.vault.adapter.list(folder)
-      );
+      const listings = await mapPool(folders, this.#lanes, async (folder) => {
+        const { adapter } = this.app.vault;
+        try {
+          return await adapter.list(folder);
+        } catch (error) {
+          if (folder && (await adapter.stat(folder))?.type !== "folder") {
+            throw new FileChangedError(folder, `parent path is not a folder: ${folder}`);
+          }
+          throw error;
+        }
+      });
       const paths = listings.flatMap((listed) => listed.files);
       const layerFiles = await mapPool(paths, this.#lanes, async (path): Promise<VaultFile> => {
         const stat = await this.app.vault.adapter.stat(path);
-        if (stat === null) throw new Error(`file disappeared while scanning: ${path}`);
-        if (stat.type !== "file") throw new Error(`listed file is not a file: ${path}`);
+        if (stat === null) throw new FileChangedError(path, `file disappeared while scanning: ${path}`);
+        if (stat.type !== "file") throw new FileChangedError(path, `listed file is not a file: ${path}`);
         return { path, size: stat.size, mtime: stat.mtime };
       });
       files.push(...layerFiles);
