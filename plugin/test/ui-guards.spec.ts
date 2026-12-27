@@ -348,6 +348,7 @@ describe("windows opened for an earlier connection", () => {
         expect((plugin as unknown as { saves: unknown[] }).saves).toEqual([]);
       } finally {
         proof.mockRestore();
+        plugin.onunload();
       }
       return;
     }
@@ -789,14 +790,21 @@ describe("connection ownership", () => {
     expect(Notice.shown).toEqual([CHANGED]);
   });
 
-  it("asks again when a local note appears during policy recheck", async () => {
+  it.each(["policy recheck", "acknowledgement save"])("asks again when a local note appears during %s", async when => {
     const files = new Map<string, string>();
     const plugin = await boot({ firstSyncAcknowledged: false, syncSettings: true }, {}, files);
+    if (when === "acknowledgement save") {
+      const save = plugin.saveData.bind(plugin);
+      plugin.saveData = async (data: { settings: Settings }) => {
+        if (data.settings.firstSyncAcknowledged) files.set("mine.md", "hello");
+        await save(data);
+      };
+    }
     let reads = 0;
     const serve = requestUrlMock.impl!;
     requestUrlMock.impl = async req => {
       if ((req as { url: string }).url.endsWith("/api/settings")) {
-        if (++reads === 2) files.set("mine.md", "hello");
+        if (when === "policy recheck" && ++reads === 2) files.set("mine.md", "hello");
         if ((req as { method: string }).method === "PUT") return { status: 200, json: { rev: 1 }, text: '{"rev":1}' };
       }
       return serve(req);

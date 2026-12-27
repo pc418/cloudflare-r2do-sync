@@ -2096,12 +2096,8 @@ export default class LogSyncPlugin extends Plugin {
         }
         await this.#syncSharedSettings();
         if (identity !== this.#identity || policy !== this.#consentPolicy()) continue;
-        // The download answer covered an empty vault, not a note added while
-        // the question or the second policy read was outstanding.
-        if (pullOnly && !(await this.#engine?.isEffectivelyEmpty())) continue;
-        if (identity !== this.#identity || policy !== this.#consentPolicy()) continue;
-        await this.#acknowledge(identity);
-        if (policy === this.#consentPolicy()) return { proceed: true, pullOnly };
+        const acceptedScope = await this.#acknowledge(identity, pullOnly);
+        if (acceptedScope && policy === this.#consentPolicy()) return { proceed: true, pullOnly };
         this.#dropPendingConsent();
         await this.#persist();
       }
@@ -2111,12 +2107,20 @@ export default class LogSyncPlugin extends Plugin {
     }
   }
 
-  async #acknowledge(identity: number): Promise<void> {
+  async #acknowledge(identity: number, downloadOnly = false): Promise<boolean> {
     // Keep automatic entry points closed until the save has succeeded.
     await this.#persist(true);
     this.#checkIdentity(identity);
+    // The download answer covered an empty vault. Check after both the policy
+    // read and the save, while the live consent gate is still closed.
+    if (downloadOnly) {
+      const empty = await this.#engine?.isEffectivelyEmpty();
+      this.#checkIdentity(identity);
+      if (!empty) return false;
+    }
     this.settings.firstSyncAcknowledged = true;
     if (!this.hasSyncedSnapshot) this.settings.firstPassPending = true;
+    return true;
   }
 
   #migrationPaused(manual: boolean): boolean {
@@ -3901,7 +3905,7 @@ export default class LogSyncPlugin extends Plugin {
       const copies = new Map(result.conflictDetails.map(info => [info.copy, info]));
       const locations = result.conflicts.slice(0, 5).map(path => {
         const info = copies.get(path);
-        if (!info) return path;
+        if (!info) return `The other version is in: ${path}`;
         // A case collision can park a different remote spelling alongside
         // the remote winner. In that case "kept" cannot identify a device.
         const marker = path.lastIndexOf(".conflict-");
