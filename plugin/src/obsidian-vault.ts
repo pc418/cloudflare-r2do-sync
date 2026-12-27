@@ -145,7 +145,7 @@ export class ObsidianVault implements VaultAdapter {
       if (raced.type !== "folder") throw error;
       const relisted = await this.app.vault.adapter.list(path);
       if (relisted.files.length > 0 || relisted.folders.length > 0) return false;
-      // Desktop maps this to fs.rm, which rejects even an empty directory.
+      // Some adapters map this to fs.rm, which rejects even an empty directory.
       // No number of fresh listings makes a recursive retry safe.
       if (error instanceof Error && /\b(EISDIR|ENOTSUP|EOPNOTSUPP|ENOSYS)\b/.test(error.message)) {
         return false;

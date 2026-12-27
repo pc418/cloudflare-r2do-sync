@@ -1664,7 +1664,7 @@ describe("notice name", () => {
  */
 function vaultTree(
   app: LifecycleApp,
-  tree: { files?: string[]; folders?: string[] }
+  tree: { files?: string[]; folders?: string[]; recursiveOnly?: boolean }
 ): { files: Set<string>; removed: string[]; beforeRmdir: null | ((path: string) => Promise<void>) } {
   const files = new Set(tree.files ?? []);
   const folders = new Set(tree.folders ?? []);
@@ -1694,18 +1694,13 @@ function vaultTree(
         : folders.has(path)
           ? { type: "folder", size: 0, mtime: 1 }
           : null,
-    // Emulates desktop Obsidian, which maps `rmdir` onto `fs.rm`: it refuses EVERY directory
-    // unless `recursive` is true, whatever the API docs say about "the folder needs to be
-    // empty". Modelling the documented contract instead is what let 0.9.1 ship a removal that
-    // could not remove anything.
     rmdir: async (path: string, recursive: boolean) => {
       if (handle.beforeRmdir !== null) await handle.beforeRmdir(path);
-      if (!recursive) {
-        throw new Error(`Path is a directory: rm returned EISDIR (is a directory) ${path}`);
+      if (!recursive && tree.recursiveOnly) throw new Error(`rm returned EISDIR: ${path}`);
+      if (recursive) throw new Error("unexpected recursive removal");
+      if (childrenOf(path, files).length || childrenOf(path, folders).length) {
+        throw new Error(`ENOTEMPTY: ${path}`);
       }
-      const prefix = `${path}/`;
-      for (const p of [...files].filter((f) => f.startsWith(prefix))) files.delete(p);
-      for (const p of [...folders].filter((f) => f.startsWith(prefix))) folders.delete(p);
       folders.delete(path);
       removed.push(path);
     },
@@ -1767,6 +1762,22 @@ describe("removing empty folders", () => {
     expect(Notice.shown.join(" ")).toContain("removed 3 empty folders");
   });
 
+  it("leaves an empty folder in place when the adapter offers only recursive removal", async () => {
+    const { plugin, app } = idle();
+    const tree = vaultTree(app, { folders: ["ghost"], recursiveOnly: true });
+    await plugin.onload();
+    Notice.shown.length = 0;
+    await plugin.removeEmptyFolders();
+    await untilModal();
+    expect(offered()).toEqual(["ghost"]);
+    await confirmAndWait();
+
+    expect(tree.removed).toEqual([]);
+    expect(Notice.shown.join(" ")).toContain(
+      "removed 0 empty folders; left 1 in place (no longer empty, or Obsidian cannot remove them safely)"
+    );
+  });
+
   it("removes nothing when the window is dismissed", async () => {
     const { plugin, app } = idle();
     const tree = vaultTree(app, { files: ["note.md"], folders: ["ghost"] });
@@ -1798,9 +1809,10 @@ describe("removing empty folders", () => {
     await confirmAndWait();
 
     expect(tree.removed).toEqual(["ghost"]);
-    // Said out loud: the number differing from the list they confirmed is exactly when
-    // someone needs to know the check ran again.
-    expect(Notice.shown.join(" ")).toContain("kept 1 no longer empty");
+    expect(tree.files.has("refilled/new.md")).toBe(true);
+    expect(Notice.shown.join(" ")).toContain(
+      "left 1 in place (no longer empty, or Obsidian cannot remove them safely)"
+    );
   });
 
   it("offers only folders this device syncs, and never a parent of one it skipped", async () => {

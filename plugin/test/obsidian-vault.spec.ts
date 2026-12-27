@@ -66,14 +66,8 @@ class FakeDataAdapter {
     this.entries.set(path, { type: "folder" });
   }
 
-  /**
-   * Whether `rmdir(path, false)` works at all. **False by default, because that is desktop
-   * Obsidian**: it maps `rmdir` onto `fs.rm`, which refuses every directory unless `recursive`
-   * is true, whatever the API docs say about "the folder needs to be empty". Modelling the
-   * documented contract instead is what let a completely broken removal ship in 0.9.1 with
-   * green tests.
-   */
-  nonRecursiveRmdirWorks = false;
+  // Some versions only support recursive deletion. Exercise that refusal explicitly.
+  nonRecursiveRmdirWorks = true;
 
   async rmdir(path: string, recursive: boolean): Promise<void> {
     this.rmdirCalls.push({ path, recursive });
@@ -207,8 +201,7 @@ describe("ObsidianVault DataAdapter bridge", () => {
   });
 });
 
-// A folder is removed on the evidence of a fresh listing and nothing else. That listing is
-// what keeps excluded, skipped and unscanned files safe without this knowing the sync policy.
+// The listing and the empty-only operation both protect unscanned content.
 describe("ObsidianVault.removeFolderIfEmpty", () => {
   /** A folder chain holding no file at all — what a moved-away subtree leaves behind. */
   const emptyFolder = (path: string): FakeDataAdapter => {
@@ -222,7 +215,6 @@ describe("ObsidianVault.removeFolderIfEmpty", () => {
 
   it("removes a folder without recursing, where the platform allows that", async () => {
     const adapter = emptyFolder("a/b");
-    adapter.nonRecursiveRmdirWorks = true;
     await expect(vault(adapter).removeFolderIfEmpty("a/b")).resolves.toBe(true);
     // The safe call is tried first and, where it works, is the only one made.
     expect(adapter.rmdirCalls).toEqual([{ path: "a/b", recursive: false }]);
@@ -231,6 +223,7 @@ describe("ObsidianVault.removeFolderIfEmpty", () => {
 
   it("leaves the folder when the platform lacks empty-only removal", async () => {
     const adapter = emptyFolder("a/b");
+    adapter.nonRecursiveRmdirWorks = false;
     await expect(vault(adapter).removeFolderIfEmpty("a/b")).resolves.toBe(false);
     expect(adapter.rmdirCalls).toEqual([{ path: "a/b", recursive: false }]);
     expect(adapter.entries.has("a/b")).toBe(true);

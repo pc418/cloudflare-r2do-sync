@@ -2237,9 +2237,10 @@ export default class LogSyncPlugin extends Plugin {
     }
 
     const parts = [`removed ${removed.length} empty folder${removed.length === 1 ? "" : "s"}`];
-    // Said rather than swallowed: the number differing from the list the user confirmed is
-    // exactly the moment they need to know the check happened again.
-    if (kept.length > 0) parts.push(`kept ${kept.length} no longer empty`);
+    // A folder can still be empty when the adapter lacks empty-only removal.
+    if (kept.length > 0) {
+      parts.push(`left ${kept.length} in place (no longer empty, or Obsidian cannot remove them safely)`);
+    }
     if (failed.length > 0) parts.push(`could not remove ${failed.join(", ")}`);
     new Notice(`R2DO Sync: ${parts.join("; ")}`, failed.length > 0 ? 0 : 5_000);
   }
