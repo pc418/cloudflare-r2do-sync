@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import test from "node:test";
@@ -201,9 +202,11 @@ test("the real wrangler binary reports its version offline through the same call
   const bin = localBin(path.join(ROOT, "worker"), "wrangler/bin/wrangler.js");
   if (!existsSync(bin)) return t.skip("wrangler devDependency not installed");
 
+  const cwd = mkdtempSync(path.join(tmpdir(), "wrangler-offline-"));
+  t.after(() => rmSync(cwd, { recursive: true }));
   const res = spawnSync(process.execPath, [bin, "--version"], {
-    cwd: path.dirname(bin),
-    env: { PATH: process.env.PATH, WRANGLER_SEND_METRICS: "false" },
+    cwd,
+    env: { HOME: cwd, PATH: process.env.PATH, WRANGLER_SEND_METRICS: "false" },
     encoding: "utf8",
     stdio: ["inherit", "pipe", "pipe"],
   });
@@ -212,4 +215,12 @@ test("the real wrangler binary reports its version offline through the same call
   assert.equal(res.error, undefined);
   assert.equal(res.status, 0);
   assert.match(out, /\d+\.\d+\.\d+/);
+});
+
+test("first Wrangler deploy needs positive absence, not just a failed lookup", async () => {
+  const { requireAbsentWorker, deployedUrl } = await import("./setup-wrangler.mjs");
+  const probe = (out) => () => ({ status: 1, out });
+  assert.throws(() => requireAbsentWorker(probe("denied"), "demo"), /cannot verify/);
+  requireAbsentWorker(probe('Worker "demo" not found.'), "demo");
+  assert.throws(() => deployedUrl(DEPLOY_OUT, "other"), /will not guess/);
 });

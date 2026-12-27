@@ -15,15 +15,21 @@ export function wrangler(args, { accountId, input, check = true, quiet = false }
   if (!accountId && args[0] !== "whoami") throw new SetupError("missing Wrangler account");
   const cwd = path.join(ROOT, "worker");
   const bin = localBin(cwd, "wrangler/bin/wrangler.js");
-  const res = spawnSync(process.execPath, [bin, ...args], {
+  // Validate and deploy the very same config. An ambient environment can
+  // otherwise select a different Worker and account_id than its top level.
+  const config = args.includes("-c") ? [] : ["-c", "wrangler.jsonc"];
+  const res = spawnSync(process.execPath, [bin, ...args, ...config], {
     cwd, input, encoding: "utf8",
-    env: accountId ? { ...process.env, CLOUDFLARE_ACCOUNT_ID: accountId } : process.env,
+    env: { ...process.env, CLOUDFLARE_ENV: "", ...(accountId ? { CLOUDFLARE_ACCOUNT_ID: accountId } : {}) },
     stdio: ["pipe", "pipe", "pipe"],
   });
   if (res.error) throw res.error;
   const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
   if (!quiet && out.trim()) console.log(out.trim());
-  if (check && res.status !== 0) throw new SetupError(`wrangler ${args[0]} exited ${res.status}: ${out}`);
+  if (check && res.status !== 0) {
+    const detail = input === undefined ? `: ${out}` : "";
+    throw new SetupError(`wrangler ${args[0]} exited ${res.status}${detail}`);
+  }
   return { status: res.status, out, stdout: res.stdout };
 }
 

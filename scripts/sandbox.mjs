@@ -120,6 +120,10 @@ async function deploy(suffix) {
   const out = withConfig(`.sandbox-${suffix || "default"}.jsonc`, sandboxConfig(base, suffix), (file) =>
     run(["deploy", "-c", file]).out
   );
+  // If routing or token minting fails, teardown must still know what we own.
+  mkdirSync(VAULT_DIR, { recursive: true, mode: 0o700 });
+  const owner = `R2DO_SANDBOX_OWNER=${accountId}:${script}:${bucket}`;
+  if (!known) writeSecretFile(envFileFor(suffix), `${owner}\n`);
   const url = deployedUrl(out, script);
   console.log(`deployed ${url}`);
 
@@ -139,13 +143,12 @@ async function deploy(suffix) {
   if (typeof accessToken !== "string" || accessToken === "") throw new Error("mint returned no token");
 
   const v = varSuffix(suffix);
-  mkdirSync(VAULT_DIR, { recursive: true });
   writeSecretFile(
     envFileFor(suffix),
     [
       "# Throwaway sandbox credentials for `npm run test:live`. Not production.",
       "# Regenerate with `node scripts/sandbox.mjs`; revoke with `--destroy`.",
-      `R2DO_SANDBOX_OWNER=${accountId}:${script}:${bucket}`,
+      owner,
       `R2DO_LIVE_URL${v}=${url}`,
       `R2DO_LIVE_TOKEN${v}=${accessToken}`,
       `R2DO_SANDBOX_ADMIN${v}=${adminToken}`,
@@ -184,13 +187,14 @@ async function purgeBucket(base, suffix, run) {
   },
 };
 `;
-  const scriptFile = path.join(WORKER_DIR, `.sandbox-purge-${suffix || "default"}.mjs`);
+  mkdirSync(path.join(WORKER_DIR, "dist"), { recursive: true });
+  const scriptFile = path.join(WORKER_DIR, "dist", `${name}.mjs`);
   writeFileSync(scriptFile, script, { flag: "wx", mode: 0o600 });
   let url;
   try {
     const out = withConfig(`.sandbox-purge-${suffix || "default"}.jsonc`, {
       name,
-      main: path.basename(scriptFile),
+      main: `dist/${name}.mjs`,
       compatibility_date: base.compatibilityDate,
       r2_buckets: [{ binding: "VAULT", bucket_name: bucket }],
     }, (file) => run(["deploy", "-c", file]).out);
@@ -258,7 +262,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(1);
   }
   const suffixArg = argv.includes("--suffix") ? (argv[argv.indexOf("--suffix") + 1] ?? "") : "";
-  if (argv.includes("--suffix") && !suffixPattern.test(suffixArg)) {
+  if (argv.filter((a) => a === "--suffix").length > 1 || (argv.includes("--suffix") && !suffixPattern.test(suffixArg))) {
     console.error(`--suffix must be a short lowercase name (Worker and bucket names are built from it)`);
     process.exit(1);
   }
