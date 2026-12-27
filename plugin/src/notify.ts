@@ -383,7 +383,8 @@ export const SHORT_SNAPSHOT_LENGTH = 7;
  * returns — `GET /api/manifests/:id` wants the whole thing — so an unlucky collision would be
  * cosmetic rather than a wrong snapshot.
  */
-export function shortSnapshot(id: string): string {
+export function shortSnapshot(id: string | null): string {
+  if (id === null) return "(empty vault)";
   if (id.length <= SHORT_SNAPSHOT_LENGTH) return id.toLowerCase();
   return id.slice(-SHORT_SNAPSHOT_LENGTH).toLowerCase();
 }

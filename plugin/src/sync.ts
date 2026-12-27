@@ -189,8 +189,8 @@ export type ContinuityReason =
 
 /** What a pass found when it could not place its own last snapshot in the remote's history. */
 export interface ContinuitySummary {
-  /** The head the server is serving now. */
-  head: string;
+  /** Null when the server lost the whole chain. */
+  head: string | null;
   /** The snapshot this device last absorbed — what the walk was looking for. */
   lastHead: string;
   reason: ContinuityReason;
@@ -1165,6 +1165,23 @@ export class SyncEngine {
         );
       }
 
+      if (serverHead === null && baseHead !== null) {
+        const gap = emptyChain(baseHead, outcome.pulled);
+        if (!forceKeepLocal && await this.#decideContinuity?.(gap) !== "continue") {
+          this.status = { phase: "idle" };
+          return this.#result({ status: "needs-continuity", continuity: gap, ...outcome });
+        }
+        // An empty server is not a snapshot deleting every file. Start fresh:
+        // pull-only records the empty base, two-way can publish a root.
+        baseHead = null;
+        baseFiles = pathMap<FileEntry>();
+        baseAliases = pathMap<string>();
+        incrementalScan = false;
+        if (!forceKeepLocal) {
+          await this.#saveSnapshot({ lastSyncedHead: null, files: baseFiles, keyId, remoteOnly: [] });
+        }
+      }
+
       let remoteFiles: Record<string, FileEntry> | null = null;
       // Compare this turn's disk spelling to the one established *before* the pull.
       // A newly downloaded file can land in an existing, differently cased directory.
@@ -1228,7 +1245,7 @@ export class SyncEngine {
         const local = await buildSnapshot();
         remoteSkipped = local.skipped;
         const mergeBase = trackedFiles(reconcile, local);
-        const paths = this.#casePaths(remoteFiles, local, { ...previous, files: mergeBase });
+        const paths = this.#casePaths(remoteFiles, local, previous);
         matched = paths.aliases;
         const ours = toRemote(local.files, paths.planAliases);
         const collisionResolution = this.#resolveRemoteCaseCollisions(
@@ -1411,7 +1428,7 @@ export class SyncEngine {
         });
         this.status = { phase: "idle", lastSyncAt: this.#now() };
         return this.#result({
-          ...(baseHead === originalHead && outcome.pulled === 0
+          ...(baseHead === null || (baseHead === originalHead && outcome.pulled === 0)
             ? { status: "unchanged" as const }
             : { status: "pulled" as const, head: baseHead! }),
           skipped,
@@ -2130,7 +2147,6 @@ export class SyncEngine {
       files: pathMap<FileEntry>(),
     };
     const state: SyncState = { ...loaded, files: copyPathMap(loaded.files) };
-    this.#state = state;
     const keyId = this.#crypto?.keyId ?? null;
     const hasPriorSnapshot = state.lastSyncedHead !== null || Object.keys(state.files).length > 0;
     const keyChanged = hasPriorSnapshot && (state.keyId ?? null) !== keyId;
@@ -2138,7 +2154,12 @@ export class SyncEngine {
 
     let remoteFiles: Record<string, FileEntry> | null = null;
     let remoteDevice: string | null = null;
-    let continuity: ContinuitySummary | undefined;
+    let continuity = serverHead === null && state.lastSyncedHead !== null
+      ? emptyChain(state.lastSyncedHead, 0) : undefined;
+    if (serverHead === null) {
+      state.files = pathMap<FileEntry>();
+      state.aliases = pathMap<string>();
+    }
     if (serverHead !== null && this.#needsPlan(state, serverHead)) {
       const remote = await this.#api.getManifest(serverHead);
       const mismatch = this.#modeError(remote, serverHead);
@@ -2161,7 +2182,7 @@ export class SyncEngine {
     const local = await this.#buildSnapshot();
     const parent = remoteFiles ?? state.files;
     const mergeBase = trackedFiles(state, local);
-    const paths = this.#casePaths(parent, local, { ...state, files: mergeBase });
+    const paths = this.#casePaths(parent, local, state);
     const ours = toRemote(local.files, paths.planAliases);
     const finalFiles = mergePathMaps(
       this.#carry(parent, paths.skippedPaths),
@@ -3709,6 +3730,10 @@ function toRemote<T>(source: Record<string, T>, aliases: Aliases): Record<string
     }
   }
   return out;
+}
+
+function emptyChain(lastHead: string, alreadyApplied: number): ContinuitySummary {
+  return { head: null, lastHead, walked: 0, reason: "truncated", alreadyApplied };
 }
 
 /** The CAS parent includes other devices' files; the merge ancestor must not. */

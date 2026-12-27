@@ -213,3 +213,19 @@ describe("remote-only entries", () => {
     expect(server.blobs.has(hash)).toBe(false);
   });
 });
+
+describe("absorption", () => {
+  it("asks before adopting or refilling an unexpectedly empty remote", async () => {
+    await paired();
+    const previous = server.head;
+    server.head = null;
+    expect((await device().preview()).continuity).toMatchObject({ head: null, lastHead: previous, walked: 0 });
+    expect((await device().sync()).status).toBe("needs-continuity");
+    disk.set("extra.md", "edit");
+    expect((await device().sync()).status).toBe("needs-continuity");
+    expect(server.head).toBeNull();
+    expect(store.state?.lastSyncedHead).toBe(previous);
+    await device({ decideContinuity: async () => "continue" }).sync();
+    expect(Object.keys(head()).sort()).toEqual(["extra.md", "p.md"]);
+  });
+});
