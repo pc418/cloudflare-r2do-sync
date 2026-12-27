@@ -533,3 +533,18 @@ it.each(["original", "edited"])("clears a shared file blocker through the move d
   expect(new TextDecoder().decode(await adapter.readBinary("D/z"))).toBe(text);
   expect(new TextDecoder().decode(await adapter.readBinary("D/a"))).toBe("new");
 });
+
+it("clears the actual spelling of a file blocking a differently cased parent", async () => {
+  const adapter = new FakeDataAdapter();
+  const api = new FakeServer();
+  const engine = new SyncEngine({ vault: vault(adapter), api, store: new FakeStore(),
+    deviceName: "phone", protectPercent: 100 });
+  adapter.addFile("D", "original");
+  await engine.sync();
+  adapter.addFile("D", "edited");
+  await api.seedRemoteCommit({ "d/note": "original" });
+  expect((await engine.preview()).push).toEqual([{ path: "d/note", action: "update" }]);
+  await engine.sync();
+  expect((await vault(adapter).list()).map(item => item.path)).toEqual(["d/note"]);
+  expect(new TextDecoder().decode(await adapter.readBinary("d/note"))).toBe("edited");
+});

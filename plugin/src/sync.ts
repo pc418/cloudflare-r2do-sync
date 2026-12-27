@@ -4177,7 +4177,7 @@ function shapeChanges(todo: PlannedAction[], local: Snapshot) {
   type Blocker = { removals: number[]; folders: string[] };
   const blocked = new Map<PlannedAction, Blocker>();
   const removals = new Map<string, number>();
-  const files = new Set(local.occupiedPaths.map(foldPath));
+  const files = groupPaths(local.occupiedPaths);
   const folders = new Set(local.folders.map(foldPath));
   const replacing = new Map<string, Blocker>();
   for (const [i, action] of todo.entries()) {
@@ -4208,8 +4208,9 @@ function shapeChanges(todo: PlannedAction[], local: Snapshot) {
   for (const action of todo) {
     if (action.plan !== "take-theirs") continue;
     for (const parent of ancestorDirs(action.diskPath)) {
-      if (!files.has(foldPath(parent))) continue;
-      const i = removals.get(parent);
+      const candidates = files.get(foldPath(parent));
+      if (!candidates) continue;
+      const i = candidates.length === 1 ? removals.get(candidates[0]) : undefined;
       if (i === undefined) throw new Error(`parent path is not a folder: ${parent}`);
       blocked.set(action, { removals: [i], folders: [] });
     }
