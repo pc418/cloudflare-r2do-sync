@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { loadWorkerDeployConfig } from "../worker-config.mjs";
 
 const mode = process.env.MODE;
-const locked = () => assert.ok(fs.existsSync("DEPLOY-CREDENTIALS.notes.txt.lock"), "deployment lock released early");
+const vault = mode === "default" ? loadWorkerDeployConfig() : { scriptName: "notes", bucket: "notes" };
+const lock = mode === "default" ? "DEPLOY-CREDENTIALS.txt.lock" : "DEPLOY-CREDENTIALS.notes.txt.lock";
+const locked = () => assert.ok(fs.existsSync(lock), "deployment lock released early");
 const rename = fs.renameSync;
 fs.renameSync = (...args) => {
   locked();
@@ -24,14 +27,17 @@ let bindings = [{ name: "VAULT_CONFIG_DIR", text: installedDir }];
 const result = (value) => Response.json({ result: value });
 globalThis.fetch = async (url, { method = "GET", body, headers } = {}) => {
   locked();
+  if (method !== "GET") fs.appendFileSync("mutations", method + " " + new URL(url).pathname + "\n");
   const { pathname } = new URL(url);
   const route = pathname.replace(/^\/client\/v4\/accounts\/a{32}/, "");
   switch (`${method} ${route}`) {
     case "GET /workers/subdomain": return result({ subdomain: "team" });
-    case "GET /workers/scripts/notes/settings": return result({ bindings: [{ name: "VAULT", type: "r2_bucket", bucket_name: "notes" }] });
+    case `GET /workers/scripts/${vault.scriptName}/settings`:
+      if (mode === "absent") return Response.json({}, { status: 404 });
+      return result({ bindings: [{ name: "VAULT", type: "r2_bucket", bucket_name: mode === "other-bucket" ? "other" : vault.bucket }] });
     case "GET /workers/scripts/notes-agent/settings": return result({ bindings });
     case "GET /workers/scripts/notes-agent/secrets": return result([{ name: "SYNC_TOKEN" }, { name: "SYNC_WRITE_TOKEN" }]);
-    case "GET /r2/buckets/notes": return result({});
+    case `GET /r2/buckets/${vault.bucket}`: return result({});
     case "GET /r2/buckets/notes/objects/head.json": return Response.json({ head: snapshot.id });
     case `GET /r2/buckets/notes/objects/manifests/${snapshot.id}.json`: return Response.json(snapshot);
     case "PUT /workers/scripts/notes-agent": {
@@ -45,11 +51,11 @@ globalThis.fetch = async (url, { method = "GET", body, headers } = {}) => {
     }
     case "POST /workers/scripts/notes-agent/subdomain":
       return mode === "route-failure" ? Response.json({}, { status: 503 }) : result({});
-    case "GET /workers/scripts/notes/secrets": return result([{ name: "ADMIN_TOKEN" }]);
-    case "PUT /workers/scripts/notes":
-    case "PUT /workers/scripts/notes/secrets":
-    case "PUT /workers/scripts/notes/schedules":
-    case "POST /workers/scripts/notes/subdomain": return result({});
+    case `GET /workers/scripts/${vault.scriptName}/secrets`: return result([{ name: "ADMIN_TOKEN" }]);
+    case `PUT /workers/scripts/${vault.scriptName}`:
+    case `PUT /workers/scripts/${vault.scriptName}/secrets`:
+    case `PUT /workers/scripts/${vault.scriptName}/schedules`:
+    case `POST /workers/scripts/${vault.scriptName}/subdomain`: return result({});
     case "GET /health": return Response.json({ ok: true });
     case "POST /mcp":
       assert.equal(headers.authorization, "Bearer private-bearer");

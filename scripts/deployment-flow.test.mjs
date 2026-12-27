@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { deriveBits, keyIdOf, manifestAad } from "./restore.mjs";
+import { loadWorkerDeployConfig } from "./worker-config.mjs";
 import { ROOT, loadEnvFile, readHandoffSections } from "./setup-lib.mjs";
 
 // Run the actual CLIs in a disposable checkout. No account, credentials or
@@ -35,7 +36,8 @@ async function fixture(t) {
   writeFileSync(file(".env.notes"), `WORKER_URL=https://notes.team.workers.dev\nADMIN_TOKEN=private-admin\nVAULT_BUCKET_OWNED=${"a".repeat(32)}:notes\n`);
   writeFileSync(file(".env.agent.notes"), "AGENT_URL=https://notes-agent.team.workers.dev\nMCP_BEARER=private-bearer\nREAD_TOKEN_ID=old-r\nWRITE_TOKEN_ID=old-w\n");
   const run = (script, args, mode = "ok") => {
-    const res = spawnSync(process.execPath, ["--import", "./scripts/test-support/cloud.mjs", `scripts/${script}.mjs`, "--vault", "notes", ...args], {
+    const vaultArgs = mode === "default" ? [] : ["--vault", "notes"];
+    const res = spawnSync(process.execPath, ["--import", "./scripts/test-support/cloud.mjs", `scripts/${script}.mjs`, ...vaultArgs, ...args], {
       cwd: root, encoding: "utf8", timeout: 10000,
       env: { HOME: root, PATH: process.env.PATH, MODE: mode, VAULT_MASTER_KEY: master.toString("base64"),
         ...(mode === "record-failure" ? { VAULT_CONFIG_DIR: ".custom" } : {}),
@@ -43,7 +45,8 @@ async function fixture(t) {
     });
     assert.equal(res.error, undefined);
     assert.doesNotMatch(res.stdout + res.stderr, /private-(admin|bearer|token)/);
-    assert.equal(existsSync(file("DEPLOY-CREDENTIALS.notes.txt.lock")), false, res.stderr);
+    const lock = mode === "default" ? "DEPLOY-CREDENTIALS.txt.lock" : "DEPLOY-CREDENTIALS.notes.txt.lock";
+    assert.equal(existsSync(file(lock)), false, res.stderr);
     return res;
   };
   return { file, run, agent: () => loadEnvFile(root, ".env.agent.notes") };
@@ -116,5 +119,38 @@ test("an ambiguous PUT and a failed authenticated smoke test defer both retireme
     assert.equal(Boolean(agent().UNCERTAIN_UPLOAD), mode === "uncertain");
     assert.equal(agent().PENDING_REVOKE_TOKEN_IDS, "old-r,old-w");
     assert.equal(existsSync(file("revoked")), false);
+  }
+});
+
+test("REST cannot reuse claimed storage for an absent or differently bound Worker", async (t) => {
+  for (const mode of ["absent", "other-bucket"]) {
+    const { file, run } = await fixture(t);
+    if (mode === "absent") writeFileSync(file(".env.notes"), `VAULT_BUCKET_OWNED=${"a".repeat(32)}:notes\n`);
+    const refused = run("deploy", ["--yes"], mode);
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /--adopt-bucket/);
+    assert.equal(existsSync(file("mutations")), false);
+    const adopted = run("deploy", ["--yes", "--adopt-bucket"], mode);
+    assert.equal(adopted.status, 0, adopted.stderr);
+    assert.ok(existsSync(file("mutations")));
+  }
+});
+
+test("default and named REST redeploys keep a bound legacy vault and pending credentials", async (t) => {
+  for (const mode of ["default", "named"]) {
+    const { file, run } = await fixture(t);
+    const isDefault = mode === "default";
+    const { scriptName, bucket } = isDefault ? loadWorkerDeployConfig() : { scriptName: "notes", bucket: "notes" };
+    const env = isDefault ? ".env" : ".env.notes";
+    const id = "a".repeat(32);
+    writeFileSync(file(env), `WORKER_URL=https://${scriptName}.team.workers.dev\nADMIN_TOKEN=private-admin\nVAULT_BUCKET_OWNED=${id}:${bucket}\n`);
+    writeFileSync(file(isDefault ? "DEPLOY-CREDENTIALS.txt" : "DEPLOY-CREDENTIALS.notes.txt"), "pending");
+    const result = run("deploy", ["--yes"], mode);
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(readFileSync(file("mutations"), "utf8"), /\/secrets|\/api\/tokens/);
+    const saved = loadEnvFile(path.dirname(file(env)), env);
+    assert.equal(saved.ADMIN_TOKEN, "private-admin");
+    assert.equal(saved.VAULT_WORKER_OWNED, id + ":" + scriptName);
+    assert.equal(saved.VAULT_BUCKET_OWNED, id + ":" + bucket);
   }
 });

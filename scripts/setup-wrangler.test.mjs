@@ -80,7 +80,9 @@ test("existing storage requires a claim or explicit adoption; other failures sto
   assert.equal(existing.commands().includes("deploy"), false);
   await deployViaWrangler({ ...base(), adoptBucket: true, run: existing.run });
   const stored = { ...base().stored, VAULT_BUCKET_OWNED: `${"a".repeat(32)}:${CONFIG.bucket}` };
-  await deployViaWrangler({ ...base(), stored, run: existing.run });
+  const bound = proofFixture();
+  await bound.deploy(stored);
+  assert.ok(bound.w.commands().includes("deploy"));
   await assert.rejects(deployViaWrangler({ ...base(), stored, account: { id: "b".repeat(32) }, run: assert.fail }), /different/);
   await assert.rejects(deployViaWrangler({ ...base(), stored: {}, run: existing.run }), /already exists/);
 
@@ -343,4 +345,21 @@ test("previous Wrangler setup upgrades the file once and redeploys without secre
     assert.equal(saved.VAULT_WORKER_OWNED, base().account.id + ":" + CONFIG.scriptName);
     assert.equal(saved.VAULT_BUCKET_OWNED, base().account.id + ":" + CONFIG.bucket);
   }
+});
+
+test("Wrangler cannot reuse claimed storage for an absent or differently bound Worker", async () => {
+  const claim = { VAULT_BUCKET_OWNED: base().account.id + ":" + CONFIG.bucket };
+  const absent = fakeWrangler({
+    "secret list": { status: 1, out: 'Worker "' + CONFIG.scriptName + '" not found.' },
+    "r2 bucket": { status: 1, out: "already exists [code: 10004]" },
+    deploy: { status: 0, out: DEPLOY_OUT },
+  });
+  await assert.rejects(deployViaWrangler({ ...base(), stored: claim, run: absent.run }), /--adopt-bucket/);
+  assert.ok(!absent.commands().includes("deploy"));
+  const { w, deploy } = proofFixture({ bucket: "not-the-vault" });
+  const record = { ...base().stored, ...claim, ...legacy };
+  await assert.rejects(deploy(record), /--adopt-bucket/);
+  assert.ok(!w.commands().includes("deploy"));
+  await deploy(record, { adoptBucket: true });
+  assert.ok(w.commands().includes("deploy"));
 });

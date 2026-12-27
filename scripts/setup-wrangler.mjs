@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { devNull } from "node:os";
 import path from "node:path";
 import { assertNoRenameFork, bucketOwnershipClaim, deploymentOwnership } from "./worker-config.mjs";
-import { ROOT, listAccessTokens, localBin, parseWranglerAccount, WRANGLER_CMD, renderAccountCheck, verifyAdminToken } from "./setup-lib.mjs";
+import { ROOT, assertVaultBinding, listAccessTokens, localBin, parseWranglerAccount, WRANGLER_CMD, renderAccountCheck, verifyAdminToken } from "./setup-lib.mjs";
 
 /** Thrown for a condition the user has to resolve; setup.mjs turns it into a clean exit. */
 export class SetupError extends Error {}
@@ -115,8 +115,7 @@ function wranglerReader(run, accountId, fetchImpl) {
   };
 }
 
-async function proveWranglerRecord({ run, accountId, config, stored, fetchImpl, adoptBucket }) {
-  const get = wranglerReader(run, accountId, fetchImpl);
+async function proveWranglerUrl(get, config, stored, fetchImpl) {
   const { subdomain } = await get("/workers/subdomain");
   const url = stored.WORKER_URL.replace(/\/+$/, "");
   if (typeof subdomain !== "string" || !/^[a-z0-9-]+$/.test(subdomain)) {
@@ -132,13 +131,6 @@ async function proveWranglerRecord({ run, accountId, config, stored, fetchImpl, 
       await listAccessTokens({ workerUrl: url, adminToken: stored.ADMIN_TOKEN, fetchImpl });
     } catch {
       throw new SetupError("cannot verify the recorded admin credential at the recorded Worker URL");
-    }
-    if (!adoptBucket) {
-      const settings = await get(`/workers/scripts/${encodeURIComponent(config.scriptName)}/settings`);
-      if (!Array.isArray(settings.bindings)) throw new SetupError("cannot verify Wrangler bindings; use REST setup (--token)");
-      if (!settings.bindings.some((b) => b.type === "r2_bucket" && b.name === "VAULT" && b.bucket_name === config.bucket)) {
-        throw new SetupError("Worker VAULT binding does not match the configured bucket; verify before using --adopt-bucket");
-      }
     }
   }
   return url;
@@ -194,10 +186,19 @@ export async function deployViaWrangler({
   }
 
   const checkedFetch = proofFetch(fetchImpl);
-  const recordedUrl = stored.WORKER_URL
-    ? await proveWranglerRecord({ run, accountId, config, stored, fetchImpl: checkedFetch, adoptBucket })
-    : null;
-  const upgraded = recordedUrl && !stored.VAULT_WORKER_OWNED;
+  const upgraded = Boolean(stored.WORKER_URL && !stored.VAULT_WORKER_OWNED);
+  const claimed = worker.owned && stored.VAULT_BUCKET_OWNED === bucketClaim;
+  const checkBinding = !adoptBucket && (upgraded || claimed);
+  let recordedUrl;
+  if (stored.WORKER_URL || checkBinding) {
+    const get = wranglerReader(run, accountId, checkedFetch);
+    if (stored.WORKER_URL) recordedUrl = await proveWranglerUrl(get, config, stored, checkedFetch);
+    if (checkBinding) {
+      const settings = await get(`/workers/scripts/${encodeURIComponent(config.scriptName)}/settings`);
+      if (!Array.isArray(settings.bindings)) throw new SetupError("cannot verify Wrangler bindings; use REST setup (--token)");
+      assertVaultBinding(settings, config.bucket);
+    }
+  }
   if (upgraded) storedAdminToken = stored.ADMIN_TOKEN;
   if (!worker.owned && !upgraded && !adoptWorker) requireAbsentWorker(run, config.scriptName);
 
@@ -206,7 +207,7 @@ export async function deployViaWrangler({
   log(`ensuring R2 bucket "${config.bucket}"...`);
   const bucket = run(["r2", "bucket", "create", config.bucket], { check: false, quiet: true });
   const exists = /already exists|\[code: 10004\]/i.test(bucket.out);
-  if (exists && !adoptBucket && !upgraded && stored.VAULT_BUCKET_OWNED !== bucketClaim) {
+  if (exists && !adoptBucket && !checkBinding) {
     throw new SetupError("unclaimed existing bucket; verify its contents before using --adopt-bucket");
   }
   if (bucket.status !== 0 && !exists) {

@@ -22,6 +22,7 @@ import {
   parseDeploymentName,
 } from "./worker-config.mjs";
 import {
+  assertVaultBinding,
   cloudflareFailure,
   fingerprint,
   handoffPath,
@@ -240,9 +241,15 @@ export async function deployViaRestLocked({
   });
   log(`Worker "${SCRIPT_NAME}": ${script.status}`);
 
+  const claimed = worker.owned && ownedClaim === bucketOwnershipClaim(ACCOUNT_ID, BUCKET);
+  if (claimed && !adoptBucket) {
+    const settings = await cf(`/workers/scripts/${encodeURIComponent(SCRIPT_NAME)}/settings`);
+    if (settings.status !== 200 || settings.body?.success === false) fail("verify bucket binding", settings);
+    assertVaultBinding(settings.body?.result, BUCKET);
+  }
   const bucket = await ensureR2Bucket(cf, BUCKET, {
     accountId: ACCOUNT_ID,
-    owned: ownedClaim,
+    owned: claimed ? ownedClaim : null,
     adopt: adoptBucket,
   });
   log(`R2 bucket "${BUCKET}": ${bucket.status}`);

@@ -113,6 +113,16 @@ export function cloudflareFailure(step, detail) {
   return new Error([`FAIL [${step}]: ${status}`, ...lines].join("\n"));
 }
 
+// A bucket claim names storage, not the Worker whose commit log can safely
+// collect it. Both deployment paths check the installed binding before reuse.
+export function assertVaultBinding(settings, bucket) {
+  if (!Array.isArray(settings?.bindings) || !settings.bindings.some((binding) =>
+    binding?.type === "r2_bucket" && binding.name === "VAULT" && binding.bucket_name === bucket
+  )) {
+    throw new Error(`Worker VAULT binding does not match bucket "${bucket}"; verify before using --adopt-bucket`);
+  }
+}
+
 // Only Cloudflare's explicit no-subdomain response permits registration (the
 // same 10007 that Wrangler checks). Missing fields are not negative evidence.
 export async function lookupSubdomain(cf) {
