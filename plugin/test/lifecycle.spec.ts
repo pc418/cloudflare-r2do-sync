@@ -725,7 +725,7 @@ describe("registration and teardown", () => {
  */
 function unrelatedHistoryServer(): void {
   requestUrlMock.impl = async (req) => {
-    const url = (req as { url: string }).url;
+    const { url, method } = req as { url: string; method: string };
     if (url.endsWith("/api/head")) {
       return { status: 200, text: '{"head":"01UNRELATED"}', json: { head: "01UNRELATED" } };
     }
@@ -740,7 +740,7 @@ function unrelatedHistoryServer(): void {
       };
       return { status: 200, text: JSON.stringify(manifest), json: manifest };
     }
-    if (url.endsWith("/api/settings")) {
+    if (url.endsWith("/api/settings") && method !== "PUT") {
       return { status: 404, text: "{}", json: { error: { code: "not_found", message: "none" } } };
     }
     return { status: 200, text: "{}", json: {} };
@@ -1697,7 +1697,7 @@ function vaultTree(
     rmdir: async (path: string, recursive: boolean) => {
       if (handle.beforeRmdir !== null) await handle.beforeRmdir(path);
       if (!recursive && tree.recursiveOnly) throw new Error(`rm returned EISDIR: ${path}`);
-      if (recursive) throw new Error("unexpected recursive removal");
+      if (recursive && !tree.recursiveOnly) throw new Error("unexpected recursive removal");
       if (childrenOf(path, files).length || childrenOf(path, folders).length) {
         throw new Error(`ENOTEMPTY: ${path}`);
       }
