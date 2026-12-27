@@ -2576,7 +2576,8 @@ export class SyncEngine {
         ? this.#flatPlan(chain.entries)
         : this.#groupPlan(chain.entries, granularity, chain.chainEnds);
     const visible = inRange(planned, opts);
-    const rows = await this.#listHistoryRows(visible.slice(0, limit), wantChanges);
+    const requested = visible.slice(0, limit);
+    const rows = await this.#listHistoryRows(requested, wantChanges);
 
     // A range that the walk got past is a finished question: snapshots older than its start
     // exist, but none of them belong in this list, and offering to fetch them would be noise.
@@ -2588,7 +2589,9 @@ export class SyncEngine {
       rows,
       granularity,
       // Either the limit cut the list, or the chain continues past what was collected.
-      more: visible.length > limit || !settled,
+      // An ancestor can disappear between reading the index and fetching the
+      // manifests. The surviving prefix is not evidence that history ends there.
+      more: rows.length < requested.length || visible.length > limit || !settled,
     };
     if (chain.fallback !== undefined) listing.fallback = chain.fallback;
     return listing;
@@ -2638,8 +2641,9 @@ export class SyncEngine {
     granularity: HistoryGranularity,
     opts: HistoryOptions
   ): Promise<{ entries: HistoryEntry[]; chainEnds: boolean; fallback?: HistoryFallback } | null> {
-    const pages = granularity === "sync" && !isRanged(opts) ? 1 : MAX_HISTORY_PAGES;
-    const pageSize = pages === 1 ? limit : CHAIN_PAGE;
+    const flat = granularity === "sync" && !isRanged(opts);
+    const pages = flat ? 2 : MAX_HISTORY_PAGES;
+    const pageSize = flat ? limit : CHAIN_PAGE;
 
     const first = await this.#api.getHistory(pageSize);
     if (first === null || !first.complete) return null;
@@ -2665,7 +2669,9 @@ export class SyncEngine {
       // further row exists — so the walk stops once it has the rows plus that evidence.
       if (this.#chainCovers(entries, limit + 1, granularity, opts)) break;
 
-      const next = await this.#api.getHistory(CHAIN_PAGE, { before: tail.id });
+      // A flat listing only needs a single retained row beyond the requested
+      // page to distinguish an older snapshot from a dangling parent id.
+      const next = await this.#api.getHistory(flat ? 1 : CHAIN_PAGE, { before: tail.id });
       if (next === null) break;
       if (next.entries.length === 0) {
         // Complete and empty is the cursor having been the last snapshot: the chain ends here.

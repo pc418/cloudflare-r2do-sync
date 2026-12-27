@@ -1715,3 +1715,26 @@ describe("SyncEngine.listHistory over a date range", () => {
     expect(listing.rows).toEqual([]);
   });
 });
+
+it("does not claim an exact history length when a listed ancestor disappears", async () => {
+  const heads = await threeCommits(makeEngine());
+  server.serveHistoryIndex = true;
+  const listed = await server.getHistory(10);
+  server.getHistory = async () => listed;
+  server.manifests.delete(heads[1]);
+  const engine = makeEngine();
+  const listing = await engine.listHistory(10);
+  expect(listing.rows.map(row => row.id)).toEqual([heads[2]]);
+  expect(listing.more).toBe(true);
+  expect((await engine.rerootSummary(10)).discardedIsFloor).toBe(true);
+});
+
+it("ends a flat history at a confirmed retained tail even with a dangling parent", async () => {
+  const heads = await threeCommits(makeEngine());
+  server.serveHistoryIndex = true;
+  server.manifests.delete(heads[0]);
+  const listing = await makeEngine().listHistory(2, { changes: true });
+  expect(listing.rows.map(row => row.id)).toEqual([heads[2], heads[1]]);
+  expect(listing.rows[1].changes).toEqual({ unknown: "parent-missing" });
+  expect(listing.more).toBe(false);
+});
