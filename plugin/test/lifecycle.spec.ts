@@ -2729,3 +2729,12 @@ describe("vault identity and first-pass policy", () => {
     expect(Notice.shown.join()).toContain("disk full");
   });
 });
+
+it("states the actual deletion and conflict rules for nonempty continuity decisions", () => {
+  for (const reason of ["replaced", "truncated", "unauthenticated", "limit"] as const) {
+    expect(continuityBody({ head: "01NEW", lastHead: "01OLD", walked: 1, alreadyApplied: 0, reason }))
+      .toContain("Continuing merges the remote in the ordinary way, and that can change and delete files here. " +
+        "You are asked first only when it would delete a large part of the vault, and a file that cannot " +
+        "be merged follows your conflict setting.");
+  }
+});

@@ -236,8 +236,9 @@ export function continuityBody(summary: ContinuitySummary): string[] {
     summary.reason === "empty"
       ? "Continuing keeps every file on this device. If this device uploads, it fills the " +
         "empty vault again with what it has."
-      : "Continuing merges the remote in the ordinary way: nothing is deleted here without the " +
-        "usual large-change question, and anything that cannot be merged keeps both versions.",
+      : "Continuing merges the remote in the ordinary way, and that can change and delete files here. " +
+        "You are asked first only when it would delete a large part of the vault, and a file that cannot " +
+        "be merged follows your conflict setting.",
     // Never "stopping changes nothing": a pass that applied a verified snapshot and then lost
     // the head race has already written files, and saying otherwise would be a false promise
     // about the very thing the user is being asked to judge.
