@@ -654,6 +654,13 @@ interface Snapshot {
   inventory: Record<string, VaultFile>;
 }
 
+/** The listing identified more event endpoints, not a reason to hash the whole vault. */
+class JournalGap extends FileChangedError {
+  constructor(readonly paths: string[]) {
+    super(paths[0], `file "${paths[0]}" changed on disk mid-sync`);
+  }
+}
+
 interface SnapshotBuildOptions {
   dirtyPaths: string[];
   baseFiles: Record<string, FileEntry>;
@@ -1136,12 +1143,13 @@ export class SyncEngine {
       if (this.#revision !== scannedAt) throw changed([...this.#dirtyPaths][0] ?? "");
     };
     const buildSnapshot = async (): Promise<Snapshot> => {
+      let dirtyPaths = requestedScan.dirtyPaths;
       for (;;) {
         if (this.#dirtyPaths.size || this.#dirtyRequiresFullScan) incrementalScan = false;
         scannedAt = this.#revision;
         try {
           const snapshot = await this.#buildSnapshot(incrementalScan ? {
-            dirtyPaths: requestedScan.dirtyPaths,
+            dirtyPaths,
             baseFiles: toDisk(this.#scannedEntries(state), baseAliases),
             baseLines: diskLines,
             baseInventory: state.inventory!,
@@ -1150,7 +1158,12 @@ export class SyncEngine {
           return snapshot;
         } catch (error) {
           if (!(error instanceof FileChangedError) || rescans >= MAX_RESCAN_ATTEMPTS) throw error;
-          incrementalScan = false;
+          if (error instanceof JournalGap) {
+            const expanded = [...new Set([...dirtyPaths, ...error.paths])];
+            incrementalScan = expanded.length > dirtyPaths.length &&
+              !ambiguousJournal(expanded, state.inventory!, state.remoteOnly!);
+            dirtyPaths = expanded;
+          } else incrementalScan = false;
           rescans++;
         }
       }
@@ -4041,10 +4054,22 @@ export class SyncEngine {
       const stats = await mapPool(options.dirtyPaths, this.#lanes, (path) =>
         this.#vault.stat(path)
       );
+      for (const [i, path] of options.dirtyPaths.entries()) {
+        if (files[path] && !stats[i]) removed.add(files[path].h);
+      }
+      // A second tracked source with the same bytes could be the real
+      // origin of a new name, even if its event hasn't arrived yet.
+      if (removed.size) {
+        const seen = new Set<string>();
+        for (const { h } of Object.values(files)) {
+          if (!removed.has(h)) continue;
+          if (seen.has(h)) removed.delete(h);
+          seen.add(h);
+        }
+      }
       listed = [];
       for (let i = 0; i < options.dirtyPaths.length; i++) {
         const path = options.dirtyPaths[i];
-        if (files[path] && !stats[i]) removed.add(files[path].h);
         delete inventory[path];
         delete files[path];
         delete lines[path];
@@ -4157,10 +4182,9 @@ export class SyncEngine {
           !this.#notScanned(path) && !inventory[diskPath(path, before.aliases)]);
     if (verifyNames) {
       const listedNow = new Set((await this.#vault.list()).map(file => file.path));
-      for (const path of occupiedPaths) {
-        if (!listedNow.delete(path) && !this.#notScanned(path)) throw changed(path);
-      }
-      for (const path of listedNow) if (!this.#notScanned(path)) throw changed(path);
+      const missing = occupiedPaths.filter(path => !listedNow.delete(path) && !this.#notScanned(path));
+      for (const path of listedNow) if (!this.#notScanned(path)) missing.push(path);
+      if (missing.length) throw options ? new JournalGap(missing) : changed(missing[0]);
     }
     return { files, skipped, lines, occupiedPaths, folders, inventory };
   }

@@ -287,3 +287,18 @@ it("keeps just the renamed spelling when concurrent edits are identical", async 
   expect(disk.text("A.md")).toBe("same edit");
   expect(preview.pull).toEqual([]);
 });
+
+it.each([false, true])("checks names without reading unrelated files for identical sources (split: %s)", async split => {
+  await seed({ "a.md": "same", "b.md": "same", quiet: "unrelated" });
+  disk.rename("a.md", "c.md");
+  if (split) disk.rename("b.md", "d.md");
+  const engine = device();
+  engine.markDirty(["a.md", split ? "d.md" : "c.md"]);
+  disk.listCalls = 0;
+  disk.reads.length = 0;
+  await engine.sync();
+  expect(names()).toEqual(split ? ["c.md", "d.md", "quiet"] : ["b.md", "c.md", "quiet"]);
+  expect(disk.listCalls).toBeGreaterThan(0);
+  expect(disk.reads).not.toContain("quiet");
+  expect(disk.reads).not.toContain("b.md");
+});
