@@ -20,6 +20,7 @@ import {
   alwaysSkip,
   ancestorDirs,
   DEFAULT_CONFIG_DIR,
+  deepestFirst,
   isConfigPath,
   makeExcluder,
   numberedPath,
@@ -846,6 +847,8 @@ interface PlannedAction {
   plan: FilePlan;
   /** A local move receives an edit stored at the old remote path. */
   remoteFrom?: string;
+  /** Verified temporary sibling when the two ends cannot coexist. */
+  stage?: string;
   /** A remote move transports a local edit, not the old bytes from the server. */
   source?: { path: string; disk: string; entry: FileEntry };
   /** Never trash this source until the destination has the expected bytes. */
@@ -2127,14 +2130,28 @@ export class SyncEngine {
     }
     // Destination landed but the process stopped before trashing the source.
     // A later change at either end invalidates the pending removal.
-    for (const { path, movedFrom, remote, output } of pending) {
+    for (const { path, movedFrom, remote, output, stage } of pending) {
       if (!movedFrom || !output || !remote) continue;
       const source = actions.get(movedFrom);
       const target = actions.get(path);
-      if (!source || !target || source.theirs || source.ours?.h !== output ||
-          target.ours?.h !== output || !sameEntry(target.theirs, remote)) continue;
-      source.plan = "delete-local";
-      source.after = { disk: target.diskPath, entry: source.ours };
+      if (!target || !sameEntry(target.theirs, remote)) continue;
+      if (source && !source.theirs && source.ours?.h === output && target.ours?.h === output) {
+        source.plan = "delete-local";
+        source.after = { disk: target.diskPath, entry: source.ours };
+      }
+      // A file and its own parent cannot coexist. The temporary sibling
+      // survives a stop between trashing the blocker and writing the target.
+      const saved = stage && actions.get(stage);
+      if (!saved || saved.theirs || saved.ours?.h !== output) continue;
+      if (target.ours?.h === output) {
+        saved.plan = "delete-local";
+        saved.after = { disk: target.diskPath, entry: target.ours };
+      } else if (!target.ours && target.plan === "take-theirs" && !source?.theirs &&
+                 (!source?.ours || source.ours.h === output)) {
+        target.source = { path: movedFrom, disk: saved.diskPath, entry: saved.ours };
+        target.stage = saved.diskPath;
+        saved.plan = "none";
+      }
     }
     return [...actions.values()].filter(action => action.plan !== "none");
   }
@@ -2199,11 +2216,16 @@ export class SyncEngine {
     plan: PlannedAction[], state: SyncState, local: Snapshot, remoteDevice: string,
     ...incoming: Record<string, FileEntry>[]
   ): void {
-    if (this.#conflictMode !== "keep-both") return;
     const occupied = reservations(local, ...incoming);
     const backups = priorBackups(state, local, ...incoming);
     for (const action of plan) {
-      if (action.plan !== "merge") continue;
+      if (action.source && !action.stage) {
+        const from = action.source.disk;
+        const to = action.diskPath;
+        const blocker = isUnderDir(from, to) ? to : isUnderDir(to, from) ? from : null;
+        if (blocker) action.stage = reserveConflict(occupied, blocker, this.#deviceName, this.#now());
+      }
+      if (action.plan !== "merge" || this.#conflictMode !== "keep-both") continue;
       const device = parkOurs(action) ? this.#deviceName : remoteDevice;
       action.copy = (parkOurs(action) ? backups.get(action.diskPath) : undefined) ??
         reserveConflict(occupied, action.diskPath, device, this.#now());
@@ -2251,14 +2273,16 @@ export class SyncEngine {
     let done = 0;
 
     if (!todo.length) return;
+    const blockers = shapeChanges(todo, local);
+    for (const { stage } of todo) if (stage && this.#notScanned(stage)) throw changed(stage);
     const record = await this.#beginPull(state, local, todo.map(action => ({
       path: action.remoteFrom ?? action.path, disk: action.diskPath, remote: action.theirs ?? null,
-      movedFrom: action.source?.path, output: action.source?.entry.h,
+      movedFrom: action.source?.path, output: action.source?.entry.h, stage: action.stage,
       copy: action.copy && !parkOurs(action) ? action.copy : undefined,
       backup: action.copy && parkOurs(action) ? { path: action.copy, hash: action.ours!.h } : undefined,
     })));
     const each: MergeOutcome[] = [];
-    const run = async (action: PlannedAction, index: number) => {
+    const run = async (action: PlannedAction, index: number): Promise<void> => {
       const out: MergeOutcome = { pulled: 0, merged: 0, pulledChanges: [], conflicts: [], conflictDetails: [] };
       switch (action.plan) {
         case "delete-local":
@@ -2274,6 +2298,26 @@ export class SyncEngine {
           const bytes = action.source
             ? await this.#readExpected(action.source.disk, action.source.entry)
             : await this.#fetch(action.theirs!);
+          // A shape change has to clear its own destination first. Verify
+          // the incoming bytes before doing so, and save a local edit outside
+          // the blocked subtree before the old name can be trashed.
+          if (action.stage) await this.#park(action.stage, bytes, local);
+          const blocker = blockers.get(action);
+          if (blocker) {
+            for (const i of blocker.removals) {
+              if (each[i]) continue;
+              const removal = todo[i];
+              if (removal.after?.disk === action.diskPath) {
+                // The remote already has the original. A newer local version
+                // must still be on disk, under the staged name.
+                removal.after = action.stage ? { disk: action.stage, entry: removal.ours! } : undefined;
+              }
+              await run(removal, i);
+            }
+            for (const folder of blocker.folders) {
+              if (!await this.#vault.removeFolderIfEmpty(folder)) throw new Error(`not a file: ${folder}`);
+            }
+          }
           const count = countLines(bytes);
           if (count !== null && !action.source) counts[action.remoteFrom ?? action.path] = count;
           await this.#writePlanned(action, bytes);
@@ -2289,13 +2333,25 @@ export class SyncEngine {
       }
       each[index] = out;
       await record(action.diskPath);
+      if (action.stage) {
+        const entry = action.source!.entry;
+        await this.#vault.remove(action.stage, async () => {
+          await this.#expect(action.diskPath, entry)();
+          await this.#expect(action.stage!, entry)();
+        });
+      }
       this.#onProgress?.({ phase: "pull", done: ++done, total: todo.length });
     };
     try {
       const indexes = todo.map((_, index) => index);
       const execute = (index: number) => run(todo[index], index);
-      await mapPool(indexes.filter(i => !todo[i].after), this.#lanes, execute);
-      await mapPool(indexes.filter(i => todo[i].after), this.#lanes, execute);
+      const dependent = new Set([...blockers.values()].flatMap(group => group.removals));
+      const independent = indexes.filter(i => !dependent.has(i) && !blockers.has(todo[i]));
+      await mapPool(independent.filter(i => !todo[i].after), this.#lanes, execute);
+      // Directory removals are strictly serial. A second child can share
+      // the same blocking parent, already cleared by the first child.
+      for (const i of indexes) if (blockers.has(todo[i])) await execute(i);
+      await mapPool(independent.filter(i => todo[i].after), this.#lanes, execute);
     } catch (error) {
       // The pool failure is the pass's error; a prune failure on the way out must not displace it.
       try {
@@ -4021,6 +4077,52 @@ function ambiguousJournal(
     const dirtyPath = names.get(foldPath(path));
     return dirtyPath !== undefined && dirtyPath !== path;
   });
+}
+
+/** File/folder transitions are the exception to destination-before-source.
+ * Only removals the ordinary merge already approved may clear a blocker. */
+function shapeChanges(todo: PlannedAction[], local: Snapshot) {
+  type Blocker = { removals: number[]; folders: string[] };
+  const blocked = new Map<PlannedAction, Blocker>();
+  const removals = new Map<string, number>();
+  const files = new Set(local.occupiedPaths.map(foldPath));
+  const folders = new Set(local.folders.map(foldPath));
+  const replacing = new Map<string, Blocker>();
+  for (const [i, action] of todo.entries()) {
+    if (action.plan === "delete-local") removals.set(action.diskPath, i);
+    if (action.plan !== "take-theirs") continue;
+    const name = foldPath(action.diskPath);
+    if (folders.has(name)) {
+      const group: Blocker = { removals: [], folders: [] };
+      blocked.set(action, group);
+      replacing.set(name, group);
+    }
+  }
+  if (replacing.size) {
+    for (const path of local.occupiedPaths) {
+      for (const parent of ancestorDirs(path)) {
+        const group = replacing.get(foldPath(parent));
+        if (!group) continue;
+        const i = removals.get(path);
+        if (i === undefined) throw new Error(`not a file: ${parent}`);
+        group.removals.push(i);
+      }
+    }
+    for (const dir of local.folders) {
+      for (const parent of [...ancestorDirs(dir), dir]) replacing.get(foldPath(parent))?.folders.push(dir);
+    }
+    for (const group of replacing.values()) group.folders = deepestFirst(group.folders);
+  }
+  for (const action of todo) {
+    if (action.plan !== "take-theirs") continue;
+    for (const parent of ancestorDirs(action.diskPath)) {
+      if (!files.has(foldPath(parent))) continue;
+      const i = removals.get(parent);
+      if (i === undefined) throw new Error(`parent path is not a folder: ${parent}`);
+      blocked.set(action, { removals: [i], folders: [] });
+    }
+  }
+  return blocked;
 }
 
 /** Destination -> source. Repeated hashes on either changed side make a

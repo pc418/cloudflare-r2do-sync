@@ -464,3 +464,56 @@ it.each(["before stat", "between levels"])("restarts a listing split by a move %
   };
   expect((await engine.sync()).pushedChanges.map(change => change.path)).toEqual(["D/k", "k"]);
 });
+
+it.each([true, false])("pulls a file onto a folder in one pass (with child: %s)", async child => {
+  const adapter = new FakeDataAdapter();
+  adapter.entries.set("D", { type: "folder" });
+  if (child) adapter.addFile("D/k", "original");
+  const api = new FakeServer();
+  const engine = new SyncEngine({ vault: vault(adapter), api, store: new FakeStore(), lanes: 1,
+    deviceName: "phone", protectPercent: 100, maxBlobBytes: 1024 });
+  await engine.sync();
+  const head = await api.seedRemoteCommit({ D: "original" });
+  await engine.sync();
+  expect(api.head).toBe(head);
+  expect(new TextDecoder().decode(await adapter.readBinary("D"))).toBe("original");
+  expect(adapter.entries.has("D/k")).toBe(false);
+  expect(adapter.rmdirCalls).toEqual([{ path: "D", recursive: false }]);
+});
+
+it.each(["D", "D/k"])("recovers a transported edit when %s conflicts with its old folder shape", async destination => {
+  const source = destination === "D" ? "D/k" : "D";
+  const adapter = new FakeDataAdapter();
+  const api = new FakeServer();
+  const store = new FakeStore();
+  const device = () => new SyncEngine({ vault: vault(adapter), api, store, lanes: 1,
+    deviceName: "phone", protectPercent: 100, maxBlobBytes: 1024 });
+  adapter.addFile(source, "original");
+  await device().sync();
+  await api.seedRemoteCommit({ [destination]: "original" });
+  adapter.addFile(source, "edited");
+  const write = adapter.writeBinary.bind(adapter);
+  adapter.writeBinary = async (path, bytes) => {
+    if (path === destination) throw new Error("interrupted");
+    await write(path, bytes);
+  };
+  await expect(device().sync()).rejects.toThrow("interrupted");
+  adapter.writeBinary = write;
+  await device().sync();
+  expect(new TextDecoder().decode(await adapter.readBinary(destination))).toBe("edited");
+  expect((await vault(adapter).list()).map(item => item.path)).toEqual([destination]);
+});
+
+it("refuses to clear a blocking directory over an excluded child", async () => {
+  const adapter = new FakeDataAdapter();
+  const api = new FakeServer();
+  const engine = new SyncEngine({ vault: vault(adapter), api, store: new FakeStore(), lanes: 1,
+    excludes: ["D/private"], deviceName: "phone", protectPercent: 100, maxBlobBytes: 1024 });
+  adapter.addFile("D/k", "original");
+  adapter.addFile("D/private", "excluded");
+  await engine.sync();
+  await api.seedRemoteCommit({ D: "original" });
+  await expect(engine.sync()).rejects.toThrow(/D/);
+  expect(adapter.systemTrash).toEqual([]);
+  expect(adapter.rmdirCalls).toEqual([]);
+});

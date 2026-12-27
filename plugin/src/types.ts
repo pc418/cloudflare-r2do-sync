@@ -239,6 +239,8 @@ export interface PullIntent {
   backup?: { path: string; hash: string };
   /** A local edit carried to the remote destination before trashing this source. */
   movedFrom?: string;
+  /** A verified temporary sibling for a move onto or beneath its own name. */
+  stage?: string;
   /** A clean merge or a moved edit can differ from the remote ancestor. */
   output?: string;
   /** A completed lane, even if its output has since moved or changed. */
