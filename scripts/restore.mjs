@@ -214,13 +214,21 @@ async function ensureRoot(outDir) {
 export async function preflightRestore(outDir, paths) {
   for (const name of paths) assertSafePath(name);
   await ensureRoot(outDir);
-  const probe = await mkdtemp(path.join(outDir, ".restore-"));
+  const probes = [];
   try {
     const owners = new Map();
-    const folders = new Set();
+    // Existing directories can be mount points or have different case rules.
+    // Probe their children locally. Missing directories inherit the rules of
+    // their parent, so continue inside the private tree already created there.
+    const folders = new Map([["", null]]);
+    const identity = async (entry) => {
+      const { dev, ino } = await lstat(entry, { bigint: true });
+      return `${dev}:${ino}`;
+    };
     for (const name of paths) {
       let prefix = "";
       for (const part of name.split("/")) {
+        const parent = prefix;
         prefix = prefix ? `${prefix}/${part}` : part;
         const folder = prefix !== name;
         if (folder && folders.has(prefix)) continue;
@@ -229,20 +237,26 @@ export async function preflightRestore(outDir, paths) {
         if (existing && !(folder && existing.isDirectory())) {
           throw new Error(`cannot restore "${name}": destination already exists: ${target}`);
         }
-        const entry = path.join(probe, prefix);
+        let probe = folders.get(parent);
+        if (probe === null) {
+          probe = await mkdtemp(path.join(outDir, parent, ".restore-"));
+          probes.push(probe);
+          folders.set(parent, probe);
+        }
+        const entry = path.join(probe, part);
         try {
           await mkdir(entry, { mode: 0o700 });
         } catch (error) {
           if (error.code !== "EEXIST") throw error;
-          const other = owners.get((await lstat(entry, { bigint: true })).ino);
+          const other = owners.get(await identity(entry));
           throw new Error(`restore paths collide: "${other}" and "${name}"`);
         }
-        owners.set((await lstat(entry, { bigint: true })).ino, name);
-        if (folder) folders.add(prefix);
+        owners.set(await identity(entry), name);
+        if (folder) folders.set(prefix, existing ? null : entry);
       }
     }
   } finally {
-    await rm(probe, { recursive: true });
+    await Promise.all(probes.map((probe) => rm(probe, { recursive: true })));
   }
 }
 
