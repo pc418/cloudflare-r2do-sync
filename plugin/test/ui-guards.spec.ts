@@ -646,6 +646,32 @@ describe("a conflict that changed after its window opened", () => {
     expect(Notice.shown.at(-1)).toBe(`R2DO Sync could not resolve note.md: ${CHANGED_PAIR}`);
   });
 
+  it("checks the trash target last when the retained note takes time to read", async () => {
+    const files = new Map([["note.md", "mine"], [COPY, "theirs"]]);
+    const { plugin, modal } = await review(files);
+    const adapter = plugin.app.vault.adapter;
+    let fallback = false;
+    adapter.trashSystem = async () => {
+      fallback = true;
+      return false;
+    };
+    adapter.readBinary = async path => {
+      if (path === "note.md" && fallback) files.set(COPY, "late edit");
+      return new TextEncoder().encode(files.get(path)).buffer;
+    };
+    await confirm(modal, "This device");
+    expect(files.get(COPY)).toBe("late edit");
+    expect(plugin.lastConflicts).toHaveLength(1);
+    expect(Notice.shown.at(-1)).toContain(CHANGED_PAIR);
+  });
+
+  it("explains why an old conflict window stopped", async () => {
+    const { plugin, modal } = await review(new Map([["note.md", "mine"], [COPY, "theirs"]]));
+    await moveToSecond(plugin);
+    await confirm(modal, "Other device");
+    expect(Notice.shown.at(-1)).toContain("the connection changed while this was open. Open it again.");
+  });
+
   it("does not claim that nothing was resolved once one of the files was written", async () => {
     const files = new Map([["note.md", "mine\n"], [COPY, "theirs\n"]]);
     const { modal } = await review(files);

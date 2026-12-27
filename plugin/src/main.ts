@@ -2498,12 +2498,14 @@ export default class LogSyncPlugin extends Plugin {
     try {
       found = offerable(await vault.emptyFolders(), inScope);
     } catch (e) {
+      if (this.#connectionStopped(identity)) return;
       new Notice(`R2DO Sync could not scan for empty folders: ${message(e)}`, 10_000);
       return;
     } finally {
       notice.hide();
     }
 
+    if (this.#connectionStopped(identity)) return;
     if (found.length === 0) {
       new Notice("R2DO Sync: no empty folders to remove", 5_000);
       return;
@@ -2521,7 +2523,7 @@ export default class LogSyncPlugin extends Plugin {
       confirmText: "Remove them",
       cancelText: "Keep them",
       onConfirm: async () => {
-        if (identity === this.#identity) await this.#removeFoldersOnDisk(found);
+        if (!this.#connectionStopped(identity)) await this.#removeFoldersOnDisk(found);
       },
     }).open();
   }
@@ -2569,6 +2571,7 @@ export default class LogSyncPlugin extends Plugin {
         }
       );
     } catch (e) {
+      if (this.#connectionStopped(identity)) return;
       // A rewrite is said in this action's own words: the stored block sentences all end by
       // telling the reader to resolve a conflict, and nobody who pressed this button is in one.
       new Notice(
@@ -2582,6 +2585,7 @@ export default class LogSyncPlugin extends Plugin {
       notice.hide();
     }
 
+    if (this.#connectionStopped(identity)) return;
     const parts = [`removed ${removed.length} empty folder${removed.length === 1 ? "" : "s"}`];
     // A folder can still be empty when the adapter lacks empty-only removal.
     if (kept.length > 0) {
@@ -2638,11 +2642,12 @@ export default class LogSyncPlugin extends Plugin {
       return;
     }
     const identity = this.#identity;
-    if (!(await this.#prepareFirstPass()).proceed || identity !== this.#identity) return;
+    const consent = await this.#prepareFirstPass();
+    if (this.#connectionStopped(identity) || !consent.proceed) return;
     const engine = this.#engine;
     if (!engine || !this.#scheduler || this.#needsConsent()) return;
     const summary = await this.#summarise(() => engine.forcePullSummary(), "pull the remote over this device");
-    if (summary === null || engine !== this.#engine) return;
+    if (this.#connectionStopped(identity) || summary === null || engine !== this.#engine) return;
 
     new ConfirmModal(this.app, {
       title: "Pull the remote over this device?",
@@ -2657,7 +2662,7 @@ export default class LogSyncPlugin extends Plugin {
         } The snapshot this replaces stays in history.`,
       phrase: "PULL REMOTE",
       onConfirm: async () => {
-        if (engine !== this.#engine) return;
+        if (this.#connectionStopped(identity) || engine !== this.#engine) return;
         const notice = new Notice("R2DO Sync: pulling the remote over this vault…", 0);
         this.#interactive++;
         try {
@@ -2669,6 +2674,7 @@ export default class LogSyncPlugin extends Plugin {
             // never in the counts the operator agreed to, and this action overwrites files.
             const result = await engine.forcePull(summary.head);
             notice.hide();
+            if (identity !== this.#identity) return;
             new Notice(
               `R2DO Sync: wrote ${result.written} file(s), removed ${result.removed}` +
                 `${result.parked.length > 0 ? `, kept ${result.parked.length} local copy(s)` : ""}. ` +
@@ -2679,9 +2685,9 @@ export default class LogSyncPlugin extends Plugin {
           });
         } catch (e) {
           notice.hide();
-          new Notice(`R2DO Sync could not pull the remote over this device: ${message(e)}`, 0);
+          if (identity === this.#identity) new Notice(`R2DO Sync could not pull the remote over this device: ${message(e)}`, 0);
         } finally {
-          if (identity === this.#identity) this.#interactive--;
+          if (!this.#connectionStopped(identity)) this.#interactive--;
         }
       },
     }).open();
@@ -2694,12 +2700,13 @@ export default class LogSyncPlugin extends Plugin {
       return;
     }
     const identity = this.#identity;
-    if (!(await this.#prepareFirstPass()).proceed || identity !== this.#identity) return;
+    const consent = await this.#prepareFirstPass();
+    if (this.#connectionStopped(identity) || !consent.proceed) return;
     const engine = this.#engine;
     const scheduler = this.#scheduler;
     if (!engine || !scheduler || this.#needsConsent()) return;
     const summary = await this.#summarise(() => engine.forcePushSummary(), "push this device over the remote");
-    if (summary === null || engine !== this.#engine) return;
+    if (this.#connectionStopped(identity) || summary === null || engine !== this.#engine) return;
 
     new ConfirmModal(this.app, {
       title: "Push this device over the remote?",
@@ -2715,7 +2722,7 @@ export default class LogSyncPlugin extends Plugin {
         "files are not touched.",
       phrase: "PUSH LOCAL",
       onConfirm: async () => {
-        if (engine !== this.#engine) return;
+        if (this.#connectionStopped(identity) || engine !== this.#engine) return;
         this.#phase = "syncing";
         this.#renderStatus();
         // Unconditional, like the one `forcePull` raises and for the same reason: this is the
@@ -2733,7 +2740,7 @@ export default class LogSyncPlugin extends Plugin {
           if (identity === this.#identity) await this.#reportUnlessReported(e);
         } finally {
           notice.hide();
-          if (identity === this.#identity) this.#interactive--;
+          if (!this.#connectionStopped(identity)) this.#interactive--;
         }
       },
     }).open();
@@ -2756,7 +2763,8 @@ export default class LogSyncPlugin extends Plugin {
       return;
     }
     const identity = this.#identity;
-    if (!(await this.#prepareFirstPass()).proceed || identity !== this.#identity) return;
+    const consent = await this.#prepareFirstPass();
+    if (this.#connectionStopped(identity) || !consent.proceed) return;
     const engine = this.#engine;
     const scheduler = this.#scheduler;
     if (!engine || !scheduler || this.#needsConsent()) return;
@@ -2764,7 +2772,7 @@ export default class LogSyncPlugin extends Plugin {
       () => engine.rerootSummary(this.settings.historyLimit),
       "rebuild the remote history"
     );
-    if (summary === null || engine !== this.#engine) return;
+    if (this.#connectionStopped(identity) || summary === null || engine !== this.#engine) return;
     if (summary.head === null) {
       new Notice("R2DO Sync: the remote has no snapshot yet, so there is no history to rebuild.");
       return;
@@ -2789,7 +2797,7 @@ export default class LogSyncPlugin extends Plugin {
       ],
       phrase: "REBUILD HISTORY",
       onConfirm: async () => {
-        if (engine !== this.#engine) return;
+        if (this.#connectionStopped(identity) || engine !== this.#engine) return;
         this.#phase = "syncing";
         this.#renderStatus();
         // Same rule as the two forced directions: the answer to a typed confirmation is never
@@ -2806,10 +2814,16 @@ export default class LogSyncPlugin extends Plugin {
           if (identity === this.#identity) await this.#reportUnlessReported(e);
         } finally {
           notice.hide();
-          if (identity === this.#identity) this.#interactive--;
+          if (!this.#connectionStopped(identity)) this.#interactive--;
         }
       },
     }).open();
+  }
+
+  #connectionStopped(identity: number): boolean {
+    if (identity === this.#identity) return false;
+    new Notice("R2DO Sync: the connection changed while this was running, so it stopped. Some files may already have changed.", 10_000);
+    return true;
   }
 
   /**
@@ -2831,11 +2845,12 @@ export default class LogSyncPlugin extends Plugin {
 
   /** Runs a force-action preview behind a notice, turning a refusal into a plain message. */
   async #summarise<T>(run: () => Promise<T>, action: string): Promise<T | null> {
+    const identity = this.#identity;
     const notice = new Notice(`R2DO Sync: working out what this would change…`, 0);
     try {
       return await run();
     } catch (e) {
-      new Notice(`R2DO Sync cannot ${action}: ${message(e)}`, 10_000);
+      if (identity === this.#identity) new Notice(`R2DO Sync cannot ${action}: ${message(e)}`, 10_000);
       return null;
     } finally {
       notice.hide();
@@ -3529,8 +3544,15 @@ export default class LogSyncPlugin extends Plugin {
           }
         },
         resolve: async (info, choice, hooks) => {
-          this.#checkIdentity(identity);
-          await this.#exclusive(() => this.#resolveConflictOnDisk(info, choice, versions), hooks);
+          try {
+            this.#checkIdentity(identity);
+            await this.#exclusive(() => this.#resolveConflictOnDisk(info, choice, versions), hooks);
+          } catch (error) {
+            if (identity !== this.#identity) {
+              throw new Error("the connection changed while this was open. Open it again.");
+            }
+            throw error;
+          }
         },
       },
       present
@@ -3642,9 +3664,9 @@ export default class LogSyncPlugin extends Plugin {
       this.#checkIdentity(identity);
       return bytes;
     };
-    const check = async () => {
-      await read(info.copy!);
-      await read(info.path);
+    const check = (target: string) => async () => {
+      await read(target === info.path ? info.copy! : info.path);
+      await read(target);
     };
     const present = new Set<string>();
     const text = async (path: string) => {
@@ -3658,14 +3680,14 @@ export default class LogSyncPlugin extends Plugin {
     });
     const write = async (path: string, bytes: Uint8Array) => {
       const hash = await sha256Hex(bytes);
-      await vault.write(path, bytes, check);
+      await vault.write(path, bytes, check(path));
       // A later trash must still find our own write, not an intervening edit.
       expected.set(path, hash);
       written = true;
     };
     for (const move of ops.promotes) await write(move.to, (await read(move.from))!);
     for (const op of ops.writes) await write(op.path, new TextEncoder().encode(op.text));
-    for (const path of ops.removes) await vault.remove(path, check);
+    for (const path of ops.removes) await vault.remove(path, check(path));
     this.#checkIdentity(identity);
 
     // Decided is decided, "keep both" included: what the list shows is what is still open.
@@ -3831,7 +3853,13 @@ export default class LogSyncPlugin extends Plugin {
       const locations = result.conflicts.slice(0, 5).map(path => {
         const info = copies.get(path);
         if (!info) return path;
-        const owner = info.kept === "theirs" ? "This device's version is in:" : "The other device's version is in:";
+        // A case collision can park a different remote spelling alongside
+        // the remote winner. In that case "kept" cannot identify a device.
+        const marker = path.lastIndexOf(".conflict-");
+        const dot = path.lastIndexOf(".");
+        const original = path.slice(0, marker) + (dot > marker ? path.slice(dot) : "");
+        const owner = marker < 0 || original !== info.path ? "The other version is in:"
+          : info.kept === "theirs" ? "This device's version is in:" : "The other device's version is in:";
         return `${owner} ${info.snapshotOnly ? "Snapshot history: " : ""}${path}`;
       });
       this.#say("conflicts", `could not merge ${result.conflicts.length} file(s).\n${locations.join(NL)}`, 0);

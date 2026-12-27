@@ -930,3 +930,25 @@ describe("migration obligations", () => {
     expect(saves(next.plugin).at(-1)?.settings.rewritePolicyRev).toBeUndefined();
   });
 });
+
+describe("conflict notices", () => {
+  it("does not attribute a remote case collision to this device", async () => {
+    const files: Record<string, FileEntry> = {};
+    const server = newServer({ head: SOURCE });
+    for (const path of ["Note.md", "note.md"]) {
+      const bytes = new TextEncoder().encode(path);
+      const h = await sha256Hex(bytes);
+      server.blobs.set(h, bytes);
+      files[path] = { h, size: bytes.length, mtime: 1 };
+    }
+    server.manifests.set(SOURCE, await snapshot(null, SOURCE, null, files));
+    const { plugin } = await boot({ settings: baseSettings({
+      encryptionMode: "plaintext", syncSettings: false, onlyPaths: "note.md", noticeLevel: "all",
+    }) }, app => {
+      emptyVault(app);
+      Object.assign(app.vault.adapter, { writeBinary: async () => {}, mkdir: async () => {} });
+    });
+    await plugin.syncNow();
+    expect(Notice.shown.join()).toContain("The other version is in: Snapshot history: Note.conflict-");
+  });
+});

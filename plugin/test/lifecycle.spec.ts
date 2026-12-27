@@ -1737,6 +1737,29 @@ describe("removing empty folders", () => {
     return (lastModal().opts as { list?: readonly string[] } | undefined)?.list;
   }
 
+  it.each(["forcePull", "forcePush", "rebuildHistory", "removeEmptyFolders"] as const)(
+    "explains a connection change after the preview of %s", async action => {
+      const { plugin, app } = idle({ syncSettings: false });
+      vaultTree(app, { folders: ["empty"], files: [] });
+      requestUrlMock.impl = async req => {
+        const { url } = req as { url: string };
+        if (url.includes("/api/history")) return { status: 404, text: "{}", json: { error: { code: "not_found", message: "none" } } };
+        const json = url.endsWith("/api/head") ? { head: "01HEAD" } :
+          { v: 1, id: "01HEAD", parent: null, device: "other", createdAt: "2026-08-20T00:00:00Z", files: {} };
+        return { status: 200, text: JSON.stringify(json), json };
+      };
+      await plugin.onload();
+      await plugin[action]();
+      expect(lastModal()?.opts?.onConfirm).toBeDefined();
+      plugin.settings.accessToken = "replacement";
+      await plugin.saveSettings();
+      const calls = requestUrlMock.calls.length;
+      await confirmAndWait();
+      expect(requestUrlMock.calls).toHaveLength(calls);
+      expect(Notice.shown.at(-1)).toBe("R2DO Sync: the connection changed while this was running, so it stopped. Some files may already have changed.");
+    }
+  );
+
   it("says so, and opens no window, when there is nothing to remove", async () => {
     const { plugin, app } = idle();
     const tree = vaultTree(app, { files: ["note.md", "a/b/deep.md"] });
