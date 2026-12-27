@@ -149,6 +149,26 @@ describe("pull destinations", () => {
 });
 
 describe("remote-only entries", () => {
+  it("preserves a snapshot-only case collision across a failed commit and restart", async () => {
+    peer.set("note.md", "remote");
+    await other.sync();
+    const parent = head();
+    disk.set("Note.md", "outside policy");
+    const limited = { onlyPaths: ["note.md"] };
+    server.failNextCommitWith = new Error("offline");
+    await expect(device(limited).sync()).rejects.toThrow("offline");
+    expect(store.state?.files).toEqual(parent);
+
+    const retry = await device(limited).sync();
+    expect(Object.values(head())).toContainEqual(parent["note.md"]);
+    expect(retry.conflicts).toHaveLength(1);
+    expect(head()[retry.conflicts[0]]).toEqual(parent["note.md"]);
+    expect(disk.text("Note.md")).toBe("outside policy");
+    expect(disk.writes).toEqual([]);
+    await other.sync();
+    expect(peer.text(retry.conflicts[0])).toBe("remote");
+  });
+
   it.each(["unchanged", "advanced", "legacy", "push-only"])("never publishes a deletion for a path not downloaded (%s)", async kind => {
     peer.set("archive/a.md", "remote");
     await other.sync();

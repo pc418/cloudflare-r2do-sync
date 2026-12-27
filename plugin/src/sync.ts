@@ -707,6 +707,8 @@ interface CasePaths {
 interface RemoteCollisionResolution {
   /** Parked entries outside this device's scan cannot be rediscovered on disk. */
   snapshotOnly: Record<string, FileEntry>;
+  /** Their original paths remain unreconciled until the copies are published. */
+  snapshotOnlySources: Set<string>;
   files: Record<string, FileEntry>;
   conflicts: string[];
   conflictDetails: ConflictInfo[];
@@ -1355,7 +1357,8 @@ export class SyncEngine {
         }
         if (!forceKeepLocal && !pushOnly) {
           const remoteOnly = Object.keys(baseFiles).filter(path =>
-            this.#notScanned(path) || paths.skippedPaths.has(path)
+            this.#notScanned(path) || paths.skippedPaths.has(path) ||
+            collisionResolution.snapshotOnlySources.has(path)
           );
           await this.#saveSnapshot({
             lastSyncedHead: baseHead, files: baseFiles, aliases: baseAliases, remoteOnly, keyId,
@@ -1909,6 +1912,7 @@ export class SyncEngine {
     paths: CasePaths
   ): RemoteCollisionResolution {
     const snapshotOnly = pathMap<FileEntry>();
+    const snapshotOnlySources = new Set<string>();
     const occupied = reservations(local, remote);
     const files = pathMap<FileEntry>();
     const conflicts: string[] = [];
@@ -1928,7 +1932,10 @@ export class SyncEngine {
       const copy = reserveConflict(occupied, source, remoteDevice, this.#now());
       const sourceEntry = remote[source];
       files[copy] = sourceEntry;
-      if (this.#notScanned(copy)) snapshotOnly[copy] = sourceEntry;
+      if (this.#notScanned(copy)) {
+        snapshotOnly[copy] = sourceEntry;
+        snapshotOnlySources.add(source);
+      }
       conflicts.push(copy);
       conflictDetails.push({
         ...(snapshotOnly[copy] ? { snapshotOnly: true } : {}),
@@ -2005,7 +2012,7 @@ export class SyncEngine {
         park(loser, winner, "theirs", remote[loser], winnerEntry);
       }
     }
-    return { files, conflicts, conflictDetails, protectedLocalPaths, snapshotOnly };
+    return { files, conflicts, conflictDetails, protectedLocalPaths, snapshotOnly, snapshotOnlySources };
   }
 
   /**
