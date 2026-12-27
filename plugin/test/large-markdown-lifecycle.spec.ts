@@ -300,7 +300,7 @@ async function syncedState(files: Record<string, Uint8Array>) {
     entries[path] = await entry(bytes);
     inventory[path] = { path, size: bytes.byteLength, mtime: 1 };
   }
-  return { lastSyncedHead: "01HEAD", files: entries, keyId: null, lines: {}, inventory };
+  return { lastSyncedHead: "01HEAD", files: entries, keyId: null, lines: {}, inventory, remoteOnly: [] };
 }
 
 /** Every plugin a test built, unloaded afterwards so no pass outlives its test. */

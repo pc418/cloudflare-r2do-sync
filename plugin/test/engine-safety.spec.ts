@@ -422,3 +422,38 @@ describe("absorption", () => {
     expect(Object.keys(head()).sort()).toEqual(["extra.md", "p.md"]);
   });
 });
+
+describe("legacy tracking evidence", () => {
+  it.each(["missing", "different", "advanced", "verified", "mismatched hash", "wrong size"])(
+    "reconciles a legacy inventory with %s bytes", async kind => {
+      peer.set("a.bin", "remote");
+      await other.sync();
+      const entry = head()["a.bin"];
+      const listed = {
+        path: "a.bin", mtime: entry.mtime, size: kind === "wrong size" ? 7 : entry.size,
+        h: kind === "verified" || kind === "wrong size" ? entry.h :
+          kind === "mismatched hash" ? "0".repeat(64) : undefined,
+      };
+      store.state = { lastSyncedHead: server.head, files: head(), inventory: { "a.bin": listed } };
+      if (kind === "different") disk.set("a.bin", "unseen");
+      if (kind === "advanced") {
+        peer.set("b.md", "other");
+        await other.sync();
+      }
+      const engine = device();
+      const preview = await engine.preview();
+      const pass = await engine.sync();
+      if (kind === "verified") {
+        expect(head()["a.bin"]).toBeUndefined();
+        expect(preview.push).toEqual([{ path: "a.bin", action: "delete" }]);
+      } else if (kind === "different") {
+        expect(pass.conflicts).toHaveLength(1);
+        expect([disk.text("a.bin"), disk.text(pass.conflicts[0])].sort()).toEqual(["remote", "unseen"]);
+      } else {
+        expect(head()["a.bin"]).toEqual(entry);
+        expect(disk.text("a.bin")).toBe("remote");
+        expect(preview.push).toEqual([]);
+      }
+    }
+  );
+});

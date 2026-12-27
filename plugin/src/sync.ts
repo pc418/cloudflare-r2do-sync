@@ -2112,6 +2112,7 @@ export class SyncEngine {
     await this.#saveSnapshot({
       ...state,
       inventory: undefined,
+      remoteOnly: state.remoteOnly ?? legacyUntracked(state),
       pendingPull: [...landed(state, local), ...intents],
     });
   }
@@ -2350,11 +2351,7 @@ export class SyncEngine {
   #needsPlan(state: SyncState, head: string): boolean {
     if (state.lastSyncedHead !== head || state.pendingPull) return true;
     if (state.remoteOnly) return state.remoteOnly.some(path => !this.#notScanned(path));
-    // Old states without a complete inventory cannot prove that a missing
-    // file was ever here. An empty parent has nothing to reconcile.
-    return Object.keys(state.files).some(path =>
-      !Object.hasOwn(state.inventory ?? {}, diskPath(path, state.aliases))
-    );
+    return legacyUntracked(state).length > 0;
   }
 
   /**
@@ -3902,21 +3899,21 @@ function landed(state: SyncState, local: Snapshot): PullIntent[] {
   return [...verified.values()];
 }
 
+/** Discovery included excluded files. Only a matching content digest proves
+ * that the device held the snapshot bytes; size and mtime alone never do. */
+function legacyUntracked(state: SyncState): string[] {
+  return Object.keys(state.files).filter(path => {
+    const disk = diskPath(path, state.aliases);
+    const item = state.inventory?.[disk];
+    const entry = state.files[path];
+    return item?.path !== disk || item.size !== entry.size || !("h" in item) || item.h !== entry.h;
+  });
+}
+
 /** The CAS parent includes other devices' files; the merge ancestor must not. */
 function trackedFiles(state: SyncState, local: Snapshot): Record<string, FileEntry> {
   const tracked = copyPathMap(state.files);
-  if (state.remoteOnly !== undefined) {
-    for (const path of state.remoteOnly) delete tracked[path];
-  } else {
-    // Old inventory included skipped files. Absent evidence of a local baseline,
-    // prefer downloading a file twice to inventing a deletion on upgrade.
-    for (const path of Object.keys(tracked)) {
-      const disk = diskPath(path, state.aliases);
-      if (!sameEntry(tracked[path], local.files[disk]) && !Object.hasOwn(state.inventory ?? {}, disk)) {
-        delete tracked[path];
-      }
-    }
-  }
+  for (const path of state.remoteOnly ?? legacyUntracked(state)) delete tracked[path];
   for (const { path, remote } of landed(state, local)) {
     if (remote === null) delete tracked[path];
     else tracked[path] = remote;
