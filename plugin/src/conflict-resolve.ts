@@ -7,7 +7,7 @@
  * the file operations are returned, not performed, so the rules are testable without a vault.
  */
 
-import { ELISION, diffLines, type DiffRow } from "./merge";
+import { diffLines, type DiffRow } from "./merge";
 import type { ConflictInfo } from "./sync";
 
 /** Newline, spelled so no source escape can be flattened into a literal control byte. */
@@ -298,7 +298,7 @@ export function combineText(info: ConflictInfo, mine: string, theirs: string): s
     if (row.kind === "same") {
       flush();
       // An elision cannot appear: context is unbounded here, so every identical line is present.
-      if (row.text !== ELISION) out.push(row.text);
+      out.push(row.text);
       continue;
     }
     pending ??= { mine: [], theirs: [] };

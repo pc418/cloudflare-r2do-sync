@@ -150,7 +150,9 @@ export function mergeText(base: string, ours: string, theirs: string): TextMerge
     ...oursChanges.map((c) => ({ ...c, side: 0 as const })),
     ...theirsChanges.map((c) => ({ ...c, side: 1 as const })),
   ];
-  hunks.sort((x, y) => x.baseStart - y.baseStart || x.side - y.side);
+  // An insertion immediately before a replacement is not inside it. Consume
+  // the zero-length interval first regardless of which side inserted it.
+  hunks.sort((x, y) => x.baseStart - y.baseStart || x.baseLen - y.baseLen);
 
   const out: string[] = [];
   let bi = 0;

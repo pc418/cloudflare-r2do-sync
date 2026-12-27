@@ -405,3 +405,8 @@ describe("planResolutionOnDisk", () => {
     ).toThrow(/only uploads/);
   });
 });
+
+it("keeps literal three-dot lines when combining the full text", () => {
+  const combined = combineText(info(), "mine\n...\nend", "theirs\n...\nend");
+  expect(combined?.split("\n").slice(-2)).toEqual(["...", "end"]);
+});

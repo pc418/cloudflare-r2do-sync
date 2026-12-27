@@ -262,3 +262,9 @@ describe("conflictWinner", () => {
     expect(conflictWinner("largest", big, small)).toBe("ours");
   });
 });
+
+it("places an insertion before a replacement at the same boundary in either direction", () => {
+  for (const [a, b] of [["x\na\n", "b\n"], ["b\n", "x\na\n"]]) {
+    expect(mergeText("a\n", a, b)).toEqual({ clean: true, text: "x\nb\n" });
+  }
+});
