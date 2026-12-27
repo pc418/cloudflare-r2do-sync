@@ -210,7 +210,10 @@ export interface VaultAdapter {
 /** What this device believes it last pushed. The basis for divergence detection. */
 export interface SyncState {
   lastSyncedHead: string | null;
+  /** Exact snapshot at lastSyncedHead, never rewritten to match this disk. */
   files: Record<string, FileEntry>;
+  /** Verified alternate disk spellings, keyed by snapshot path. Never sent to the server. */
+  aliases?: Record<string, string>;
   /** Encryption identity the cached entries were built under; null when unencrypted. */
   keyId?: string | null;
   /**
