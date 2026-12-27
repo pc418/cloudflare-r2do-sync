@@ -1327,7 +1327,7 @@ export class SyncEngine {
             collisionResolution.files,
             paths.skippedPaths,
             paths.planAliases,
-            reconcile.pendingPull
+            reconcile
           );
 
           const guard = massChangeSummary(plan, ours, this.#protectPercent);
@@ -1954,10 +1954,10 @@ export class SyncEngine {
         aliases[path] = disk;
       } else if (!materialising && priorPath && this.#mode !== "push-only") {
         if (prior === disk && priorPath !== path) {
-          movedThere ??= movePairs(tracked, remote);
+          movedThere ??= movePairs(tracked, remote, base.files);
           if (movedThere.get(path) === priorPath) aliases[path] = disk;
         } else if (priorPath === path && prior !== disk) {
-          movedHere ??= movePairs(tracked, toRemote(local.files, base.aliases ?? {}));
+          movedHere ??= movePairs(tracked, toRemote(local.files, base.aliases ?? {}), base.files, true);
           if (movedHere.get(disk) === path) {
             // A case-only move cannot keep two physical paths on every
             // device. Use the verified spelling and carry the old key.
@@ -2118,8 +2118,9 @@ export class SyncEngine {
     theirs: Record<string, FileEntry>,
     untouchablePaths: Set<string>,
     aliases: Aliases,
-    pending: PullIntent[] = []
+    state: SyncState
   ): PlannedAction[] {
+    const pending = state.pendingPull ?? [];
     const paths = new Set([...Object.keys(base), ...Object.keys(ours), ...Object.keys(theirs)]);
     const actions = new Map<string, PlannedAction>();
     for (const path of [...paths].sort()) {
@@ -2134,8 +2135,8 @@ export class SyncEngine {
     // Don't reinterpret an outstanding ordinary download as a unique move
     // merely because the first half of the plan has already landed.
     const outstanding = new Map(pending.filter(intent => !intent.applied).map(intent => [intent.path, intent]));
-    const here = movePairs(base, ours);
-    const there = movePairs(base, theirs);
+    const here = movePairs(base, ours, state.files, true);
+    const there = movePairs(base, theirs, state.files);
     for (const [dest, from] of here) {
       const target = actions.get(dest);
       const source = actions.get(from);
@@ -2518,7 +2519,7 @@ export class SyncEngine {
     }
 
     const plan = this.#planRemote(
-      mergeBase, ours, remoteFiles ?? parent, paths.skippedPaths, paths.planAliases, state.pendingPull
+      mergeBase, ours, remoteFiles ?? parent, paths.skippedPaths, paths.planAliases, state
     );
     if (remoteDevice !== null && remoteFiles !== null) {
       this.#reserveCopies(plan, state, local, remoteDevice, parent, remoteFiles);
@@ -4197,18 +4198,29 @@ function shapeChanges(todo: PlannedAction[], local: Snapshot) {
 
 /** Destination -> source. Repeated hashes on either changed side make a
  * match ambiguous. A pre-existing copy is neither new nor vanished. */
-function movePairs(base: Record<string, FileEntry>, side: Record<string, FileEntry>): Map<string, string> {
-  const unique = (files: Record<string, FileEntry>, other: Record<string, FileEntry>) => {
+function movePairs(
+  base: Record<string, FileEntry>, side: Record<string, FileEntry>,
+  snapshot: Record<string, FileEntry>, local = false
+): Map<string, string> {
+  const unique = (files: Record<string, FileEntry>, absent: (path: string) => boolean) => {
     const byHash = new Map<string, string | null>();
     for (const [path, entry] of Object.entries(files)) {
-      if (!other[path]) byHash.set(entry.h, byHash.has(entry.h) ? null : path);
+      if (absent(path)) byHash.set(entry.h, byHash.has(entry.h) ? null : path);
     }
     return byHash;
   };
-  const vanished = unique(base, side);
+  const vanished = unique(base, path => !side[path]);
   const pairs = new Map<string, string>();
   if (vanished.size) {
-    for (const [hash, dest] of unique(side, base)) {
+    // A remote-only file never disappeared from this disk. On the
+    // server it can make another source ambiguous, but cannot itself
+    // supply a tracked ancestor. Neither side may reuse its path as new.
+    if (!local) {
+      for (const [path, entry] of Object.entries(snapshot)) {
+        if (!base[path] && !side[path]) vanished.set(entry.h, null);
+      }
+    }
+    for (const [hash, dest] of unique(side, path => !base[path] && !Object.hasOwn(snapshot, path))) {
       const from = vanished.get(hash);
       if (dest && from && !isGeneratedConflictPath(from) && !isGeneratedConflictPath(dest)) pairs.set(dest, from);
     }

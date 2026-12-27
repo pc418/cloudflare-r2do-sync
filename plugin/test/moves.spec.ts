@@ -230,3 +230,25 @@ it.each(["b.md", "A.md"])("preserves an edit exceeding the scan limit after movi
   expect(names()).toEqual(dest === "A.md" ? ["a.md"] : ["a.md", dest]);
   expect(preview.push).toEqual(pass.pushedChanges.map(({ path, action }) => ({ path, action })));
 });
+
+it.each(["existing destination", "second source"])("does not infer a move across scope widening: %s", async kind => {
+  peer.set("a.md", "base");
+  peer.set("Archive/b.md", "base");
+  await other.sync();
+  await device({ excludes: ["Archive/**"] }).sync();
+  disk.set("a.md", "edited");
+  peer.delete("a.md");
+  const dest = kind === "second source" ? "c.md" : "Archive/b.md";
+  if (kind === "second source") peer.rename("Archive/b.md", dest);
+  await other.sync();
+  const engine = device();
+  const preview = await engine.preview();
+  await engine.sync();
+  await other.sync();
+  expect(names()).toEqual(["a.md", dest].sort());
+  for (const vault of [disk, peer]) {
+    expect(vault.text("a.md")).toBe("edited");
+    expect(vault.text(dest)).toBe("base");
+  }
+  expect(preview.pull).toEqual([{ path: dest, action: "write" }]);
+});
