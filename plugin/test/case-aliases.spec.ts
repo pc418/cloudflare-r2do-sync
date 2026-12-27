@@ -407,4 +407,14 @@ describe("case aliases", () => {
     expect(headFiles()[remote]).toEqual(original);
     expect(store.state?.aliases).toEqual({});
   });
+
+  it("does not offer the released journal reader an inventory in a different spelling", async () => {
+    await pair();
+    expect(store.state?.inventory).toBeUndefined();
+    disk.set(local, "new bytes");
+    engine.markDirty([local]);
+    await engine.sync();
+    expect(store.state?.inventory).toBeUndefined();
+    expect(Object.keys(headFiles())).toEqual([remote]);
+  });
 });

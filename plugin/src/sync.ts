@@ -1053,6 +1053,14 @@ export class SyncEngine {
     return this.#result({ status: "halted", reason, ...rest });
   }
 
+  /** Released readers seed their disk journal directly from files. Keep
+   * mismatched inventory in memory only, so rollback starts with a listing. */
+  async #saveSnapshot(state: SyncState): Promise<void> {
+    this.#state = state;
+    const paired = Object.keys(state.aliases ?? {}).length > 0;
+    await this.#store.save(paired ? { ...state, inventory: undefined } : state);
+  }
+
   async #sync(
     forceKeepLocal = false,
     reroot: { previewedHead: string | null } | null = null,
@@ -1360,15 +1368,14 @@ export class SyncEngine {
       // Compare with the real parent, never the collision-safe working map. Even on a
       // content match its metadata (e.g. mtime) can differ from the local scan's.
       if (reroot === null && sameFiles(finalFiles, baseFiles)) {
-        this.#state = {
+        await this.#saveSnapshot({
           lastSyncedHead: baseHead,
           files: baseFiles,
           aliases,
           keyId,
           lines: carryLineCounts(baseFiles, baseLines, freshLines),
           inventory,
-        };
-        await this.#store.save(this.#state);
+        });
         this.status = { phase: "idle", lastSyncAt: this.#now() };
         return this.#result({
           ...(baseHead === originalHead
@@ -1451,15 +1458,14 @@ export class SyncEngine {
         continue;
       }
 
-      this.#state = {
+      await this.#saveSnapshot({
         lastSyncedHead: head,
         files: finalFiles,
         aliases,
         keyId,
         lines: carryLineCounts(finalFiles, baseLines, freshLines),
         inventory,
-      };
-      await this.#store.save(this.#state);
+      });
       this.status = { phase: "idle", lastSyncAt: this.#now() };
       return this.#result({
         status: "committed",
