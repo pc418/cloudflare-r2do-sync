@@ -36,6 +36,7 @@ import {
   pruneResolved,
   type ConflictChoice,
 } from "./conflict-resolve";
+import { sha256Hex } from "./hash";
 import { ObsidianVault } from "./obsidian-vault";
 import {
   describeProblems,
@@ -3311,7 +3312,9 @@ export default class LogSyncPlugin extends Plugin {
    * resolved", which is true and useless.
    */
   async openConflictReview(): Promise<void> {
+    const identity = this.#identity;
     const batch = this.#lastConflicts;
+    const versions = new Map<string, string | null>();
     // Every caller starts this and walks away, so a rejection here would surface as nothing
     // at all: no window, no notice, an unhandled promise. Failing to *check* the disk is not
     // a reason to withhold the list — resolution re-checks each pair at click time anyway.
@@ -3322,7 +3325,7 @@ export default class LogSyncPlugin extends Plugin {
     // fails with "is gone", and the entry can never clear.
     let present: ReadonlySet<string> = new Set<string>();
     try {
-      present = await this.#presentPaths(batch);
+      present = await this.#presentPaths(batch, versions);
       outstanding = pruneResolved(batch, present);
     } catch (e) {
       new Notice(
@@ -3331,6 +3334,7 @@ export default class LogSyncPlugin extends Plugin {
         10_000
       );
     }
+    if (identity !== this.#identity || batch !== this.#lastConflicts) return;
     const cleared = batch.length - outstanding.length;
     if (cleared > 0) {
       this.#lastConflicts = outstanding;
@@ -3341,40 +3345,48 @@ export default class LogSyncPlugin extends Plugin {
         8000
       );
     }
+    if (identity !== this.#identity) return;
     new ConflictReportModal(
       this.app,
       outstanding,
       {
-        readText: (path) => this.#readTextIfPresent(path),
-        resolve: (info, choice, hooks) => this.resolveConflict(info, choice, hooks),
+        readText: async (path) => {
+          if (identity !== this.#identity || !present.has(path)) return null;
+          try {
+            const bytes = await new ObsidianVault(this.app).read(path);
+            return await sha256Hex(bytes) === versions.get(path) ? decodeText(bytes) : null;
+          } catch {
+            return null;
+          }
+        },
+        resolve: async (info, choice, hooks) => {
+          this.#checkIdentity(identity);
+          await this.#exclusive(() => this.#resolveConflictOnDisk(info, choice, versions), hooks);
+        },
       },
       present
     ).open();
   }
 
-  /** Which of these paths hold a file right now — one stat each, never a vault walk. */
-  async #presentPaths(conflicts: readonly ConflictInfo[]): Promise<Set<string>> {
+  /** Bind each window to the bytes it can display, including binary files and absence. */
+  async #presentPaths(
+    conflicts: readonly ConflictInfo[], versions: Map<string, string | null>
+  ): Promise<Set<string>> {
     const vault = new ObsidianVault(this.app);
     const wanted = new Set<string>();
     for (const info of conflicts) {
+      if (!isResolvable(info)) continue;
       wanted.add(info.path);
       if (info.copy !== null) wanted.add(info.copy);
     }
     const present = new Set<string>();
     await mapPool([...wanted], this.settings.lanes, async (path) => {
-      if (await vault.exists(path)) present.add(path);
+      if (await vault.exists(path)) {
+        versions.set(path, await sha256Hex(await vault.read(path)));
+        present.add(path);
+      } else versions.set(path, null);
     });
     return present;
-  }
-
-  /** A file's text, or null when it is absent or not decodable text. */
-  async #readTextIfPresent(path: string): Promise<string | null> {
-    const vault = new ObsidianVault(this.app);
-    try {
-      return decodeText(await vault.read(path));
-    } catch {
-      return null;
-    }
   }
 
   /**
@@ -3396,7 +3408,14 @@ export default class LogSyncPlugin extends Plugin {
     choice: ConflictChoice,
     hooks?: ExclusiveHooks
   ): Promise<void> {
-    await this.#exclusive(() => this.#resolveConflictOnDisk(info, choice), hooks);
+    const versions = new Map<string, string | null>();
+    const read = this.#presentPaths([info], versions);
+    // The lane may reject before it ever runs the operation.
+    void read.catch(() => {});
+    await this.#exclusive(async () => {
+      await read;
+      await this.#resolveConflictOnDisk(info, choice, versions);
+    }, hooks);
   }
 
   /**
@@ -3435,24 +3454,45 @@ export default class LogSyncPlugin extends Plugin {
     }
   }
 
-  async #resolveConflictOnDisk(info: ConflictInfo, choice: ConflictChoice): Promise<void> {
+  async #resolveConflictOnDisk(
+    info: ConflictInfo, choice: ConflictChoice, reviewed: ReadonlyMap<string, string | null>
+  ): Promise<void> {
+    const identity = this.#identity;
     const vault = new ObsidianVault(this.app);
-    const present = await this.#presentPaths([info]);
     const sides = conflictSides(info);
-    // Only "combine" reads content, and reading a file to decide it is not text is exactly
-    // the check that has to happen before it can refuse.
-    const text = async (path: string): Promise<string | null> =>
-      choice === "combine" && present.has(path) ? await this.#readTextIfPresent(path) : null;
+    const expected = new Map([sides.mine, sides.theirs].map(path => [path, reviewed.get(path)]));
+    const read = async (path: string): Promise<Uint8Array | null> => {
+      const bytes = await vault.exists(path) ? await vault.read(path) : null;
+      if ((bytes === null ? null : await sha256Hex(bytes)) !== expected.get(path)) {
+        throw new Error(`file "${path}" changed on disk mid-sync`);
+      }
+      this.#checkIdentity(identity);
+      return bytes;
+    };
+    const check = async () => {
+      await read(info.copy!);
+      await read(info.path);
+    };
+    const present = new Set<string>();
+    const text = async (path: string) => {
+      const bytes = await read(path);
+      if (bytes === null) return null;
+      present.add(path);
+      return choice === "combine" ? decodeText(bytes) : null;
+    };
     const ops = planResolutionOnDisk(info, choice, {
-      present,
-      mine: await text(sides.mine),
-      theirs: await text(sides.theirs),
+      present, mine: await text(sides.mine), theirs: await text(sides.theirs),
     });
-
-    const encoder = new TextEncoder();
-    for (const move of ops.promotes) await vault.write(move.to, await vault.read(move.from));
-    for (const write of ops.writes) await vault.write(write.path, encoder.encode(write.text));
-    for (const path of ops.removes) await vault.remove(path);
+    const write = async (path: string, bytes: Uint8Array) => {
+      const hash = await sha256Hex(bytes);
+      await vault.write(path, bytes, check);
+      // A later trash must still find our own write, not an intervening edit.
+      expected.set(path, hash);
+    };
+    for (const move of ops.promotes) await write(move.to, (await read(move.from))!);
+    for (const op of ops.writes) await write(op.path, new TextEncoder().encode(op.text));
+    for (const path of ops.removes) await vault.remove(path, check);
+    this.#checkIdentity(identity);
 
     // Decided is decided, "keep both" included: what the list shows is what is still open.
     this.#lastConflicts = this.#lastConflicts.filter((c) => c !== info && c.copy !== info.copy);
@@ -3613,15 +3653,14 @@ export default class LogSyncPlugin extends Plugin {
       this.#say("problems", `skipped ${result.skipped.length} file(s):\n${detail}`, 10_000);
     }
     if (result.conflicts.length > 0) {
-      // Never a silent resolution: both versions are on disk and the user has to choose. The
-      // conflict list also survives in `#lastConflicts`, so silencing this loses the prompt
-      // and not the record — "Review and resolve conflicts" still finds them.
-      this.#say(
-        "conflicts",
-        `could not merge ${result.conflicts.length} file(s). The other device's ` +
-          `version is saved beside yours:\n${result.conflicts.slice(0, 5).join("\n")}`,
-        0
-      );
+      const copies = new Map(result.conflictDetails.map(info => [info.copy, info]));
+      const locations = result.conflicts.slice(0, 5).map(path => {
+        const info = copies.get(path);
+        if (!info) return path;
+        const owner = info.kept === "theirs" ? "This device's version is in:" : "The other device's version is in:";
+        return `${owner} ${info.snapshotOnly ? "Snapshot history: " : ""}${path}`;
+      });
+      this.#say("conflicts", `could not merge ${result.conflicts.length} file(s).\n${locations.join(NL)}`, 0);
     }
     if (result.status === "halted") {
       this.#say("problems", withHead(`halted: ${result.reason}`), 0);

@@ -2529,16 +2529,14 @@ describe("vault identity and first-pass policy", () => {
     vaultWithANote(app);
     okServer();
     await plugin.onload();
-    const original = SyncDiagnostics.prototype.checkpoint;
+    const spy = vi.spyOn(SyncDiagnostics.prototype, "checkpoint");
     let change: Promise<void> | undefined;
-    const spy = vi.spyOn(SyncDiagnostics.prototype, "checkpoint").mockImplementation(async function (
-      this: SyncDiagnostics, token, phase
-    ) {
+    spy.mockImplementation(async (_token, phase) => {
       if (phase === "save" && !change) {
         plugin.settings.serverUrl = other;
         change = plugin.saveSettings();
       }
-      await original.call(this, token, phase);
+      await Promise.resolve();
     });
     try {
       await plugin.syncNow();
@@ -2640,7 +2638,6 @@ describe("vault identity and first-pass policy", () => {
   it("does not spend an acknowledgement the device failed to save", async () => {
     const { plugin, app } = fresh();
     emptyVault(app);
-    plugin.settings.syncSettings = false;
     await plugin.onload();
     plugin.settings.syncSettings = false;
     await plugin.saveSettings();

@@ -8,7 +8,7 @@
 //
 // Same-line specifically, because that is the pair no merge can settle: both sides changed the
 // same line, so the pass keeps both and the only way out is one of these four buttons.
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import LogSyncPlugin, { DEFAULT_SETTINGS, type Settings } from "../src/main";
 import {
   type FakeElement,
@@ -17,7 +17,7 @@ import {
   Notice,
   requestUrlMock,
 } from "./obsidian-fake";
-import type { ConflictInfo } from "../src/sync";
+import { SyncEngine, type ConflictInfo } from "../src/sync";
 import { VaultCrypto } from "../src/crypto";
 
 const KEY = "A".repeat(43) + "=";
@@ -434,5 +434,42 @@ describe("what the review window shows while a choice is waiting", () => {
     const after = choices(body);
     expect(after.some((b) => !b.disabled)).toBe(true);
     expect(after.every((b) => b.text !== "Resolving…")).toBe(true);
+  });
+});
+
+
+describe("versions shown in a conflict review", () => {
+  it.each(["recreated", "edited", "copy"])("rejects a changed version: %s", async change => {
+    if (change === "recreated") files.delete(PATH);
+    const plugin = await makePlugin(files, [conflict()]);
+    await plugin.openConflictReview();
+    const body = bodyOf(Modal.shown.at(-1)!);
+    const path = change === "copy" ? COPY : PATH;
+    files.set(path, (path === COPY ? THEIRS : MINE).replace("line", "edit"));
+    const before = new Map(files);
+    await (choices(body).find(b => b.text === "Other device")!.click() as Promise<void>);
+    expect(files).toEqual(before);
+    expect(plugin.lastConflicts).toHaveLength(1);
+    expect(Notice.shown.join()).toContain("could not resolve");
+  });
+
+  it.each([true, false])("names the parked version and its location (snapshot only: %s)", async snapshotOnly => {
+    const plugin = await makePlugin(files, [], {
+      encryptionMode: "plaintext", syncSettings: false, firstSyncAcknowledged: true,
+    });
+    const info = conflict({ kept: snapshotOnly ? "ours" : "theirs", snapshotOnly });
+    const spy = vi.spyOn(SyncEngine.prototype, "sync").mockResolvedValue({
+      status: "committed", head: "01NEW", currentHead: "01NEW", uploaded: 1, pulled: 0,
+      merged: 0, skipped: [], pushedChanges: [], pulledChanges: [], conflicts: [COPY], conflictDetails: [info],
+    });
+    try {
+      await plugin.syncNow();
+      const notice = Notice.shown.find(n => n.includes("could not merge"));
+      expect(notice).toContain(COPY);
+      expect(notice).toContain(snapshotOnly ? "Snapshot history" : "This device's version");
+      expect(notice).not.toContain("beside yours");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
