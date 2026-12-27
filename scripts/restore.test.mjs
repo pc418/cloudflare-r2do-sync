@@ -36,3 +36,25 @@ test("hidden input never forwards readline redraws", async () => {
   assert.equal(await result, "secret");
   assert.equal(output.read().toString(), "Token: \n");
 });
+
+test("the restore CLI refuses a late clash before fetching even the first note", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const dir = mkdtempSync(path.join(tmpdir(), "restore-cli-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  writeFileSync(path.join(dir, "last.md"), "keep");
+  const stub = `globalThis.fetch = async url => {
+    if (url.endsWith('/api/manifests/snap')) return Response.json({
+      id: 'snap', v: 1, files: { 'first.md': {}, 'last.md': {} }
+    });
+    throw new Error('unexpected blob request');
+  };`;
+  const result = spawnSync(process.execPath, [
+    "--import", `data:text/javascript,${encodeURIComponent(stub)}`,
+    fileURLToPath(new URL("./restore.mjs", import.meta.url)), "--out", dir, "--head", "snap", "--plaintext",
+  ], { encoding: "utf8", env: { WORKER_URL: "https://vault.example", ACCESS_TOKEN: "stub" } });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /last.md.*already exists/);
+  assert.deepEqual(readdirSync(dir), ["last.md"]);
+  assert.equal(readFileSync(path.join(dir, "last.md"), "utf8"), "keep");
+});

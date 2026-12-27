@@ -206,7 +206,6 @@ async function ensureRoot(outDir) {
   const rootStat = await lstat(outDir);
   if (rootStat.isSymbolicLink()) throw new Error(`output directory is a symbolic link: ${outDir}`);
   if (!rootStat.isDirectory()) throw new Error(`output path is not a directory: ${outDir}`);
-
 }
 
 // Ask the destination filesystem itself which names alias (including case and
