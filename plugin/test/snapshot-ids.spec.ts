@@ -18,10 +18,11 @@ import { SHORT_SNAPSHOT_LENGTH, shortSnapshot } from "../src/notify";
  */
 import MAIN from "../src/main.ts?raw";
 import MODALS from "../src/modals.ts?raw";
+import SETTINGS_TAB from "../src/settings-tab.ts?raw";
 import UI_COMMON from "../src/ui-common.ts?raw";
 
 /** `main.ts` and the files its interface is split into. A new one belongs in this list. */
-const SOURCE = [MAIN, MODALS, UI_COMMON].join("\n");
+const SOURCE = [MAIN, SETTINGS_TAB, MODALS, UI_COMMON].join("\n");
 
 /** Expressions that hold a full manifest id. A raw one inside a template literal is the bug. */
 const ID_EXPRESSIONS = [
