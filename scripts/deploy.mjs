@@ -17,6 +17,7 @@ import {
   bucketOwnershipClaim,
   ensureR2Bucket,
   ensureWorkerScript,
+  deploymentOwnership,
   loadWorkerDeployConfig,
   parseDeploymentName,
 } from "./worker-config.mjs";
@@ -79,6 +80,16 @@ export function workerHandoffSection({ url, adminToken, adminTokenKept, bucket, 
   ].join("\n");
 }
 
+// Only Cloudflare's explicit no-subdomain response permits registration (the
+// same 10007 that Wrangler checks). Missing fields are not negative evidence.
+export async function lookupSubdomain(cf) {
+  const res = await cf("/workers/subdomain");
+  if (res.status === 404 && res.body?.errors?.[0]?.code === 10007) return null;
+  const value = res.body?.result?.subdomain;
+  if (res.status !== 200 || !value || !/^[a-z0-9-]+$/.test(value)) throw cloudflareFailure("subdomain", res);
+  return value;
+}
+
 export async function deployViaRest(opts) {
   return withDeployLock(ROOT, opts.deploymentName ?? null, () => deployViaRestLocked(opts));
 }
@@ -114,7 +125,7 @@ async function deployViaRestLocked({
 
   // Account credentials fall back to .env; this deployment's URL, admin token and bucket
   // claim come only from its own file. See `resolveDeploymentEnv`.
-  const { env: fileEnv, file: ENV_FILE } = resolveDeploymentEnv({ root: ROOT, deploymentName: VAULT });
+  const { env: fileEnv, file: ENV_FILE, stored: record } = resolveDeploymentEnv({ root: ROOT, deploymentName: VAULT });
   const required = (name, hint) => {
     const value = fileEnv[name];
     if (!value) {
@@ -125,6 +136,7 @@ async function deployViaRestLocked({
 
   const TOKEN = required("CLOUDFLARE_TOKEN", "scopes: Workers Scripts:Edit, Workers R2 Storage:Edit");
   const ACCOUNT_ID = required("CLOUDFLARE_ACCOUNT_ID", "Cloudflare dashboard → Workers → Account ID");
+  deploymentOwnership(record, ACCOUNT_ID, SCRIPT_NAME);
   const SUBDOMAIN_WANTED = `log-sync-${ACCOUNT_ID.slice(0, 8)}`;
   const API = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}`;
 
@@ -191,21 +203,25 @@ async function deployViaRestLocked({
   // Which account, which script, which bucket — before anything is created. The wrangler
   // path has always named its target; this one used to create resources on whatever account
   // CLOUDFLARE_ACCOUNT_ID happened to hold. `confirm` is null when setup.mjs already asked.
-  const ownedClaim = fileEnv.VAULT_BUCKET_OWNED?.trim() || null;
+  const ownedClaim = record.VAULT_BUCKET_OWNED?.trim() || null;
+  let subdomain = await lookupSubdomain(cf);
+  const worker = deploymentOwnership(record, ACCOUNT_ID, SCRIPT_NAME, subdomain);
 
   // Before the confirmation screen, not after: a fork is not something to be talked into.
   // Scoped to this deployment's own file — compared against production's `.env`, every named
   // deploy would look like a rename fork of it.
-  assertNoRenameFork({
+  const changes = assertNoRenameFork({
     scriptName: SCRIPT_NAME,
     bucket: BUCKET,
     accountId: ACCOUNT_ID,
-    workerUrl: fileEnv.WORKER_URL ?? null,
+    workerUrl: record.WORKER_URL ?? null,
     bucketOwned: ownedClaim,
     allowRename: migrateRename,
     envFile: ENV_FILE,
   });
 
+  if (changes.length && (adoptBucket || adoptWorker)) throw new Error("migration cannot adopt existing resources");
+  if (record.VAULT_WORKER_OWNED && !worker.owned && !changes.length) throw new Error("Worker ownership mismatch");
   if (VAULT !== null) log(`deployment "${VAULT}" — separate vault, credentials in ${ENV_FILE}`);
 
   if (confirm !== null) {
@@ -215,6 +231,8 @@ async function deployViaRestLocked({
         scriptName: SCRIPT_NAME,
         bucket: BUCKET,
         bucketOwned: ownedClaim === bucketOwnershipClaim(ACCOUNT_ID, BUCKET),
+        adoptBucket,
+        adoptWorker,
         retention: VARS,
         deploymentName: VAULT,
         envFile: ENV_FILE,
@@ -227,18 +245,11 @@ async function deployViaRestLocked({
 
   // 2. Storage and workers.dev subdomain (must exist before first upload) ------
   // The script check comes before the bucket is created, so a refusal leaves nothing behind.
-  // Named deployments only: the default deployment's name comes from `wrangler.jsonc` and is
-  // this repo's own, and adding a preflight there would refuse the ordinary first deploy from
-  // a checkout whose .env was never kept.
-  if (VAULT !== null) {
-    const script = await ensureWorkerScript(cf, SCRIPT_NAME, {
-      // A recorded URL is proof a previous deploy from this checkout put it there, and the
-      // fork guard above has already checked it against this script name.
-      owned: Boolean(fileEnv.WORKER_URL?.trim()),
-      adopt: adoptWorker,
-    });
-    log(`Worker "${SCRIPT_NAME}": ${script.status}`);
-  }
+  const script = await ensureWorkerScript(cf, SCRIPT_NAME, {
+    owned: worker.owned,
+    adopt: adoptWorker,
+  });
+  log(`Worker "${SCRIPT_NAME}": ${script.status}`);
 
   const bucket = await ensureR2Bucket(cf, BUCKET, {
     accountId: ACCOUNT_ID,
@@ -252,8 +263,6 @@ async function deployViaRestLocked({
       `${VARS.GC_KEEP_COUNT}), then one a day to ${VARS.GC_DAILY_DAYS} day(s), then one a week`
   );
 
-  let sub = await cf(`/workers/subdomain`);
-  let subdomain = sub.body?.result?.subdomain ?? null;
   if (!subdomain) {
     log(`registering workers.dev subdomain "${SUBDOMAIN_WANTED}"...`);
     const create = await cf(`/workers/subdomain`, {
@@ -262,7 +271,8 @@ async function deployViaRestLocked({
       body: JSON.stringify({ subdomain: SUBDOMAIN_WANTED }),
     });
     if (create.status !== 200) fail("create-subdomain", create);
-    subdomain = create.body.result.subdomain;
+    subdomain = create.body?.result?.subdomain;
+    if (subdomain !== SUBDOMAIN_WANTED) fail("create-subdomain", "unexpected subdomain");
   }
 
   async function uploadScript(withMigrations) {
@@ -354,6 +364,7 @@ async function deployViaRestLocked({
     adminToken,
     adminTokenKept,
     bucketClaim: bucket.claim,
+    workerClaim: worker.claim,
     envFile: ENV_FILE,
     deploymentName: VAULT,
     bucketName: BUCKET,
@@ -445,7 +456,7 @@ if (invokedDirectly) {
       );
     }
 
-    const { url, adminToken, adminTokenKept, bucketClaim, envFile, bucketName, retention } =
+    const { url, adminToken, adminTokenKept, bucketClaim, workerClaim, envFile, bucketName, retention } =
       await deployViaRest({
         adoptBucket,
         adoptWorker,
@@ -464,6 +475,7 @@ if (invokedDirectly) {
       ROOT,
       {
         WORKER_URL: url,
+        VAULT_WORKER_OWNED: workerClaim,
         ADMIN_TOKEN: adminToken,
         ...(bucketClaim ? { VAULT_BUCKET_OWNED: bucketClaim } : {}),
       },

@@ -215,6 +215,7 @@ upsertEnvFile(
   ROOT,
   {
     WORKER_URL: workerUrl,
+    VAULT_WORKER_OWNED: deployment.workerClaim,
     ADMIN_TOKEN: deployment.adminToken,
     ...(deployment.bucketClaim ? { VAULT_BUCKET_OWNED: deployment.bucketClaim } : {}),
   },

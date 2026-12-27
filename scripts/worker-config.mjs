@@ -71,6 +71,7 @@ export function parseWorkerDeployConfig(source) {
   }
 
   const scriptName = requiredString(config?.name, "name");
+  if (config.account_id !== undefined) throw new Error("select the Wrangler account outside worker config, not via account_id");
   const compatibilityDate = requiredString(config?.compatibility_date, "compatibility_date");
   const compatibilityFlags = config?.compatibility_flags ?? [];
   if (!Array.isArray(compatibilityFlags) || compatibilityFlags.some((f) => typeof f !== "string")) {
@@ -79,6 +80,9 @@ export function parseWorkerDeployConfig(source) {
 
   const r2 = config?.r2_buckets?.find((b) => b?.binding === "VAULT");
   const bucket = requiredString(r2?.bucket_name, 'r2_buckets binding "VAULT"');
+  if (![scriptName, bucket].every((name) => DEPLOYMENT_NAME_RE.test(name)) || bucket === FOREIGN_BUCKET) {
+    throw new Error("invalid Worker or R2 deployment target");
+  }
   const durable = config?.durable_objects?.bindings?.find((b) => b?.name === "VAULT_LOCK");
   const durableObjectClass = requiredString(
     durable?.class_name,
@@ -255,7 +259,13 @@ export function assertNoRenameFork({
     }
   }
 
-  if (conflicts.length === 0 || allowRename) return conflicts;
+  if (conflicts.length === 0) return conflicts;
+  // A fresh script has an independent commit log and GC. Even deliberate
+  // migrations must not point two such logs at the same storage.
+  if (allowRename) {
+    if (conflicts.length !== 2) throw new Error("--migrate-rename requires both a new Worker and a new bucket");
+    return conflicts;
+  }
 
   throw new Error(
     `refusing to deploy: the configured names do not match the live deployment.\n\n` +
@@ -269,6 +279,29 @@ export function assertNoRenameFork({
   );
 }
 
+// Claims come from the deployment file, never from an environment override.
+// Legacy deploys recorded only a URL and bucket claim. A URL alone counts only
+// when matched to the selected account's own workers.dev subdomain.
+export function deploymentOwnership(stored, accountId, scriptName, subdomain) {
+  if (!/^[a-f0-9]{32}$/.test(accountId)) throw new Error("invalid Cloudflare account id");
+  const claim = `${accountId}:${scriptName}`;
+  const worker = stored.VAULT_WORKER_OWNED;
+  const bucket = stored.VAULT_BUCKET_OWNED;
+  if ((stored.CLOUDFLARE_ACCOUNT_ID && stored.CLOUDFLARE_ACCOUNT_ID !== accountId) ||
+      [worker, bucket].some((value) => value && !value.startsWith(`${accountId}:`))) {
+    throw new Error("deployment belongs to a different Cloudflare account");
+  }
+  const url = stored.WORKER_URL?.replace(/\/+$/, "");
+  const host = /^https:\/\/([a-z0-9-]+)\.([a-z0-9-]+)\.workers\.dev$/.exec(url);
+  if (host && subdomain !== undefined && host[2] !== subdomain) {
+    throw new Error("recorded Worker URL does not match this account's workers.dev subdomain");
+  }
+  if (worker && host && worker !== `${accountId}:${host[1]}`) throw new Error("inconsistent Worker ownership record");
+  const owned = worker ? worker === claim : host?.[1] === scriptName &&
+    Boolean(subdomain || bucket || stored.CLOUDFLARE_ACCOUNT_ID);
+  return { claim, owned };
+}
+
 /**
  * Refuses to upload a deployment over a Worker script this checkout has no record of.
  *
@@ -280,9 +313,7 @@ export function assertNoRenameFork({
  * it would replace that Worker's code and bindings, and the schedule call afterwards replaces
  * its cron.
  *
- * Recorded ownership costs no request: a deployment whose env file already names a URL was
- * put there by a previous successful deploy, and `assertNoRenameFork` has already checked
- * that URL against this script name. Only a first deploy pays for the lookup.
+ * Only an account- and script-specific ownership check may set `owned`.
  *
  * `/settings` rather than the script itself: fetching the script returns JavaScript, and the
  * caller's `cf()` refuses a non-JSON body.
@@ -295,7 +326,7 @@ export async function ensureWorkerScript(cf, scriptName, { owned = false, adopt 
   if (found.status === 404) return { status: "absent" };
   if (found.status !== 200) {
     throw new Error(
-      `worker preflight failed with HTTP ${found.status}: ${JSON.stringify(found.body)}`
+      `worker preflight failed with HTTP ${found.status}`
     );
   }
   throw new Error(

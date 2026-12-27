@@ -936,3 +936,10 @@ test("the tracked template cannot become a deployment file", async () => {
   assert.throws(() => parseDeploymentName(" example ", { scriptName: "main", bucket: "main" }), /reserved/);
   assert.throws(() => deploymentEnvFile("example"), /unusable/);
 });
+
+test("confirmation discloses adoption rather than promising a new vault", () => {
+  const text = renderRestDeployCheck({ deploymentName: "notes", adoptBucket: true, adoptWorker: true });
+  assert.match(text, /--adopt-worker.*REPLACE/);
+  assert.match(text, /--adopt-bucket.*GC/);
+  assert.doesNotMatch(text, /NEW, EMPTY|stop rather than adopt/);
+});

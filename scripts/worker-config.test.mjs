@@ -6,6 +6,7 @@ import {
   bucketOwnershipClaim,
   ensureR2Bucket,
   ensureWorkerScript,
+  deploymentOwnership,
   parseDeploymentName,
   parseWorkerDeployConfig,
 } from "./worker-config.mjs";
@@ -192,11 +193,8 @@ test("a rename in the config is refused as the fork it would be", () => {
     /SECOND deployment/
   );
 
-  // Deliberate migration proceeds, and still reports what it is about to diverge from.
-  assert.deepEqual(
-    assertNoRenameFork({ ...live, scriptName: "sync-test-2", allowRename: true }),
-    ['Worker: .env WORKER_URL is serving "sync-test", config says "sync-test-2"']
-  );
+  assert.throws(() => assertNoRenameFork({ ...live, scriptName: "sync-test-2", allowRename: true }), /new bucket/);
+  assert.equal(assertNoRenameFork({ ...live, scriptName: "sync-test-2", bucket: "b2", allowRename: true }).length, 2);
 });
 
 test("the rename guard only fires on evidence it actually has", () => {
@@ -356,4 +354,15 @@ test("a caller that never opted into ownership tracking keeps the old behaviour"
     status: "existing",
     claim: null,
   });
+});
+
+test("Worker claims match the exact account and script, including legacy records", () => {
+  const a = "a".repeat(32), b = "b".repeat(32);
+  const old = { WORKER_URL: "https://notes.team.workers.dev", VAULT_BUCKET_OWNED: `${a}:notes` };
+  assert.deepEqual(deploymentOwnership(old, a, "notes", "team"), { owned: true, claim: `${a}:notes` });
+  assert.equal(deploymentOwnership(old, a, "other", "team").owned, false);
+  assert.throws(() => deploymentOwnership(old, b, "notes", "team"), /different Cloudflare account/);
+  assert.throws(() => deploymentOwnership({ WORKER_URL: old.WORKER_URL }, b, "notes", "elsewhere"), /subdomain/);
+  assert.throws(() => deploymentOwnership({ VAULT_WORKER_OWNED: `${a}:notes` }, b, "notes"), /different/);
+  assert.equal(deploymentOwnership({ WORKER_URL: "https://elsewhere.example" }, a, "notes", "team").owned, false);
 });

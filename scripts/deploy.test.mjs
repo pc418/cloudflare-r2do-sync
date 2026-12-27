@@ -30,7 +30,7 @@ test("a named deploy checks the Worker name before it creates anything", () => {
   assert.ok(checks < bucket, "the Worker check must precede bucket creation");
   assert.ok(checks < uploads, "the Worker check must precede the upload");
   // Recorded ownership is what makes a redeploy free; adoption is the explicit way past it.
-  assert.match(source, /owned: Boolean\(fileEnv\.WORKER_URL\?\.trim\(\)\)/);
+  assert.match(source, /owned: worker\.owned/);
   assert.match(source, /adopt: adoptWorker/);
 });
 
@@ -710,4 +710,12 @@ test("both lookups that act on absence go through workerLookup", () => {
 test("the handover issues tokens for the selected vault", async () => {
   const { workerHandoffSection } = await import("./deploy.mjs");
   assert.match(workerHandoffSection({ retention: {}, deploymentName: "notes-2" }), /access-token\.mjs --vault notes-2/);
+});
+
+test("only definite subdomain absence permits registration", async () => {
+  const { lookupSubdomain } = await import("./deploy.mjs");
+  const lookup = (status, body) => lookupSubdomain(async () => ({ status, body }));
+  for (const status of [200, 403, 404, 429, 500]) await assert.rejects(lookup(status, {}), /subdomain/);
+  assert.equal(await lookup(404, { errors: [{ code: 10007 }] }), null);
+  assert.equal(await lookup(200, { result: { subdomain: "team" } }), "team");
 });

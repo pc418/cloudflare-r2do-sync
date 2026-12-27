@@ -224,7 +224,7 @@ export function resolveDeploymentEnv({
       const value = fromEnv(key);
       if (value !== undefined) env[key] = value;
     }
-    return { file, deploymentName, scoped: false, env };
+    return { file, deploymentName, scoped: false, stored, env };
   }
 
   const account = loadEnvFile(root);
@@ -237,7 +237,7 @@ export function resolveDeploymentEnv({
   for (const key of DEPLOYMENT_IDENTITY_KEYS) {
     if (own[key] !== undefined) env[key] = own[key];
   }
-  return { file, deploymentName, scoped: true, env };
+  return { file, deploymentName, scoped: true, stored: own, env };
 }
 
 /**
@@ -619,6 +619,8 @@ export function renderRestDeployCheck({
   scriptName,
   bucket,
   bucketOwned,
+  adoptBucket = false,
+  adoptWorker = false,
   retention,
   deploymentName = null,
   envFile = ".env",
@@ -650,7 +652,10 @@ export function renderRestDeployCheck({
     "",
     bucketOwned
       ? "  This is a redeploy onto storage this checkout provisioned."
-      : "  If that bucket already exists on this account, setup will stop rather than adopt it.",
+      : adoptBucket
+        ? "  --adopt-bucket: use existing storage if present; GC may delete data in it."
+        : "  If that bucket already exists on this account, setup will stop rather than adopt it.",
+    ...(adoptWorker ? ["  --adopt-worker: REPLACE any existing Worker's code, bindings and cron."] : []),
     // The agent is a SECOND Worker, and the only one holding the vault master key. A screen
     // that listed one Worker while the run stood up two would be asking for approval of
     // something other than what happens.
@@ -670,10 +675,10 @@ export function renderRestDeployCheck({
       : []),
     // A second vault shares nothing but the account. Said here because the failure it
     // prevents is a person pointing an existing device at it and finding an empty vault.
-    ...(deploymentName !== null && !bucketOwned
+    ...(deploymentName !== null && !bucketOwned && !adoptBucket && !adoptWorker
       ? [
           "",
-          "  This is a NEW, EMPTY vault: its own Worker, bucket and commit log. No note, key",
+          "  A first deployment creates a NEW, EMPTY vault: its own Worker, bucket and commit log. No note, key",
           "  or device from any other deployment carries over, and nothing here touches them.",
         ]
       : []),
