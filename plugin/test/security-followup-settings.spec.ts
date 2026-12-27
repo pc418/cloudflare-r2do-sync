@@ -952,3 +952,49 @@ describe("conflict notices", () => {
     expect(Notice.shown.join()).toContain("The other version is in: Snapshot history: Note.conflict-");
   });
 });
+
+describe("vault policy ownership", () => {
+  const other = "https://other.example.net";
+
+  it.each(["absent", "partial", "same"])("starts a setup with the right policy: %s", async variant => {
+    const server = newServer({ settings: variant === "partial" ? await settingsDoc(1, null, 3, { historyLimit: 22 }) : null });
+    const { plugin } = await boot({ settings: baseSettings({
+      encryptionMode: "plaintext", onlyPaths: "private/**", historyLimit: 8, lanes: 2, syncSettings: true,
+    }) });
+    await plugin.applySetup({ v: 2, mode: "plaintext", url: variant === "same" ? SERVER : other, token: "other", name: "phone" });
+    await until(() => Modal.shown.length > 0, "first question");
+    const onlyPaths = variant === "same" ? "private/**" : DEFAULT_SETTINGS.onlyPaths;
+    expect(plugin.settings).toMatchObject({ onlyPaths, lanes: 2,
+      historyLimit: variant === "same" ? 8 : variant === "partial" ? 22 : DEFAULT_SETTINGS.historyLimit });
+    (Modal.shown[0] as unknown as { opts: { onConfirm: () => void } }).opts.onConfirm();
+    await until(() => server.requests.filter(r => r === "GET /api/head").length > 1, "first pass");
+    if (variant === "partial") expect(server.settingsPuts).toEqual([]);
+    else expect(server.settingsPuts[0]).toMatchObject({ plain: { onlyPaths } });
+    plugin.onunload();
+  });
+
+  it("does not publish carried values on a manually corrected address until a shared edit", async () => {
+    const server = newServer();
+    const { plugin } = await boot({ settings: baseSettings({
+      encryptionMode: "plaintext", historyLimit: 8, syncSettings: true,
+    }) });
+    plugin.settings.serverUrl = other;
+    plugin.settings.accessToken = "other";
+    await plugin.saveSettings();
+    plugin.onunload();
+    const next = await boot(saves(plugin).at(-1)!);
+    next.plugin.settings.lanes = 3;
+    await next.plugin.saveSettings();
+    const pass = next.plugin.syncNow();
+    await until(() => Modal.shown.length > 0, "first question");
+    (Modal.shown[0] as unknown as { opts: { onConfirm: () => void } }).opts.onConfirm();
+    await pass;
+    expect(next.plugin.settings.historyLimit).toBe(8);
+    expect(server.settingsPuts).toEqual([]);
+    next.plugin.settings.historyLimit = 11;
+    await next.plugin.saveSettings();
+    await next.plugin.syncNow();
+    expect(server.settingsPuts).toHaveLength(1);
+    expect(server.settingsPuts[0]).toMatchObject({ plain: { historyLimit: 11 } });
+  });
+});

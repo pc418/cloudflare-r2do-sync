@@ -310,6 +310,8 @@ export interface Settings {
   largeMarkdownAsText: boolean;
   /** Where this key was set or last used to sync a snapshot. */
   keyEndpoint?: string;
+  /** A manual URL correction keeps these values locally, not as a policy to seed. */
+  carriedPolicy?: string;
   /** Revision opened before migration; zero also covers a confirmed absence. */
   rewritePolicyRev?: number;
   /** A first pass approved but not yet completed must be confirmed again on restart. */
@@ -971,6 +973,7 @@ export default class LogSyncPlugin extends Plugin {
     // Dropping the cached head without dropping the consent leaves the flag alone to
     // suppress the gate, so the first pass against a stranger's files happens unwarned.
     if (!sameEndpoint) {
+      this.settings.carriedPolicy = sharedFingerprint(this.settings);
       this.settings.firstSyncAcknowledged = false;
     }
     this.#log = data?.log ?? [];
@@ -1557,6 +1560,7 @@ export default class LogSyncPlugin extends Plugin {
     if (!this.settings.syncSettings) return;
     if (salt.changed) this.#adoptVaultSalt(salt);
     const changed = applySharedSettings(this.settings, plain) || salt.changed;
+    delete this.settings.carriedPolicy;
     this.#sharedSettings = { rev, fingerprint: sharedFingerprint(this.settings) };
     if (changed) {
       // Fingerprint already matches the doc, so the push scheduled by saveSettings no-ops.
@@ -1628,10 +1632,15 @@ export default class LogSyncPlugin extends Plugin {
     }
   }
 
+  #policyPublishable(): boolean {
+    return this.#sharedSettings !== null ||
+      (this.#policyAbsent && this.settings.carriedPolicy !== sharedFingerprint(this.settings));
+  }
+
   async #pushSharedSettings(identity: number): Promise<void> {
     if (this.#pendingEncryptionTransition !== null) return;
     const rewrite = this.settings.rewritePolicyRev;
-    if (rewrite === undefined && this.#sharedSettings === null && !this.#policyAbsent) return;
+    if (rewrite === undefined && !this.#policyPublishable()) return;
     const api = this.#settingsApi();
     if (api === null) return;
     // The endpoint this PUT goes to, captured before any await can see the URL change.
@@ -1678,6 +1687,7 @@ export default class LogSyncPlugin extends Plugin {
     await api.putSettingsDoc(doc);
     this.#checkIdentity(identity);
     this.#policyAbsent = false;
+    delete this.settings.carriedPolicy;
     delete this.settings.rewritePolicyRev;
     this.#sharedSettings = { rev, fingerprint };
     if (doc.v === 3) this.settings.authenticatedSettingsEndpoint = endpoint;
@@ -1691,7 +1701,7 @@ export default class LogSyncPlugin extends Plugin {
   #schedulePushSharedSettings(): void {
     if (this.#settingsApi() === null) return;
     const rewrite = this.settings.rewritePolicyRev;
-    if (rewrite === undefined && this.#sharedSettings === null && !this.#policyAbsent) return;
+    if (rewrite === undefined && !this.#policyPublishable()) return;
     const identity = this.#identity;
     if (rewrite === undefined && this.#sharedSettings?.fingerprint === sharedFingerprint(this.settings)) return;
     if (this.#settingsPushTimer !== null) window.clearTimeout(this.#settingsPushTimer);
@@ -3006,6 +3016,11 @@ export default class LogSyncPlugin extends Plugin {
 
   /** The mutation half of `applySetup`, so its caller can roll the whole thing back. */
   async #applySetupFields(payload: SetupPayload, opts: { backedUp?: boolean }): Promise<void> {
+    if (endpointIdentity(payload.url) !== this.#stateServerUrl) {
+      // A new vault may have no document, or only a subset of the shared keys.
+      Object.assign(this.settings, extractSharedSettings(DEFAULT_SETTINGS));
+      delete this.settings.carriedPolicy;
+    }
     this.settings.serverUrl = payload.url;
     this.settings.accessToken = payload.token;
     this.settings.deviceName = payload.name;
@@ -3332,7 +3347,7 @@ export default class LogSyncPlugin extends Plugin {
     target: PendingEncryptionTransition,
     targetCrypto: VaultCrypto | null
   ): Promise<void> {
-    if (this.#policyAbsent || this.#sharedSettings !== null) {
+    if (this.#policyPublishable()) {
       this.settings.rewritePolicyRev = this.#policyAbsent ? 0 : this.#sharedSettings?.rev.rev ?? 0;
     }
     this.#activateEncryptionTarget(target);
@@ -4002,6 +4017,7 @@ export default class LogSyncPlugin extends Plugin {
         this.#suspendedToken = null;
       }
       this.#resetWork();
+      this.settings.carriedPolicy = sharedFingerprint(this.settings);
       delete this.settings.rewritePolicyRev;
       this.#lastConflicts = [];
       this.#pendingEncryptionTransition = null;
