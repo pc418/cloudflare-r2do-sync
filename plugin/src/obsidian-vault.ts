@@ -1,5 +1,5 @@
 import type { App } from "obsidian";
-import type { VaultAdapter, VaultFile } from "./types";
+import { FileChangedError, type VaultAdapter, type VaultFile } from "./types";
 import { DEFAULT_LANES, clampLanes, mapPool } from "./pool";
 import { ancestorDirs, deepestFirst } from "./paths";
 
@@ -76,19 +76,28 @@ export class ObsidianVault implements VaultAdapter {
   async stat(path: string): Promise<VaultFile | null> {
     const stat = await this.app.vault.adapter.stat(path);
     if (stat === null) return null;
-    if (stat.type !== "file") throw new Error(`journaled path is not a file: ${path}`);
+    if (stat.type !== "file") throw new FileChangedError(path, `journaled path is not a file: ${path}`);
     return { path, size: stat.size, mtime: stat.mtime };
   }
 
   async read(path: string): Promise<Uint8Array> {
     const stat = await this.app.vault.adapter.stat(path);
-    if (stat?.type !== "file") throw new Error(`not a file: ${path}`);
-    return new Uint8Array(await this.app.vault.adapter.readBinary(path));
+    if (stat?.type !== "file") throw new FileChangedError(path, `not a file: ${path}`);
+    try {
+      return new Uint8Array(await this.app.vault.adapter.readBinary(path));
+    } catch (error) {
+      // A move between stat and read invalidates the plan. A failed read
+      // alone (permission, storage, etc.) is not evidence of a move.
+      if ((await this.app.vault.adapter.stat(path))?.type !== "file") {
+        throw new FileChangedError(path, `not a file: ${path}`);
+      }
+      throw error;
+    }
   }
 
   async write(path: string, bytes: Uint8Array, check?: () => Promise<void>): Promise<void> {
     const existing = await this.app.vault.adapter.stat(path);
-    if (existing?.type === "folder") throw new Error(`not a file: ${path}`);
+    if (existing?.type === "folder") throw new FileChangedError(path, `not a file: ${path}`);
     await this.#ensureFolder(path);
     if (check) await check();
     await this.app.vault.adapter.writeBinary(path, bytes.slice().buffer);
@@ -103,7 +112,7 @@ export class ObsidianVault implements VaultAdapter {
       current = current ? `${current}/${segment}` : segment;
       const existing = await this.app.vault.adapter.stat(current);
       if (existing?.type === "folder") continue;
-      if (existing !== null) throw new Error(`parent path is not a folder: ${current}`);
+      if (existing !== null) throw new FileChangedError(current, `parent path is not a folder: ${current}`);
       try {
         await this.app.vault.adapter.mkdir(current);
       } catch (error) {
@@ -117,7 +126,7 @@ export class ObsidianVault implements VaultAdapter {
   /** Trashed, not destroyed: a deletion pulled from another device stays recoverable. */
   async remove(path: string, check?: () => Promise<void>): Promise<void> {
     const stat = await this.app.vault.adapter.stat(path);
-    if (stat?.type !== "file") throw new Error(`not a file: ${path}`);
+    if (stat?.type !== "file") throw new FileChangedError(path, `not a file: ${path}`);
     if (check) await check();
     if (!(await this.app.vault.adapter.trashSystem(path))) {
       if (check) await check();

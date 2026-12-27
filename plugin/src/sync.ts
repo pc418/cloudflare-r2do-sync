@@ -36,6 +36,7 @@ import { DEFAULT_LANES, clampLanes, mapPool } from "./pool";
 import { createUlidFactory } from "./ulid";
 import { isSyncMode, type SyncMode } from "./sync-policy";
 import {
+  FileChangedError,
   blobKey,
   buildManifest,
   isEmptyManifest,
@@ -655,18 +656,7 @@ const MAX_RESCAN_ATTEMPTS = 3;
  */
 const MAX_DESCENT_STEPS = 250;
 
-/**
- * The vault changed while a pass was publishing it. Recoverable by rescanning — the snapshot is
- * stale, not wrong — so it is a distinct type rather than a bare Error the pass would die on.
- */
-export class FileChangedError extends Error {
-  constructor(
-    readonly path: string,
-    message: string
-  ) {
-    super(message);
-  }
-}
+export { FileChangedError } from "./types";
 
 interface Snapshot {
   files: Record<string, FileEntry>;

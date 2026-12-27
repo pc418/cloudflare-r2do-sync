@@ -181,6 +181,20 @@ export interface VaultFile {
   mtime: number;
 }
 
+/**
+ * The vault changed while a pass was publishing it. Recoverable by rescanning — the snapshot is
+ * stale, not wrong — so it is a distinct type rather than a bare Error the pass would die on.
+ */
+export class FileChangedError extends Error {
+  constructor(
+    readonly path: string,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+/** Report a known missing or retyped input with FileChangedError, not an I/O error. */
 export interface VaultAdapter {
   list(): Promise<VaultFile[]>;
   /** Metadata for one journaled path, or null when it no longer exists. */

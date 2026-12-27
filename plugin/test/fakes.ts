@@ -1,6 +1,6 @@
 import { sha256Hex } from "../src/hash";
 import { ancestorDirs, deepestFirst } from "../src/paths";
-import { blobKey, type Manifest, type ManifestV1, type ManifestV2, type ManifestV3 } from "../src/types";
+import { FileChangedError, blobKey, type Manifest, type ManifestV1, type ManifestV2, type ManifestV3 } from "../src/types";
 import type { HistoryEntry, HistoryPage, StateStore, SyncState, VaultAdapter, VaultFile } from "../src/types";
 import { ApiError, MissingBlobError, StaleHeadError } from "../src/api";
 import type { SyncApiLike } from "../src/sync";
@@ -50,7 +50,7 @@ export class FakeVault implements VaultAdapter {
   }
 
   async remove(path: string, check?: () => Promise<void>): Promise<void> {
-    if (!this.files.has(path)) throw new Error(`no such file: ${path}`);
+    if (!this.files.has(path)) throw new FileChangedError(path, `no such file: ${path}`);
     if (check) await check();
     this.removes.push(path);
     this.files.delete(path);
@@ -111,12 +111,12 @@ export class FakeVault implements VaultAdapter {
 
   async read(path: string): Promise<Uint8Array> {
     const f = this.files.get(path);
-    if (!f) throw new Error(`no such file: ${path}`);
+    if (!f) throw new FileChangedError(path, `no such file: ${path}`);
     this.reads.push(path);
     if (this.beforeRead) {
       this.beforeRead(path, this.reads.filter((p) => p === path).length);
       const after = this.files.get(path);
-      if (!after) throw new Error(`beforeRead removed ${path}`);
+      if (!after) throw new FileChangedError(path, `beforeRead removed ${path}`);
       return after.data;
     }
     return f.data;

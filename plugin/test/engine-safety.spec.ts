@@ -498,3 +498,41 @@ it("stops a forced push when the server loses the previewed head during CAS", as
   expect(server.head).toBeNull();
   expect(store.state?.lastSyncedHead).toBe(previewedHead);
 });
+
+describe("stale planned inputs", () => {
+  it("replans when a removal source disappears during the guard", async () => {
+    await paired();
+    peer.delete("p.md");
+    await other.sync();
+    await device({ protectPercent: 1, decideMassChange: async () => {
+      disk.rename("p.md", "moved.md");
+      return "apply-remote";
+    } }).sync();
+    expect(head()["moved.md"]).toBeDefined();
+    expect(disk.removes).toEqual([]);
+  });
+
+  it("replans when a merge source disappears during download", async () => {
+    await paired();
+    disk.set("p.md", "mine");
+    peer.set("p.md", "theirs");
+    await other.sync();
+    server.beforeGetBlob = () => {
+      server.beforeGetBlob = null;
+      disk.rename("p.md", "moved.md");
+    };
+    await device().sync();
+    expect(disk.text("p.md")).toBe("theirs");
+    expect(disk.text("moved.md")).toBe("mine");
+  });
+
+  it("propagates a read failure when the planned file still exists", async () => {
+    await paired();
+    peer.set("p.md", "theirs");
+    await other.sync();
+    const error = new Error("permission denied");
+    server.beforeGetBlob = () => { vi.spyOn(disk, "read").mockRejectedValueOnce(error); };
+    await expect(device().sync()).rejects.toBe(error);
+    expect(disk.text("p.md")).toBe("base");
+  });
+});

@@ -1,3 +1,5 @@
+import { SyncEngine } from "../src/sync";
+import { FakeServer, FakeStore } from "./fakes";
 import { describe, expect, it } from "vitest";
 import { ObsidianVault } from "../src/obsidian-vault";
 
@@ -376,4 +378,31 @@ describe("ObsidianVault.emptyFolders", () => {
     expect(adapter.statCalls).toEqual([]);
     expect(adapter.listCalls.sort()).toEqual(["", "a", "b", "b/c"]);
   });
+});
+
+it.each(["missing", "folder", "read race"])("replans a %s removal through the vault bridge", async change => {
+  const adapter = new FakeDataAdapter();
+  adapter.addFile("p.md", "original");
+  const api = new FakeServer();
+  const store = new FakeStore();
+  const engine = new SyncEngine({
+    vault: vault(adapter), api, store, deviceName: "phone", protectPercent: 1, maxBlobBytes: 1024,
+    decideMassChange: async () => {
+      if (change === "read race") {
+        const read = adapter.readBinary.bind(adapter);
+        adapter.readBinary = path => {
+          adapter.entries.delete(path);
+          return read(path);
+        };
+      } else if (change === "folder") adapter.entries.set("p.md", { type: "folder" });
+      else adapter.entries.delete("p.md");
+      return "apply-remote";
+    },
+  });
+  await engine.sync();
+  await api.seedRemoteCommit({});
+  await engine.sync();
+  expect(store.state?.lastSyncedHead).toBe(api.head);
+  expect(adapter.systemTrash).toEqual([]);
+  if (change === "folder") expect(adapter.entries.get("p.md")).toEqual({ type: "folder" });
 });
