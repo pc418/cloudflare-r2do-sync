@@ -2381,7 +2381,7 @@ export class SyncEngine {
         const blocker = isUnderDir(from, to) ? to : isUnderDir(to, from) ? from : null;
         if (blocker) action.stage = reserveConflict(occupied, blocker, this.#deviceName, this.#now());
       }
-      if (action.plan !== "merge" || (!action.setupMerge && this.#conflictMode !== "keep-both")) continue;
+      if (action.plan !== "merge" || this.#conflictMode !== "keep-both") continue;
       const device = parkOurs(action) ? this.#deviceName : remoteDevice;
       action.copy = (parkOurs(action) ? backups.get(action.diskPath) : undefined) ??
         reserveConflict(occupied, action.diskPath, device, this.#now());
@@ -2669,7 +2669,7 @@ export class SyncEngine {
             pull.push({ path: a.diskPath, action: "merge" });
             break;
           }
-          const takeRemote = a.setupMerge || this.#conflictMode === "keep-both"
+          const takeRemote = this.#conflictMode === "keep-both"
             ? parkOurs(a) : conflictWinner(this.#conflictMode, a.ours!, a.theirs!) === "theirs";
           if (takeRemote) {
             pull.push({ path: a.diskPath, action: "write" });
@@ -3913,7 +3913,7 @@ export class SyncEngine {
       theirs: { mtime: theirs.mtime, size: theirs.size },
     };
 
-    if (!action.setupMerge && this.#conflictMode !== "keep-both") {
+    if (this.#conflictMode !== "keep-both") {
       // Overwrite mode: the loser is DISCARDED by explicit, twice-confirmed user choice.
       // Theirs stays recoverable from the snapshot chain; a local edit that was never
       // committed does not — the settings UI says so before this mode can be enabled.

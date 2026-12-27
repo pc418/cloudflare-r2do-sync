@@ -438,7 +438,7 @@ function firstPassParagraph({ syncMode, conflictMode }: FirstPassPolicy): string
     syncMode === "pull-only"
       ? "This device only downloads. The first pass writes everything the remote holds into " +
         "this vault and publishes nothing from here."
-      : "This device has not synced with this server yet, so the first pass reconciles two " +
+      : "This device has just been connected to this vault, so the first pass reconciles two " +
         "collections of real files: everything the remote holds is merged into this vault, and " +
         "everything here is published.";
   const undo =

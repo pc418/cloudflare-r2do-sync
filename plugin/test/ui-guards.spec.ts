@@ -562,7 +562,7 @@ describe("settings fields staged for an earlier connection", () => {
 
 describe("the first-sync question", () => {
   const RECONCILES =
-    "This device has not synced with this server yet, so the first pass reconciles two collections " +
+    "This device has just been connected to this vault, so the first pass reconciles two collections " +
     "of real files: everything the remote holds is merged into this vault, and everything here " +
     "is published.";
   const DOWNLOADS =

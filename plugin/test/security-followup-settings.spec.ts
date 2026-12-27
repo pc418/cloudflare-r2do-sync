@@ -1370,9 +1370,7 @@ describe("setting up the same vault again", () => {
     // name stable even if the preview and pass straddle a minute boundary.
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
     onTestFinished(() => { clock.mockRestore(); });
-    const { a, b, remote, setup, common, api } = await pair("key", { [NOTE]: original }, {
-      conflictMode: missing === "history" ? "largest" : "keep-both",
-    });
+    const { a, b, remote, setup, common, api } = await pair("key", { [NOTE]: original }, { conflictMode: "keep-both" });
     a.set(NOTE, theirs);
     b.set(NOTE, mine);
     await remote.sync();
@@ -1388,6 +1386,22 @@ describe("setting up the same vault again", () => {
       expect(disk.text(NOTE)).toBe(mine);
       expect(disk.text(copy!)).toBe(theirs);
     }
+    plugin.onunload();
+  });
+
+  it("follows an overwriting conflict setting without the common version", async () => {
+    const { a, b, remote, setup, common, api } = await pair("key", { [NOTE]: original }, { conflictMode: "largest" });
+    const large = `${mine}${"a longer version\n".repeat(9)}`;
+    a.set(NOTE, theirs);
+    b.set(NOTE, large);
+    await remote.sync();
+    api.blobs.delete(common[NOTE].c!);
+    const { plugin, preview } = await setup(true);
+    expect(preview).toMatchObject({ pull: [], push: [{ path: NOTE, action: "update" }] });
+    expect(plugin.lastConflicts).toMatchObject([{ path: NOTE, copy: null, kept: "ours" }]);
+    await remote.sync();
+    for (const disk of [a, b]) expect([...disk.files.keys()].filter(path => path.startsWith("note"))).toEqual([NOTE]);
+    for (const disk of [a, b]) expect(disk.text(NOTE)).toBe(large);
     plugin.onunload();
   });
 
