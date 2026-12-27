@@ -2294,6 +2294,8 @@ describe("startup readiness gate", () => {
         PATHS.map((p) => [p, { h: "0".repeat(64), size: text(p).byteLength, mtime: 1 }])
       ),
       lines: {},
+      // Legacy inventories without remoteOnly force a full scan even with a lost journal.
+      remoteOnly: [],
       inventory: Object.fromEntries(
         PATHS.map((p) => [p, { path: p, size: text(p).byteLength, mtime: 1 }])
       ),
@@ -2506,12 +2508,14 @@ describe("vault identity and first-pass policy", () => {
     await plugin.syncNow();
     expect(requestUrlMock.calls).toEqual([]);
     expect(lastSave(plugin).settings?.accessToken).toBe("");
+    expect(plugin.hasSuspendedToken).toBe(true);
     plugin.onunload();
     const next = makePlugin(lastSave(plugin)).plugin;
     await next.onload();
     next.settings.serverUrl = CONFIGURED.serverUrl;
     await next.saveSettings();
     expect(next.settings.accessToken).toBe(CONFIGURED.accessToken);
+    expect(next.hasSuspendedToken).toBe(false);
   });
 
   it("drops a superseded settings GET before adoption, publication or dispatch", async () => {
@@ -2671,6 +2675,33 @@ describe("vault identity and first-pass policy", () => {
     expect(requestUrlMock.calls).toHaveLength(1);
     expect(plugin.settings.firstSyncAcknowledged).toBe(false);
     expect(Notice.shown.join()).toContain("offline");
+  });
+
+  it("does not treat an interrupted download as permission to publish on restart", async () => {
+    const { plugin, app } = fresh();
+    emptyVault(app);
+    okServer(null);
+    const serve = requestUrlMock.impl!;
+    let release = () => {};
+    const held = new Promise<void>(resolve => (release = resolve));
+    requestUrlMock.impl = async req => {
+      if ((req as { url: string }).url.endsWith("/api/head")) await held;
+      return serve(req);
+    };
+    await plugin.onload();
+    const pass = plugin.syncNow();
+    await untilModal();
+    answerConfirm(true);
+    await vi.waitFor(() => expect(requestUrlMock.calls).toContainEqual(expect.objectContaining({
+      url: `${CONFIGURED.serverUrl}/api/head`,
+    })));
+    const interrupted = lastSave(plugin);
+    plugin.onunload();
+    release();
+    await pass;
+    const next = makePlugin(interrupted);
+    await next.plugin.onload();
+    expect(next.plugin.settings.firstSyncAcknowledged).toBe(false);
   });
 
   it("reports an emptiness scan that could not finish", async () => {

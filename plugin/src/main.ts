@@ -652,6 +652,11 @@ export default class LogSyncPlugin extends Plugin {
   #credentials = this.#currentCredentials();
   #suspendedToken: PersistedData["suspendedToken"] = null;
 
+  /** The address is being corrected, not necessarily a first-time setup. */
+  get hasSuspendedToken(): boolean {
+    return this.#suspendedToken != null;
+  }
+
   #currentCredentials() {
     const { serverUrl, accessToken, masterKey, encryptionMode } = this.settings;
     return { endpoint: endpointIdentity(serverUrl), accessToken, masterKey, encryptionMode };
@@ -675,8 +680,13 @@ export default class LogSyncPlugin extends Plugin {
     this.#settingsPushTimer = null;
   }
 
+  /** Capture when an action starts, including actions awaiting a dialog answer. */
+  get vaultIdentity(): number {
+    return this.#identity;
+  }
+
   #checkIdentity(identity: number): void {
-    if (identity !== this.#identity || this.#unloaded) throw new Error("sync configuration changed");
+    if (identity !== this.vaultIdentity || this.#unloaded) throw new Error("sync configuration changed");
   }
 
   #boundHttp(identity = this.#identity): HttpClient {
@@ -1809,7 +1819,6 @@ export default class LogSyncPlugin extends Plugin {
           if (token !== null) await diagnostics?.finishPass(token, { result });
           if (generation !== this.#generation) return result;
           if (result.status === "committed" || result.status === "pulled" || result.status === "unchanged") {
-            delete this.settings.firstPassPending;
             this.#cooldownPaid = Math.max(this.#cooldownPaid, covers);
             if (version === this.#journalVersion) {
               this.#eventOwed = false;
@@ -2194,6 +2203,7 @@ export default class LogSyncPlugin extends Plugin {
     stop: () => string | null
   ): Promise<void> {
     if (!this.#largeMarkdownAutomatic()) return;
+    const identity = this.#identity;
     const owed = this.#largeMdPending.size > 0 || this.#largeMdFullOwed;
     if (this.#vaultRewrite !== null) {
       // Deferred, not dropped: the rewrite's end asks again.
@@ -2210,12 +2220,14 @@ export default class LogSyncPlugin extends Plugin {
       if (paths.size === 0) return;
       const schedule = phase === "post" || (phase === "idle" && !full);
       const outcome = await this.#convertLargeMarkdown(paths, schedule, stop);
+      if (identity !== this.#identity) return;
       if (outcome.stopped !== null) {
         for (const path of outcome.notAttempted) this.#largeMdPending.add(path);
         console.warn(`R2DO Sync: oversized Markdown check paused: ${outcome.stopped}`);
       }
       this.#reportLargeMarkdownAuto(outcome, inPass);
     } catch (e) {
+      if (identity !== this.#identity) return;
       for (const path of paths) this.#largeMdPending.add(path);
       if (full) this.#largeMdFullOwed = true;
       console.error("R2DO Sync: oversized Markdown check failed", e);
@@ -3274,8 +3286,10 @@ export default class LogSyncPlugin extends Plugin {
     this.#log = appendLog(this.#log, entryFromResult(result, at), this.settings.logEntries);
     this.#progress = null;
     if (result.status === "committed" || result.status === "pulled" || result.status === "unchanged") {
+      delete this.settings.firstPassPending;
       this.#lastSuccessAt = at;
     } else {
+      this.#dropPendingConsent();
       this.#lastFailureAt = at;
     }
 
