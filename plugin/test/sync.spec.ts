@@ -1644,7 +1644,7 @@ describe("SyncEngine.sync — encrypted", () => {
 
     const res = await encEngine.sync();
 
-    expect(res).toMatchObject({ status: "halted", reason: expect.stringMatching(/unencrypted/) });
+    expect(res).toMatchObject({ status: "halted", reason: expect.stringMatching(/not encrypted/) });
   });
 
   describe("two encrypted devices", () => {

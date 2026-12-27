@@ -471,7 +471,9 @@ describe("the history window", () => {
     controlOf(modal, "Between").texts[0].change("2026-01-01");
     await settle();
     const text = contentOf(modal).texts().join(" ");
-    const incomplete = "The search ended before it had covered those dates, so snapshots in that range may exist.";
+    const incomplete = kind === "partial"
+      ? "The search ended before it had covered all of those dates, so there may be more snapshots in that range."
+      : "The search ended before it had covered those dates, so snapshots in that range may exist.";
     expect(text).not.toContain("No snapshots in that range");
     if (kind === "no-range") {
       expect(text).toContain("history index cannot be read");

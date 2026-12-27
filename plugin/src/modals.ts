@@ -669,7 +669,11 @@ export class HistoryModal extends Modal {
       return;
     }
     const summary = this.#filter === "" ? this.#summaryLine(listing) : this.#filteredLine(listing, rows);
-    status.setText(incomplete ? `${incomplete} ${summary}` : summary);
+    status.setText(
+      incomplete
+        ? `The search ended before it had covered all of those dates, so there may be more snapshots in that range. ${summary}`
+        : summary
+    );
 
     for (const snap of rows) this.#renderRow(list, snap);
 
@@ -1321,7 +1325,7 @@ export class ConflictReportModal extends Modal {
       holder.empty();
       if (mine === null || theirs === null) {
         holder.createEl("p", {
-          text: "One side is not text, so there is no line-by-line difference to show.",
+          text: "These versions are not both text, so there is no line-by-line difference to show.",
         });
         return;
       }
@@ -1619,6 +1623,8 @@ export class BackupKeyModal extends Modal {
     app: App,
     private readonly opts: {
       key: string;
+      /** A new key for a vault that goes on with its present mode until this is confirmed. */
+      change?: boolean;
       onSaved: () => Promise<void>;
       onClose: () => void;
     }
@@ -1633,7 +1639,11 @@ export class BackupKeyModal extends Modal {
     contentEl.createEl("p", {
       text:
         "This key is the only way to recover encrypted snapshots. Save it in a password " +
-        "manager now. Sync remains disabled until you confirm the backup.",
+        "manager now. " +
+        (this.opts.change
+          ? "Nothing changes until you confirm the backup. If you close this window, the " +
+            "vault stays as it is and this key is not used."
+          : "Sync remains disabled until you confirm the backup."),
     });
     secretField(contentEl, this.opts.key, "Vault master key");
 
@@ -1773,8 +1783,9 @@ export class DeviceSetupModal extends Modal {
     contentEl.createEl("h2", { text: "Set up another device" });
     contentEl.createEl("p", {
       text:
-        "Both the code and the link carry the server URL, the vault access token and the " +
-        "master key. Scan the code from a phone; copy the link for a device that cannot " +
+        "Both the code and the link carry the server URL and the vault access token" +
+        `${this.plugin.encryptionEnabled ? ", and the master key" : ""}. ` +
+        "Scan the code from a phone; copy the link for a device that cannot " +
         "scan one, such as a second computer. Give the new device its own name — that is " +
         "how conflict copies say where they came from.",
     });

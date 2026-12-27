@@ -811,10 +811,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Sync settings between devices")
       .setDesc(
-        "Shares the vault-wide settings — excludes, safety threshold, debounce and sync " +
-          "intervals, log/history/retry knobs, report folder, notices — through the server, " +
-          "encrypted like your notes. The most recent change on any device wins. Always " +
-          "per-device: credentials, device name, and parallel lanes."
+        "Shares the vault-wide settings — sync direction, conflict handling, paths, file size " +
+          "limit, safety threshold, sync timing, log/history/retry knobs, report folder — through " +
+          "the server, encrypted when your notes are. The most recent change on any device wins. " +
+          "Always per-device: credentials, device name, notices, and parallel lanes."
       )
       .addToggle((t) =>
         t.setValue(this.plugin.settings.syncSettings).onChange(this.#guard(async (v) => {
@@ -1207,7 +1207,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
     this.#number(containerEl, {
       name: "Automatic retries",
       desc:
-        `Retries after a failed pass before it is reported and left alone (0–${MAX_RETRY_ATTEMPTS}), ` +
+        `Retries after a failed pass before it is left alone (0–${MAX_RETRY_ATTEMPTS}), ` +
         "backing off 1s, 4s, 15s, 1m, 5m. A halted sync is never retried — it needs a person.",
       value: this.plugin.settings.retryAttempts,
       range: `0–${MAX_RETRY_ATTEMPTS}`,

@@ -420,7 +420,7 @@ function firstPassParagraph({ syncMode, conflictMode }: FirstPassPolicy): string
     syncMode === "pull-only"
       ? "This device only downloads. The first pass writes everything the remote holds into " +
         "this vault and publishes nothing from here."
-      : "This device has not synced with the vault yet, so the first pass reconciles two " +
+      : "This device has not synced with this server yet, so the first pass reconciles two " +
         "collections of real files: everything the remote holds is merged into this vault, and " +
         "everything here is published.";
   const undo =
@@ -1624,8 +1624,8 @@ export default class LogSyncPlugin extends Plugin {
     }
     if (crypto.keyId !== raw.keyId) {
       throw new WrongVaultKeyError(
-        "shared settings were written with a different master key — this device was " +
-          'configured by hand instead of from the vault. On a working device use "Set up ' +
+        "shared settings were written with a different master key than the one on this " +
+          'device. On a working device use "Set up ' +
           'another device", then scan its QR or copy its setup link and apply that here; ' +
           "a typed server URL and access token do not carry the key."
       );
@@ -3223,14 +3223,21 @@ export default class LogSyncPlugin extends Plugin {
 
       this.#backupModalOpen = true;
       const held = new ConnectionHold(this);
+      // A change on record is not dropped with the window: "Sync now" opens it again.
+      const change = this.#pendingEncryptionTransition === null;
+      let confirmed = false;
       new BackupKeyModal(this.app, {
         key: trimmedKey,
+        change,
         onSaved: async () => {
           if (!held.check()) return;
+          confirmed = true;
           await this.#applyEncryptionTarget({ mode, key: trimmedKey, backedUp: true, vaultSalt });
         },
         onClose: () => {
-          if (!held.stale) this.#backupModalOpen = false;
+          if (held.stale) return;
+          this.#backupModalOpen = false;
+          if (change && !confirmed) new Notice("R2DO Sync: the encryption of this vault was not changed.", 10_000);
         },
       }).open();
       return;

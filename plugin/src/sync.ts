@@ -1787,7 +1787,7 @@ export class SyncEngine {
       return `remote snapshot at ${head} is encrypted, but no vault master key is set on this device. Add the key in settings before syncing.`;
     }
     if (remote.v === 1 && this.#crypto !== null) {
-      return `remote snapshot at ${head} is unencrypted, but this device has encryption enabled. Committing would mix modes; reset the remote or clear the master key first.`;
+      return `remote snapshot at ${head} is not encrypted, but this device uses encryption, so nothing was synced. If the vault was changed on another device, apply a setup link from that device here.`;
     }
     if (isEncryptedManifest(remote) && this.#crypto !== null && remote.keyId !== this.#crypto.keyId) {
       return `remote snapshot at ${head} was encrypted with a different master key (remote ${remote.keyId}, ours ${this.#crypto.keyId}). Sync would be unreadable; check the key before continuing.`;

@@ -211,7 +211,7 @@ describe("conflict view", () => {
     await settle();
 
     expect(el.byClass("r2do-diff-ours")).toEqual([]);
-    expect(texts().join(" ")).toContain("not text");
+    expect(texts().join(" ")).toContain("not both text");
   });
 
   it.each([

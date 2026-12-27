@@ -435,6 +435,19 @@ describe("windows opened for an earlier connection", () => {
     expect(window.opened).toBe(false);
   });
 
+  it("says that closing the backup window drops a key change", async () => {
+    const plugin = await boot();
+    const { encryptionMode, masterKey } = plugin.settings;
+    plugin.requestEncryptionTarget("encrypted", generateMasterKey(), SALT);
+    const window = Modal.shown.at(-1)!;
+    expect(bodyOf(window).texts().join(" ")).toContain("If you close this window, the vault stays as it is");
+
+    window.close();
+
+    expect(plugin.settings).toMatchObject({ encryptionMode, masterKey });
+    expect(Notice.shown).toEqual(["R2DO Sync: the encryption of this vault was not changed."]);
+  });
+
   it("says that an approved first sync did not start, because the vault is another one", async () => {
     const plugin = await boot({ firstSyncAcknowledged: false });
     const pass = plugin.syncNow();
@@ -549,7 +562,7 @@ describe("settings fields staged for an earlier connection", () => {
 
 describe("the first-sync question", () => {
   const RECONCILES =
-    "This device has not synced with the vault yet, so the first pass reconciles two collections " +
+    "This device has not synced with this server yet, so the first pass reconciles two collections " +
     "of real files: everything the remote holds is merged into this vault, and everything here " +
     "is published.";
   const DOWNLOADS =
