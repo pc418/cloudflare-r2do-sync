@@ -16,6 +16,7 @@ function base(): SharedSettings {
     onlyPaths: "",
     syncMode: "two-way",
     conflictMode: "keep-both" as const,
+    firstSyncNotes: "combine",
     debounceSeconds: 3,
     intervalMinutes: 15,
     syncOnStartup: true,
@@ -164,6 +165,24 @@ describe("conflictMode in the shared document", () => {
 
   it("still throws on a wrong type", () => {
     expect(() => applySharedSettings(base(), { conflictMode: 3 })).toThrow(/conflictMode/);
+  });
+});
+
+describe("firstSyncNotes in the shared document", () => {
+  it("syncs both ways, and skips a value this build does not know", () => {
+    const target = base();
+    expect(applySharedSettings(target, { firstSyncNotes: "conflict" })).toBe(true);
+    expect(applySharedSettings(target, { firstSyncNotes: "quantum" })).toBe(false);
+    expect(target.firstSyncNotes).toBe("conflict");
+    expect(applySharedSettings(target, { ...extractSharedSettings(base()) })).toBe(true);
+    expect(target.firstSyncNotes).toBe("combine");
+  });
+
+  it("keeps the fingerprint that a build without the key saved, until it is changed", () => {
+    const before: Partial<SharedSettings> = extractSharedSettings(base());
+    delete before.firstSyncNotes;
+    expect(sharedFingerprint(base())).toBe(JSON.stringify(before));
+    expect(sharedFingerprint({ ...base(), firstSyncNotes: "conflict" })).not.toBe(sharedFingerprint(base()));
   });
 });
 

@@ -606,6 +606,18 @@ describe("the first-sync question", () => {
       `${DOWNLOADS} Notes that cannot be merged are kept in both versions, but a c${COPY}`,
     ],
     ["pull-only, newest", { syncMode: "pull-only", conflictMode: "newest" }, `${DOWNLOADS} ${overwrites("newest")}`],
+    [
+      "two-way, notes stay apart",
+      { firstSyncNotes: "conflict" },
+      `${RECONCILES} Notes that differ are not combined: both versions are kept, but a c${COPY}`,
+    ],
+    [
+      "two-way, notes stay apart, newest",
+      { firstSyncNotes: "conflict", conflictMode: "newest" },
+      `${RECONCILES} This vault is set to keep the newest version of a note that differs, and the ` +
+        `other version is overwritten. A c${COPY}`,
+    ],
+    ["push-only, notes stay apart", { syncMode: "push-only", firstSyncNotes: "conflict" }, UPLOADS],
     ["push-only", { syncMode: "push-only" }, UPLOADS],
     ["push-only, largest", { syncMode: "push-only", conflictMode: "largest" }, UPLOADS],
   ])("describes what the pass will do: %s", async (_name, settings, paragraph) => {

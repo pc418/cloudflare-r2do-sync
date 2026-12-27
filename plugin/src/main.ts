@@ -67,7 +67,7 @@ import {
   isHistoryGranularity,
   type HistoryGranularity,
 } from "./history-groups";
-import { decodeText, type ConflictMode } from "./merge";
+import { decodeText, type ConflictMode, type FirstSyncNotes } from "./merge";
 import {
   MAX_LOG_ENTRIES,
   appendLog,
@@ -225,6 +225,8 @@ export interface Settings {
   protectPercent: number;
   /** Unmergeable pairs: park the loser as a copy, or let newest/largest overwrite. */
   conflictMode: ConflictMode;
+  /** A note that differs at a device's first sync: one note with both, or a conflict. */
+  firstSyncNotes: FirstSyncNotes;
   /** Files handled at once per phase. Device-local: a phone wants fewer than a desktop. */
   lanes: number;
   /** Passes kept in the log. Larger means a longer trail and a larger `data.json`. */
@@ -342,6 +344,7 @@ export const DEFAULT_SETTINGS: Settings = {
   maxBlobMB: 90,
   protectPercent: 50,
   conflictMode: "keep-both",
+  firstSyncNotes: "combine",
   lanes: DEFAULT_LANES,
   logEntries: MAX_LOG_ENTRIES,
   historyLimit: 40,
@@ -422,10 +425,10 @@ export function firstSyncConsentBody(
 /** The settings that decide what a first pass does to the files on each side. */
 type FirstPassPolicy = Pick<
   Settings,
-  "syncMode" | "conflictMode" | "onlyPaths" | "excludes" | "syncConfigDir"
+  "syncMode" | "conflictMode" | "firstSyncNotes" | "onlyPaths" | "excludes" | "syncConfigDir"
 >;
 
-function firstPassParagraph({ syncMode, conflictMode }: FirstPassPolicy): string {
+function firstPassParagraph({ syncMode, conflictMode, firstSyncNotes }: FirstPassPolicy): string {
   if (syncMode === "push-only") {
     // The conflict setting has no say here: uploading always keeps the remote's version.
     return (
@@ -444,6 +447,12 @@ function firstPassParagraph({ syncMode, conflictMode }: FirstPassPolicy): string
   const undo =
     "copy of this vault is the only thing that makes a bad first pass fully undoable. Make one " +
     "now if you have not.";
+  if (firstSyncNotes === "conflict") {
+    return conflictMode === "keep-both"
+      ? `${direction} Notes that differ are not combined: both versions are kept, but a ${undo}`
+      : `${direction} This vault is set to keep the ${conflictMode} version of a note that ` +
+        `differs, and the other version is overwritten. A ${undo}`;
+  }
   if (conflictMode !== "keep-both") {
     return (
       `${direction} This vault is set to keep the ${conflictMode} version when a note cannot be ` +
@@ -1908,6 +1917,7 @@ export default class LogSyncPlugin extends Plugin {
       crypto,
       protectPercent: this.settings.protectPercent,
       conflictMode: this.settings.conflictMode,
+      firstSyncNotes: this.settings.firstSyncNotes,
       lanes: this.settings.lanes,
       decideMassChange: async (s) => {
         if (generation !== this.#generation) return "cancel";
@@ -2064,7 +2074,7 @@ export default class LogSyncPlugin extends Plugin {
 
   #consentPolicy(): string {
     const s = this.settings;
-    return JSON.stringify([s.syncSettings, s.syncMode, s.conflictMode, s.excludes, s.onlyPaths,
+    return JSON.stringify([s.syncSettings, s.syncMode, s.conflictMode, s.firstSyncNotes, s.excludes, s.onlyPaths,
       s.syncConfigDir, s.maxBlobMB, s.protectPercent, s.largeMarkdownAsText]);
   }
 

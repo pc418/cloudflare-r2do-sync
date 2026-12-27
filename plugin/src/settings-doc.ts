@@ -1,5 +1,5 @@
 import { parseVaultSalt, type EncPayload } from "./crypto";
-import { CONFLICT_MODES, type ConflictMode } from "./merge";
+import { CONFLICT_MODES, FIRST_SYNC_NOTES, type ConflictMode, type FirstSyncNotes } from "./merge";
 import { LOG_ENTRIES_RANGE } from "./log";
 import { isSyncMode, type SyncMode } from "./sync-policy";
 
@@ -22,6 +22,7 @@ export interface SharedSettings {
   onlyPaths: string;
   syncMode: SyncMode;
   conflictMode: ConflictMode;
+  firstSyncNotes: FirstSyncNotes;
   debounceSeconds: number;
   intervalMinutes: number;
   syncOnStartup: boolean;
@@ -41,6 +42,7 @@ const SHARED_KEYS: readonly (keyof SharedSettings)[] = [
   "onlyPaths",
   "syncMode",
   "conflictMode",
+  "firstSyncNotes",
   "debounceSeconds",
   "intervalMinutes",
   "syncOnStartup",
@@ -81,9 +83,13 @@ export function extractSharedSettings(settings: SharedSettings): SharedSettings 
 /**
  * Identity of the shared subset. Two devices holding the same policy produce the same
  * string, so "did MY settings change since the last agreed doc?" is one comparison.
+ *
+ * `firstSyncNotes` counts only away from its default: a device keeps the fingerprint that a
+ * build without the key saved, and must not take the upgrade for an edit and publish it.
  */
 export function sharedFingerprint(settings: SharedSettings): string {
-  return JSON.stringify(extractSharedSettings(settings));
+  const { firstSyncNotes, ...shared } = extractSharedSettings(settings);
+  return JSON.stringify(firstSyncNotes === "combine" ? shared : { ...shared, firstSyncNotes });
 }
 
 /**
@@ -109,6 +115,7 @@ export function applySharedSettings(
       // rejecting the whole document or storing a value the engine cannot honour.
       continue;
     }
+    if (key === "firstSyncNotes" && !FIRST_SYNC_NOTES.includes(value as FirstSyncNotes)) continue;
     if (key === "syncMode" && !isSyncMode(value)) continue;
     const bounds = NUMBER_BOUNDS[key];
     if (bounds !== undefined) {

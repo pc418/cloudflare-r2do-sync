@@ -26,6 +26,15 @@ export type ConflictMode = "keep-both" | "newest" | "largest";
 export const CONFLICT_MODES: readonly ConflictMode[] = ["keep-both", "newest", "largest"];
 
 /**
+ * What a device's first sync does with a note that differs from the server's and has no known
+ * common version. "combine" keeps the lines of both in one note, "conflict" leaves them to
+ * `ConflictMode`.
+ */
+export type FirstSyncNotes = "combine" | "conflict";
+
+export const FIRST_SYNC_NOTES: readonly FirstSyncNotes[] = ["combine", "conflict"];
+
+/**
  * Which side takes the canonical path when a conflict cannot be merged. Deterministic on
  * purpose: both devices must compute the same winner from the same pair or the vault
  * ping-pongs on every sync — which is also why the modes are symmetric properties of the

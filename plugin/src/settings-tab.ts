@@ -17,7 +17,7 @@ import {
   formatBindings,
   formatHotkey,
 } from "./hotkeys";
-import type { ConflictMode } from "./merge";
+import type { ConflictMode, FirstSyncNotes } from "./merge";
 import { LOG_ENTRIES_RANGE } from "./log";
 import { shortSnapshot, type NoticeLevel } from "./notify";
 import { countInScope, parseGlobs } from "./paths";
@@ -1269,6 +1269,24 @@ export class LogSyncSettingTab extends PluginSettingTab {
                 d.setValue(previous);
               },
             }).open();
+          }));
+      });
+
+    new Setting(containerEl)
+      .setName("Notes that differ at a first sync")
+      .setDesc(
+        "When a device joins this vault and already has another version of a note. " +
+          '"Combine" keeps the lines of both in one note. "Treat as a conflict" does not mix ' +
+          "them and follows the setting above. It applies on every device (the setting is " +
+          "shared), so choose before the new device's first sync."
+      )
+      .addDropdown((d) => {
+        d.addOption("combine", "Combine into one note")
+          .addOption("conflict", "Treat as a conflict")
+          .setValue(this.plugin.settings.firstSyncNotes)
+          .onChange(this.#guard(async (v) => {
+            this.plugin.settings.firstSyncNotes = v as FirstSyncNotes;
+            await this.plugin.saveSettings();
           }));
       });
 

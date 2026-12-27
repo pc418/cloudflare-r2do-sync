@@ -9,6 +9,7 @@ import {
   mergeText,
   planFile,
   type ConflictMode,
+  type FirstSyncNotes,
   type FilePlan,
 } from "./merge";
 import {
@@ -600,6 +601,8 @@ export interface SyncEngineOptions {
   decideContinuity?: (summary: ContinuitySummary) => Promise<ContinuityDecision>;
   /** What happens to unmergeable pairs. Default "keep-both"; see `ConflictMode`. */
   conflictMode?: ConflictMode;
+  /** A note that differs at a first sync. Default "combine"; see `FirstSyncNotes`. */
+  firstSyncNotes?: FirstSyncNotes;
   onProgress?: (p: { phase: "pull" | "upload"; done: number; total: number }) => void;
   /**
    * Awaited at coarse points of a sync pass, so a caller can persist where a pass that never
@@ -864,6 +867,8 @@ interface PlannedAction {
   copy?: string;
   /** A known common version after setup. Missing base here means unreadable, not empty. */
   setupMerge?: boolean;
+  /** Two notes that met at a first sync and stay apart, unless one of them is blank. */
+  apart?: boolean;
   base: FileEntry | undefined;
   ours: FileEntry | undefined;
   theirs: FileEntry | undefined;
@@ -900,6 +905,7 @@ export class SyncEngine {
   readonly #crypto: VaultCrypto | null;
   readonly #protectPercent: number;
   readonly #conflictMode: ConflictMode;
+  readonly #firstSyncNotes: FirstSyncNotes;
   readonly #decideMassChange: ((s: MassChangeSummary) => Promise<MassChangeDecision>) | null;
   readonly #decideContinuity: ((s: ContinuitySummary) => Promise<ContinuityDecision>) | null;
   readonly #onProgress: SyncEngineOptions["onProgress"];
@@ -968,6 +974,7 @@ export class SyncEngine {
     this.#crypto = opts.crypto ?? null;
     this.#protectPercent = opts.protectPercent ?? DEFAULT_PROTECT_PERCENT;
     this.#conflictMode = opts.conflictMode ?? "keep-both";
+    this.#firstSyncNotes = opts.firstSyncNotes ?? "combine";
     this.#decideMassChange = opts.decideMassChange ?? null;
     this.#decideContinuity = opts.decideContinuity ?? null;
     this.#onProgress = opts.onProgress;
@@ -2269,6 +2276,12 @@ export class SyncEngine {
       }
       if (missing.size && remote) await this.#findMigratedBases(missing, theirs, remote);
     }
+    if (state.lastSyncedHead === null && this.#firstSyncNotes === "conflict") {
+      for (const action of actions.values()) {
+        if (action.plan === "merge" && !action.base && !action.setupMerge &&
+            isMergeableText(action.diskPath)) action.apart = true;
+      }
+    }
     return [...actions.values()].filter(action => action.plan !== "none");
   }
 
@@ -2658,7 +2671,7 @@ export class SyncEngine {
           finalFiles[a.path] = a.source?.entry ?? a.theirs!;
           break;
         case "merge": {
-          if (a.setupMerge) {
+          if (a.setupMerge || a.apart) {
             const merged = await this.#mergedBytes(a, await this.#fetch(a.theirs!));
             if (merged) {
               pull.push({ path: a.diskPath, action: "merge" });
@@ -3886,6 +3899,7 @@ export class SyncEngine {
     const theirsText = decodeText(theirsBytes);
     const baseText = await this.#baseText(action.base);
     if (oursText === null || theirsText === null || baseText === null) return null;
+    if (action.apart && oursText.trim() !== "" && theirsText.trim() !== "") return null;
     const merged = mergeText(baseText, oursText, theirsText);
     return merged.clean ? new TextEncoder().encode(merged.text) : null;
   }
