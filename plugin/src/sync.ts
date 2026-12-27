@@ -2036,7 +2036,9 @@ export class SyncEngine {
       if (paths.renames[group[0]]) {
         // An edit to the old remote name still has to follow a local move.
         const path = group[0];
-        if (this.#mode !== "push-only" && !sameEntry(paths.base.files[path], remote[path])) {
+        const disk = paths.onDisk.get(fold)![0];
+        if (this.#mode !== "push-only" && !sameEntry(paths.base.files[path], remote[path]) &&
+            !sameEntry(local.files[disk], remote[path])) {
           files[path] = remote[path];
         }
         continue;

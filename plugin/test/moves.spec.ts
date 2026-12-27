@@ -272,3 +272,18 @@ it.each(["rename", "edit"])("recognizes a unique %s after an ordinary download w
   expect(names()).toEqual(["b.md"]);
   for (const vault of [disk, peer]) expect(vault.text("b.md")).toBe("edited");
 });
+
+it("keeps just the renamed spelling when concurrent edits are identical", async () => {
+  await seed();
+  disk.rename("a.md", "A.md");
+  disk.set("A.md", "same edit");
+  peer.set("a.md", "same edit");
+  await other.sync();
+  const engine = device();
+  const preview = await engine.preview();
+  await engine.sync();
+  expect(names()).toEqual(["A.md"]);
+  expect([...disk.files.keys()]).toEqual(["A.md"]);
+  expect(disk.text("A.md")).toBe("same edit");
+  expect(preview.pull).toEqual([]);
+});
