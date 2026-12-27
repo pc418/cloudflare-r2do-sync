@@ -1234,6 +1234,22 @@ describe("the vault's timezone", () => {
     ).toContain("1 note(s)");
   });
 
+  it("interprets fractional-second bounds locally unless the caller states an offset", async () => {
+    const ctx = await zoned(LA, { "n.md": Date.parse("2026-08-01T07:00:00.123Z") });
+    for (const bound of ["2026-08-01T00:00:00.123", "2026-08-01 00:00:00.123", "2026-08-01T09:00:00.123+02:00"]) {
+      expect(await callTool("list", { modified_after: bound }, ctx)).toContain("1 note(s)");
+      expect(await callTool("list", { modified_before: bound }, ctx)).toContain("0 note(s)");
+    }
+    expect(await callTool("list", { modified_after: "2026-08-01T00:00:00.124" }, ctx)).toContain("0 note(s)");
+  });
+
+  for (const bound of ["2026-02-30", "2026-02-30T00:00:00Z", "2026-03-08T02:30", "2026-12-01T25:00", "08/01/2026"]) {
+    it(`rejects an impossible or unsupported date: ${bound}`, async () => {
+      const ctx = await zoned(LA, {});
+      await expect(callTool("list", { modified_before: bound }, ctx)).rejects.toThrow(/not a date I can read/);
+    });
+  }
+
   it("resolves `last <weekday>` to local midnight, over a DST transition", () => {
     // Monday 9 March 2026 in LA, the day after the spring-forward. "last tuesday" is 3 March,
     // which is still PST — an implementation subtracting 24-hour blocks lands an hour out.

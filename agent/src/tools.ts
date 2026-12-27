@@ -17,7 +17,7 @@ import { globToRegExp } from "../../plugin/src/paths";
 import type { FileEntry } from "../../plugin/src/types";
 import { optionalIndex, type SearchIndex } from "./index-store";
 import { BLOB_BUDGET, CONTEXT_DEFAULT, CONTEXT_MAX, isProbablyText, MAX_FILE_BYTES, prepareSearch, search } from "./search";
-import { daysBefore, formatDay, formatMinute, civilIn, localMidnight, instantOf, UTC, weekdayOf } from "./tz";
+import { daysBefore, formatDay, formatMinute, civilIn, localMidnight, parseBound, UTC, weekdayOf } from "./tz";
 import { VaultError, type VaultView } from "./vault";
 import type { WriteOp } from "./write";
 
@@ -397,34 +397,11 @@ export function lastWeekday(text: string, now: number, zone: string = UTC): numb
   return localMidnight(zone, day.year, day.month, day.day);
 }
 
-/** A date or datetime carrying no offset of its own — the shapes that mean *local*. */
-const NAIVE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?$/;
-
-/**
- * A bound from the arguments, or null.
- *
- * Three readings, in order: `last <weekday>`; a bare date or naive datetime, which means that
- * time on the vault's own clock; anything else, which `Date.parse` handles and which therefore
- * keeps whatever offset it stated. So `2026-08-01` is that calendar day where the owner is,
- * while `2026-08-01T12:00:00Z` is the instant it names, everywhere.
- */
+/** Weekday and offset-free ISO bounds are on the vault clock. */
 function when(args: Record<string, unknown>, key: string, zone: string): number | null {
   const raw = optional(args, key);
   if (raw === undefined) return null;
-  const weekday = lastWeekday(raw, Date.now(), zone);
-  if (weekday !== null) return weekday;
-  const naive = NAIVE.exec(raw.trim());
-  if (naive !== null) {
-    return instantOf(zone, {
-      year: Number(naive[1]),
-      month: Number(naive[2]),
-      day: Number(naive[3]),
-      hour: naive[4] === undefined ? 0 : Number(naive[4]),
-      minute: naive[5] === undefined ? 0 : Number(naive[5]),
-      second: naive[6] === undefined ? 0 : Number(naive[6]),
-    });
-  }
-  const at = Date.parse(raw);
+  const at = lastWeekday(raw, Date.now(), zone) ?? parseBound(raw, zone);
   if (Number.isNaN(at)) {
     throw new VaultError(
       `"${key}" is not a date I can read: "${raw}". Use ISO 8601 ("2026-08-01", "2026-08-01T12:00:00Z") or "last tuesday".`

@@ -108,8 +108,8 @@ function offsetAt(zone: string, at: number): number {
  * offset in force there, then correct once. **Two lookups converge**, because the second uses
  * the offset actually in force at the guessed instant — which is what a DST edge changes.
  *
- * A civil time a spring-forward skipped does not exist. The second pass then lands on the
- * instant just after the jump, which keeps the mapping monotonic; no caller here can tell.
+ * Round-trip the result. A skipped hour or a date that Date.UTC normalized
+ * (such as February 30) has no such instant and returns NaN.
  */
 export function instantOf(zone: string, civil: Partial<Civil> & { year: number; month: number; day: number }): number {
   const naive = Date.UTC(
@@ -121,7 +121,29 @@ export function instantOf(zone: string, civil: Partial<Civil> & { year: number; 
     civil.second ?? 0
   );
   const first = naive - offsetAt(zone, naive);
-  return naive - offsetAt(zone, first);
+  const at = naive - offsetAt(zone, first);
+  const back = civilIn(zone, at);
+  return back.year === civil.year && back.month === civil.month && back.day === civil.day &&
+    back.hour === (civil.hour ?? 0) && back.minute === (civil.minute ?? 0) && back.second === (civil.second ?? 0)
+    ? at : NaN;
+}
+
+/** Never pass an offset-free bound to the runtime's local-time parser. */
+const ISO_BOUND = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|([+-])(\d{2}):?(\d{2}))?)?$/i;
+
+export function parseBound(text: string, zone: string): number {
+  const match = ISO_BOUND.exec(text.trim());
+  if (!match) return NaN;
+  const [, year, month, day, hour, minute, second, fraction, offset, sign, hours, minutes] = match;
+  const wall = instantOf(offset === undefined ? zone : UTC, {
+    year: Number(year), month: Number(month), day: Number(day),
+    hour: Number(hour ?? 0), minute: Number(minute ?? 0), second: Number(second ?? 0),
+  });
+  const ms = Number((fraction ?? "").padEnd(3, "0"));
+  if (sign === undefined) return wall + ms;
+  if (Number(hours) > 23 || Number(minutes) > 59) return NaN;
+  const delta = (Number(hours) * 60 + Number(minutes)) * 60_000;
+  return wall + ms - (sign === "+" ? delta : -delta);
 }
 
 /** Midnight starting the given calendar day in `zone`. */
