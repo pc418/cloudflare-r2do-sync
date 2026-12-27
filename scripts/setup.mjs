@@ -5,7 +5,6 @@
 //   node scripts/setup.mjs --wrangler      # deploy with the wrangler CLI login
 //   node scripts/setup.mjs --token         # deploy with CLOUDFLARE_TOKEN (REST API)
 //
-// Every step is idempotent, so a re-run after a failure resumes rather than duplicates.
 // EVERY run — first or re-run — ends by printing the server URL and a freshly issued
 // access token: the two things that must be typed into the plugin. The admin credential
 // that makes this possible is not the user's problem: it is reused from ./.env when it
@@ -25,6 +24,7 @@ import {
   resolveDeploymentRequest,
   tokenOutputPlan,
   withTokenOutput,
+  withDeployLock,
   renderSetupSummary,
   resolveAuthPath,
   upsertEnvFile,
@@ -33,13 +33,9 @@ import {
 // A SetupError from here carries a message meant for the user; the catch below prints it.
 import { deployViaWrangler, wrangler, wranglerAccount } from "./setup-wrangler.mjs";
 
-function die(message) {
-  throw new Error(message);
-}
-
 async function confirm(question) {
   if (!process.stdin.isTTY) {
-    die(`${question} — no terminal to ask on. Re-run with --yes if that is what you want.`);
+    throw new Error(`${question} — no terminal to ask on. Re-run with --yes if that is what you want.`);
   }
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   const answer = await new Promise((resolve) => rl.question(`${question} [y/N] `, resolve));
@@ -50,175 +46,148 @@ async function confirm(question) {
 // --- main --------------------------------------------------------------------
 
 async function main() {
-let opts;
-try {
-  opts = parseSetupArgs(process.argv.slice(2));
-} catch (error) {
-  die(error instanceof Error ? error.message : String(error));
-}
-if (opts.help) {
-  console.log(SETUP_USAGE);
-  process.exit(0);
+  const opts = parseSetupArgs(process.argv.slice(2));
+  if (opts.help) return console.log(SETUP_USAGE);
+  const config = loadWorkerDeployConfig();
+  const { requested, source } = resolveDeploymentRequest({ flag: opts.vault });
+  const deploymentName = requested === null ? null : parseDeploymentName(requested, config);
+  if (deploymentName) console.log(`Vault: "${deploymentName}" (from ${source})`);
+  return withDeployLock(ROOT, deploymentName, () => setup(opts, config, deploymentName));
 }
 
-const config = loadWorkerDeployConfig();
+async function setup(opts, config, deploymentName) {
+  const { env: fileEnv, file: envFile, stored } = resolveDeploymentEnv({ root: ROOT, deploymentName });
+  const hasToken = Boolean(fileEnv.CLOUDFLARE_TOKEN);
+  const hasAccountId = Boolean(fileEnv.CLOUDFLARE_ACCOUNT_ID);
 
-// Which vault, decided before the deploy path is chosen: a named vault is REST-only, so it
-// can change what `resolveAuthPath` is even allowed to answer.
-const { requested: vaultRequested, source: vaultSource } = resolveDeploymentRequest({ flag: opts.vault });
-let deploymentName = null;
-if (vaultRequested !== null) {
-  try {
-    deploymentName = parseDeploymentName(vaultRequested, config);
-  } catch (error) {
-    die(error instanceof Error ? error.message : String(error));
+  // Only ask wrangler about itself when it might actually be used: on a machine set up for
+  // the REST path, wrangler may be signed in elsewhere and is none of our business.
+  let account = null;
+  if (opts.requested === "wrangler" || (opts.requested === null && !hasToken)) {
+    account = wranglerAccount(fileEnv.CLOUDFLARE_ACCOUNT_ID);
   }
-  console.log(`\nVault: "${deploymentName}" — a separate Worker, bucket and commit log (from ${vaultSource})`);
-}
 
-const { env: fileEnv, file: envFile, stored } = resolveDeploymentEnv({ root: ROOT, deploymentName });
-const hasToken = Boolean(fileEnv.CLOUDFLARE_TOKEN);
-const hasAccountId = Boolean(fileEnv.CLOUDFLARE_ACCOUNT_ID);
-
-// Only ask wrangler about itself when it might actually be used: on a machine set up for
-// the REST path, wrangler may be signed in elsewhere and is none of our business.
-let account = null;
-if (opts.requested === "wrangler" || (opts.requested === null && !hasToken)) {
-  account = wranglerAccount(fileEnv.CLOUDFLARE_ACCOUNT_ID);
-}
-
-let auth;
-try {
-  auth = resolveAuthPath({ requested: opts.requested, hasToken, hasAccountId, wranglerAccount: account });
-} catch (error) {
-  die(error instanceof Error ? error.message : String(error));
-}
-// The wrangler path runs `wrangler deploy` against worker/wrangler.jsonc as it sits on disk,
-// and there is no CLI override for a script name or an R2 binding. Honouring --vault there
-// would mean generating a variant config the way scripts/sandbox.mjs does; until that exists,
-// deploying the DEFAULT vault while the user asked for a named one is the one outcome worth
-// refusing outright, because it publishes into the wrong vault and looks like it worked.
-if (deploymentName !== null && auth.path !== "token") {
-  die(
-    `--vault needs the REST path, and this run resolved to "${auth.path}" (${auth.reason}).\n` +
-      "  wrangler deploys whatever worker/wrangler.jsonc names, so it cannot stand up a\n" +
-      `  second vault — it would deploy the default one instead. Re-run with --token and\n` +
-      "  CLOUDFLARE_TOKEN + CLOUDFLARE_ACCOUNT_ID set. Nothing was deployed."
-  );
-}
-console.log(`\nDeploy path: ${auth.path} — ${auth.reason}\n`);
-
-// Decided here, before the deploy and before any token is minted or replaced. Issuing runs
-// through `mintOrReplaceAccessToken`, which REVOKES the previous token of that name — so
-// discovering afterwards that stdout is unsafe would have destroyed a working credential and
-// created a replacement the caller never receives. A token is returned exactly once.
-const output = tokenOutputPlan({
-  isTty: Boolean(process.stdout.isTTY),
-  out: opts.out,
-  printToken: opts.printToken,
-});
-if (output.kind === "refuse") {
-  die(
-    `${output.reason}\n` +
-      "  Nothing was deployed and no token was changed."
-  );
-}
-
-return withTokenOutput(output, async (send) => {
-let deployment;
-try {
-  if (auth.path === "token") {
-    const { deployViaRest } = await import("./deploy.mjs");
-    // The same courtesy the wrangler path has always had: say which account, worker and
-    // bucket are about to be provisioned, and let the user stop.
-    deployment = await deployViaRest({
-      adoptBucket: opts.adoptBucket,
-      adoptWorker: opts.adoptWorker,
-      deploymentName,
-      confirm: opts.assumeYes
-        ? null
-        : async (text) => {
-            console.log(text);
-            return confirm("Deploy to this target?");
-          },
-    });
-  } else {
-    deployment = await deployViaWrangler({
-      config,
-      assumeYes: opts.assumeYes,
-      conflict: auth.conflict,
-      account,
-      stored,
-      adoptBucket: opts.adoptBucket,
-      adoptWorker: opts.adoptWorker,
-      storedAdminToken: fileEnv.ADMIN_TOKEN?.trim() || null,
-      run: wrangler,
-      confirm,
-      randomHex: () => randomBytes(32).toString("hex"),
-    });
+  const auth = resolveAuthPath({ requested: opts.requested, hasToken, hasAccountId, wranglerAccount: account?.label });
+  // The wrangler path runs `wrangler deploy` against worker/wrangler.jsonc as it sits on disk,
+  // and there is no CLI override for a script name or an R2 binding. Honouring --vault there
+  // would mean generating a variant config the way scripts/sandbox.mjs does; until that exists,
+  // deploying the DEFAULT vault while the user asked for a named one is the one outcome worth
+  // refusing outright, because it publishes into the wrong vault and looks like it worked.
+  if (deploymentName !== null && auth.path !== "token") {
+    throw new Error(
+      `--vault needs the REST path, and this run resolved to "${auth.path}" (${auth.reason}).\n` +
+        "  wrangler deploys whatever worker/wrangler.jsonc names, so it cannot stand up a\n" +
+        `  second vault — it would deploy the default one instead. Re-run with --token and\n` +
+        "  CLOUDFLARE_TOKEN + CLOUDFLARE_ACCOUNT_ID set. Nothing was deployed."
+    );
   }
-} catch (error) {
-  die(error instanceof Error ? error.message : String(error));
-}
+  console.log(`\nDeploy path: ${auth.path} — ${auth.reason}\n`);
 
-const workerUrl = normalizeWorkerUrl(deployment.url);
-if (auth.path === "wrangler") {
-  console.log(`\nsmoke testing ${workerUrl}/health ...`);
-  if (!(await waitForHealth({ workerUrl }))) {
-    die(`${workerUrl}/health did not answer within 60s — the deploy may still be propagating`);
+  // Decided here, before the deploy and before any token is minted or replaced. Issuing runs
+  // through `mintOrReplaceAccessToken`, which REVOKES the previous token of that name — so
+  // discovering afterwards that stdout is unsafe would have destroyed a working credential and
+  // created a replacement the caller never receives. A token is returned exactly once.
+  const output = tokenOutputPlan({
+    isTty: Boolean(process.stdout.isTTY),
+    out: opts.out,
+    printToken: opts.printToken,
+  });
+  if (output.kind === "refuse") {
+    throw new Error(
+      `${output.reason}\n` +
+        "  Nothing was deployed and no token was changed."
+    );
   }
-}
-console.log(`worker live at ${workerUrl}`);
 
-// The admin credential is script-plumbing, not something the user stores: keep it in
-// ./.env (gitignored) so access-token.mjs and the next setup run work with no copying.
-// The bucket claim records that this checkout provisioned that storage. Without it the next
-// REST run finds an existing, unclaimed bucket of the configured name and refuses to
-// continue — the adoption guard firing on the very deploy that created it.
-upsertEnvFile(
-  ROOT,
-  {
-    WORKER_URL: workerUrl,
-    VAULT_WORKER_OWNED: deployment.workerClaim,
-    ADMIN_TOKEN: deployment.adminToken,
-    ...(deployment.bucketClaim ? { VAULT_BUCKET_OWNED: deployment.bucketClaim } : {}),
-  },
-  envFile
-);
-console.log(
-  deployment.adminTokenKept
-    ? `admin credential unchanged — ./${envFile} refreshed (WORKER_URL, ADMIN_TOKEN)`
-    : `admin credential rotated — ./${envFile} updated (WORKER_URL, ADMIN_TOKEN)`
-);
+  return withTokenOutput(output, async (send) => {
+    let deployment;
+    if (auth.path === "token") {
+      const { deployViaRestLocked } = await import("./deploy.mjs");
+      // The same courtesy the wrangler path has always had: say which account, worker and
+      // bucket are about to be provisioned, and let the user stop.
+      deployment = await deployViaRestLocked({
+        adoptBucket: opts.adoptBucket,
+        adoptWorker: opts.adoptWorker,
+        deploymentName,
+        confirm: opts.assumeYes
+          ? null
+          : async (text) => {
+              console.log(text);
+              return confirm("Deploy to this target?");
+            },
+      });
+    } else {
+      deployment = await deployViaWrangler({
+        config,
+        assumeYes: opts.assumeYes,
+        conflict: auth.conflict,
+        account,
+        stored,
+        adoptBucket: opts.adoptBucket,
+        adoptWorker: opts.adoptWorker,
+        storedAdminToken: fileEnv.ADMIN_TOKEN?.trim() || null,
+        run: wrangler,
+        confirm,
+        randomHex: () => randomBytes(32).toString("hex"),
+      });
+    }
 
-// Issue the access token — every run ends with one, because the deploy above always
-// returns a working admin credential. Re-issuing replaces the token of the same name
-// rather than stacking a second live one. A 401 right after the secret was rotated is
-// usually propagation (old and new script versions serve side by side for a minute or
-// two), so that one case retries briefly instead of failing the whole run.
-let issued = null;
-for (let attempt = 1; issued === null; attempt++) {
-  try {
-    issued = await mintOrReplaceAccessToken({
-      workerUrl,
-      adminToken: deployment.adminToken,
-      name: opts.tokenName,
-      deliver: (token) => send({
-        workerUrl, accessToken: token.token, tokenId: token.id, tokenName: opts.tokenName,
-      }, () => renderSetupSummary({
-        workerUrl, accessToken: token.token, tokenName: opts.tokenName, deploymentName, envFile,
-      })),
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const transient = !deployment.adminTokenKept && /^(list|mint) failed: HTTP 401/.test(message);
-    if (!transient || attempt >= 20) die(`could not issue the access token: ${message}`);
-    console.log("rotated admin credential not accepted yet (deploy still propagating) — retrying...");
-    await new Promise((resolve) => setTimeout(resolve, 3000));
-  }
-}
+    const workerUrl = normalizeWorkerUrl(deployment.url);
+    if (auth.path === "wrangler") {
+      console.log(`\nsmoke testing ${workerUrl}/health ...`);
+      if (!(await waitForHealth({ workerUrl }))) {
+        throw new Error(`${workerUrl}/health did not answer within 60s — the deploy may still be propagating`);
+      }
+    }
+    console.log(`worker live at ${workerUrl}`);
 
- });
+    // The admin credential is script-plumbing, not something the user stores: keep it in
+    // ./.env (gitignored) so access-token.mjs and the next setup run work with no copying.
+    // The bucket claim records that this checkout provisioned that storage. Without it the next
+    // REST run finds an existing, unclaimed bucket of the configured name and refuses to
+    // continue — the adoption guard firing on the very deploy that created it.
+    upsertEnvFile(
+      ROOT,
+      {
+        WORKER_URL: workerUrl,
+        VAULT_WORKER_OWNED: deployment.workerClaim,
+        ADMIN_TOKEN: deployment.adminToken,
+        ...(deployment.bucketClaim ? { VAULT_BUCKET_OWNED: deployment.bucketClaim } : {}),
+      },
+      envFile
+    );
+    console.log(
+      deployment.adminTokenKept
+        ? `admin credential unchanged — ./${envFile} refreshed (WORKER_URL, ADMIN_TOKEN)`
+        : `admin credential rotated — ./${envFile} updated (WORKER_URL, ADMIN_TOKEN)`
+    );
+
+    // Issue the access token — every run ends with one, because the deploy above always
+    // returns a working admin credential. Re-issuing replaces the token of the same name
+    // rather than stacking a second live one. A 401 right after the secret was rotated is
+    // usually propagation (old and new script versions serve side by side for a minute or
+    // two), so that one case retries briefly instead of failing the whole run.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await mintOrReplaceAccessToken({
+          workerUrl,
+          adminToken: deployment.adminToken,
+          name: opts.tokenName,
+          deliver: (token) => send({
+            workerUrl, accessToken: token.token, tokenId: token.id, tokenName: opts.tokenName,
+          }, () => renderSetupSummary({
+            workerUrl, accessToken: token.token, tokenName: opts.tokenName, deploymentName, envFile,
+          })),
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const transient = !deployment.adminTokenKept && /^(list|mint) failed: HTTP 401/.test(message);
+        if (!transient || attempt >= 20) throw new Error(`could not issue the access token: ${message}`);
+        console.log("rotated admin credential not accepted yet (deploy still propagating) — retrying...");
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    }
+  });
 }
 
 main().catch((error) => {

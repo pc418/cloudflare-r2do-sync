@@ -393,12 +393,18 @@ function notLive(normalised, option) {
 
 export async function deployAgent(opts) {
   const target = agentTarget(opts);
-  const checked = { ...opts, vault: target.vault, name: target.name };
-  return withDeployLock(ROOT, checked.vault, () => deployAgentLocked(checked));
+  const deploymentName = opts.live ? null : target.vault;
+  return withDeployLock(ROOT, deploymentName, async () => {
+    const result = await deployAgentLocked(opts);
+    const handoffFile = writeHandoff(ROOT, deploymentName, { mcp: result.handoff });
+    log(mcpSetupInstructions({ ...result, handoffFile: path.relative(ROOT, handoffFile) }));
+    return result;
+  });
 }
 
-async function deployAgentLocked(opts) {
-  const vault = opts.vault;
+// The combined path holds the same lock while writing both sections.
+export async function deployAgentLocked(opts) {
+  const { vault, name } = agentTarget(opts);
 
   // Read before the name is chosen: the name is generated once and then persisted, the way
   // MCP_BEARER is, so every redeploy lands on the same script rather than scattering a new
@@ -412,7 +418,7 @@ async function deployAgentLocked(opts) {
   // stand up a SECOND Worker beside the live one, leaving the old one running with the key.
   // Only a genuinely new deployment gets a random suffix.
   const scriptName =
-    opts.name ??
+    name ??
     agentEnv.AGENT_SCRIPT ??
     (agentEnv.AGENT_URL
       ? `${vault}-agent`
@@ -830,11 +836,7 @@ async function deployAgentLocked(opts) {
 const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (invokedDirectly) {
   try {
-    const result = await deployAgent(parseArgs(process.argv.slice(2)));
-    // Written here rather than inside deployAgent, so `deploy.mjs --agent` can put this
-    // section and the vault's into one document instead of leaving two behind.
-    const handoffFile = writeHandoff(ROOT, result.vault, { mcp: result.handoff });
-    log(mcpSetupInstructions({ ...result, handoffFile: path.relative(ROOT, handoffFile) }));
+    await deployAgent(parseArgs(process.argv.slice(2)));
   } catch (error) {
     console.error(`\ndeploy-agent failed: ${error.message}`);
     process.exit(1);

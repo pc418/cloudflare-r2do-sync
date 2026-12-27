@@ -90,11 +90,9 @@ export async function lookupSubdomain(cf) {
   return value;
 }
 
-export async function deployViaRest(opts) {
-  return withDeployLock(ROOT, opts.deploymentName ?? null, () => deployViaRestLocked(opts));
-}
-
-async function deployViaRestLocked({
+// Both callers take the deployment lock before reading state and keep it
+// through persistence, any agent leg, and credential delivery.
+export async function deployViaRestLocked({
   log = console.log,
   confirm = null,
   adoptBucket = false,
@@ -456,94 +454,99 @@ if (invokedDirectly) {
       );
     }
 
-    const { url, adminToken, adminTokenKept, bucketClaim, workerClaim, envFile, bucketName, retention } =
-      await deployViaRest({
-        adoptBucket,
-        adoptWorker,
-        migrateRename,
-        deploymentName,
-        withAgent,
-        agentWritable,
-        confirm: assumeYes ? null : askToProceed,
-      });
-    // The admin credential still goes to the deployment's env file, because the helper scripts
-    // (access-token.mjs, setup.mjs) read it there. It is ALSO written to the handover file
-    // below: a value nobody is told about is a value nobody backs up. The bucket claim records that this checkout provisioned that storage, so a
-    // later redeploy is an ordinary reuse rather than an unexplained adoption. A named vault
-    // writes to .env.<name>: overwriting .env would replace production's identity with it.
-    upsertEnvFile(
-      ROOT,
-      {
-        WORKER_URL: url,
-        VAULT_WORKER_OWNED: workerClaim,
-        ADMIN_TOKEN: adminToken,
-        ...(bucketClaim ? { VAULT_BUCKET_OWNED: bucketClaim } : {}),
-      },
-      envFile
-    );
-    console.log(`admin credential ${adminTokenKept ? "unchanged" : "rotated"} — ./${envFile} updated (WORKER_URL, ADMIN_TOKEN)`);
-    console.log(`admin token fingerprint ${fingerprint(adminToken)} (a hash — the value is in the file named below)`);
-    console.log(`\nDEPLOYED: ${url}`);
-
-    // Collected as sections and written once, at the very end. Two files, or a file written
-    // before the agent runs, is how an operator ends up hunting for the other half.
-    const sections = {
-      vault: workerHandoffSection({
-        url,
-        adminToken,
-        adminTokenKept,
-        bucket: bucketName,
-        retention,
-        envFile,
-        deploymentName,
-      }),
-    };
-
-    // Second, and only on request. Imported here rather than at the top so the ordinary deploy
-    // never loads the agent's bundler path at all, and so a syntax error in the agent script
-    // cannot break a vault deploy that was not asking for one.
-    if (withAgent) {
-      console.log(`\n--- agent (--agent) ---`);
-      const { deployAgent, mcpSetupInstructions } = await import("./deploy-agent.mjs");
-      // The vault deploy already succeeded and its env file is written, which is what the
-      // agent deploy reads. A failure past this point leaves a working vault and no agent —
-      // said plainly, because "deploy failed" after "DEPLOYED" is otherwise ambiguous.
-      try {
-        const result = await deployAgent({
-          vault: deploymentName,
-          writable: agentWritable,
-          rotateBearer: false,
-          name: null,
+    if (deploymentName !== null) parseDeploymentName(deploymentName, loadWorkerDeployConfig());
+    await withDeployLock(ROOT, deploymentName, async () => {
+      const { url, adminToken, adminTokenKept, bucketClaim, workerClaim, envFile, bucketName, retention } =
+        await deployViaRestLocked({
+          adoptBucket,
+          adoptWorker,
+          migrateRename,
+          deploymentName,
+          withAgent,
+          agentWritable,
+          confirm: assumeYes ? null : askToProceed,
         });
-        sections.mcp = result.handoff;
-        console.log(
-          mcpSetupInstructions({
-            ...result,
-            handoffFile: path.relative(ROOT, handoffPath(ROOT, deploymentName)),
-          })
-        );
-      } catch (error) {
-        console.error(
-          `\nthe vault deployed, but its agent did not: ${error instanceof Error ? error.message : error}` +
-            `\nThe vault at ${url} is live and unaffected. Re-run just the agent with:` +
-            `\n  node scripts/deploy-agent.mjs --vault ${deploymentName}${agentWritable ? " --writable" : ""}`
-        );
-        // The vault's own credentials still have to be handed over: it deployed, and its admin
-        // token may have just rotated. Exiting without this file would leave the operator with
-        // a live vault, a changed credential, and nothing telling them where it went.
-        const partial = writeHandoff(ROOT, deploymentName, sections);
-        console.error(`\nThe vault's credentials are in ${path.relative(ROOT, partial)}.`);
-        process.exit(1);
-      }
-    }
+      // The admin credential still goes to the deployment's env file, because the helper scripts
+      // (access-token.mjs, setup.mjs) read it there. It is ALSO written to the handover file
+      // below: a value nobody is told about is a value nobody backs up. The bucket claim records that this checkout provisioned that storage, so a
+      // later redeploy is an ordinary reuse rather than an unexplained adoption. A named vault
+      // writes to .env.<name>: overwriting .env would replace production's identity with it.
+      upsertEnvFile(
+        ROOT,
+        {
+          WORKER_URL: url,
+          VAULT_WORKER_OWNED: workerClaim,
+          ADMIN_TOKEN: adminToken,
+          ...(bucketClaim ? { VAULT_BUCKET_OWNED: bucketClaim } : {}),
+        },
+        envFile
+      );
+      console.log(`admin credential ${adminTokenKept ? "unchanged" : "rotated"} — ./${envFile} updated (WORKER_URL, ADMIN_TOKEN)`);
+      console.log(`admin token fingerprint ${fingerprint(adminToken)} (a hash — the value is in the file named below)`);
+      console.log(`\nDEPLOYED: ${url}`);
 
-    const handoffFile = writeHandoff(ROOT, deploymentName, sections);
-    console.log(
-      `\n  CREDENTIALS AND CONNECTOR SETTINGS:  ${path.relative(ROOT, handoffFile)}` +
-        "\n\nOne file, 0600 and gitignored, with everything you would otherwise have to assemble." +
-        "\nStore the values somewhere safe and delete it. While it exists a redeploy keeps every" +
-        "\ncredential it names; once it is gone, the next deploy issues fresh ones."
-    );
+      // Collected as sections and written once, at the very end. Two files, or a file written
+      // before the agent runs, is how an operator ends up hunting for the other half.
+      const sections = {
+        vault: workerHandoffSection({
+          url,
+          adminToken,
+          adminTokenKept,
+          bucket: bucketName,
+          retention,
+          envFile,
+          deploymentName,
+        }),
+      };
+
+      // Second, and only on request. Imported here rather than at the top so the ordinary deploy
+      // never loads the agent's bundler path at all, and so a syntax error in the agent script
+      // cannot break a vault deploy that was not asking for one.
+      if (withAgent) {
+        console.log(`\n--- agent (--agent) ---`);
+
+        // The vault deploy already succeeded and its env file is written, which is what the
+        // agent deploy reads. A failure past this point leaves a working vault and no agent —
+        // said plainly, because "deploy failed" after "DEPLOYED" is otherwise ambiguous.
+        try {
+          const { deployAgentLocked, mcpSetupInstructions } = await import("./deploy-agent.mjs");
+          const result = await deployAgentLocked({
+            vault: deploymentName,
+            writable: agentWritable,
+            rotateBearer: false,
+            name: null,
+          });
+          sections.mcp = result.handoff;
+          console.log(
+            mcpSetupInstructions({
+              ...result,
+              handoffFile: path.relative(ROOT, handoffPath(ROOT, deploymentName)),
+            })
+          );
+        } catch (error) {
+          console.error(
+            `\nthe vault deployed, but its agent did not: ${error instanceof Error ? error.message : error}` +
+              `\nThe vault at ${url} is live and unaffected. Re-run just the agent with:` +
+              `\n  node scripts/deploy-agent.mjs --vault ${deploymentName}${agentWritable ? " --writable" : ""}`
+          );
+          // The vault's own credentials still have to be handed over: it deployed, and its admin
+          // token may have just rotated. Exiting without this file would leave the operator with
+          // a live vault, a changed credential, and nothing telling them where it went.
+          const partial = writeHandoff(ROOT, deploymentName, sections);
+          console.error(`\nThe vault's credentials are in ${path.relative(ROOT, partial)}.`);
+          process.exitCode = 1;
+          return;
+        }
+      }
+
+      const handoffFile = writeHandoff(ROOT, deploymentName, sections);
+      console.log(
+        `\n  CREDENTIALS AND CONNECTOR SETTINGS:  ${path.relative(ROOT, handoffFile)}` +
+          "\n\nOne file, 0600 and gitignored, with everything you would otherwise have to assemble." +
+          "\nStore the values somewhere safe and delete it. While it exists a redeploy keeps every" +
+          "\ncredential it names; once it is gone, the next deploy issues fresh ones."
+      );
+    });
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);

@@ -62,7 +62,7 @@ test("setup decides where the token may go before it mutates anything", () => {
   // CI log would have destroyed a working credential and issued a replacement into a void.
   const source = readFileSync(path.join(ROOT, "scripts", "setup.mjs"), "utf8");
   const decides = source.indexOf("tokenOutputPlan({");
-  const deploys = source.indexOf("deployViaRest({");
+  const deploys = source.indexOf("deployViaRestLocked({");
   const mints = source.indexOf("mintOrReplaceAccessToken({");
 
   assert.ok(decides > 0 && deploys > 0 && mints > 0, "expected all three call sites");
@@ -71,7 +71,7 @@ test("setup decides where the token may go before it mutates anything", () => {
 });
 
 test("a REST setup records the bucket it provisioned, so the next run is not blocked", () => {
-  // deployViaRest() returns the claim; dropping it makes the adoption guard fire on the very
+  // deployViaRestLocked() returns the claim; dropping it makes the adoption guard fire on the very
   // deploy that created the bucket.
   const source = readFileSync(path.join(ROOT, "scripts", "setup.mjs"), "utf8");
   assert.match(source, /VAULT_BUCKET_OWNED: deployment\.bucketClaim/);

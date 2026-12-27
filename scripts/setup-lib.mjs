@@ -949,7 +949,6 @@ export async function withDeployLock(root, deploymentName, fn) {
   let handle;
   try {
     handle = openSync(file, "wx");
-    writeFileSync(handle, `pid ${process.pid} started ${new Date().toISOString()}\n`);
   } catch (error) {
     if (error.code !== "EEXIST") throw error;
     throw new Error(
@@ -960,6 +959,7 @@ export async function withDeployLock(root, deploymentName, fn) {
     );
   }
   try {
+    writeFileSync(handle, `pid ${process.pid} started ${new Date().toISOString()}\n`);
     return await fn();
   } finally {
     closeSync(handle);

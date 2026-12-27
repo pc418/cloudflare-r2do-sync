@@ -55,7 +55,7 @@ test("--agent refuses production, before anything is created", () => {
   // open owner action. The refusal has to precede deployViaRest so nothing is left behind.
   const source = readFileSync(fileURLToPath(new URL("./deploy.mjs", import.meta.url)), "utf8");
   const guard = source.indexOf("--agent needs --vault");
-  const deploys = source.indexOf("await deployViaRest(");
+  const deploys = source.indexOf("await deployViaRestLocked(");
   assert.ok(guard > 0, "expected the production guard");
   assert.ok(deploys > 0, "expected the deploy call");
   assert.ok(guard < deploys, "the refusal must run before anything is deployed");
@@ -65,7 +65,7 @@ test("the agent deploy runs only after the vault deploy has succeeded", () => {
   // It reads the env file the vault deploy writes. Running it earlier would read a stale URL,
   // or none at all on a first deploy.
   const source = readFileSync(fileURLToPath(new URL("./deploy.mjs", import.meta.url)), "utf8");
-  const deploys = source.indexOf("await deployViaRest(");
+  const deploys = source.indexOf("await deployViaRestLocked(");
   const agent = source.indexOf('await import("./deploy-agent.mjs")');
   assert.ok(agent > deploys, "the agent import must follow the vault deploy");
 });
