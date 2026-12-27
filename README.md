@@ -507,6 +507,10 @@ node scripts/restore.mjs --out ./restored --plaintext    # an unencrypted vault 
 node scripts/restore.mjs --out ./restored --legacy-v2    # accept an unauthenticated v2 head
 ```
 
+Restore never replaces a file. Use a private, preferably fresh directory. Before writing notes
+it checks for existing targets and snapshot names the filesystem cannot distinguish. If a later
+download fails, earlier files remain; retry in a fresh directory.
+
 An unencrypted vault needs `--plaintext`, and a snapshot that is unencrypted while you supplied
 a key is refused: an encrypted vault's devices never write one, so it is not yours to trust.
 

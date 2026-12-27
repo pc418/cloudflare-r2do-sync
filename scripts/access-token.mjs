@@ -17,7 +17,7 @@
 // First-time setup does not need this at all — scripts/setup.mjs issues the token.
 // The admin credential comes from that deployment's env file (setup.mjs stores it there
 // automatically), else a hidden prompt.
-import { createInterface } from "node:readline";
+import { hiddenInput } from "./hidden-input.mjs";
 import { pathToFileURL } from "node:url";
 import {
   ROOT,
@@ -69,15 +69,7 @@ async function promptHidden(question, env) {
   // prompted instead — that keeps the admin token off disk entirely.
   const stored = env.ADMIN_TOKEN;
   if (stored) return stored.trim();
-  const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-  const original = rl._writeToOutput?.bind(rl);
-  rl._writeToOutput = function (s) {
-    if (s.includes(question)) original?.(s);
-  };
-  const answer = await new Promise((resolve) => rl.question(question, resolve));
-  rl.close();
-  process.stdout.write("\n");
-  if (original) rl._writeToOutput = original;
+  const answer = await hiddenInput(question);
   return answer.trim();
 }
 

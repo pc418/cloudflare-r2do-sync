@@ -15,8 +15,8 @@
 // proves the two implementations agree.
 import { pbkdf2, webcrypto } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open } from "node:fs/promises";
-import { createInterface } from "node:readline";
+import { lstat, mkdir, mkdtemp, open, rm } from "node:fs/promises";
+import { hiddenInput } from "./hidden-input.mjs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -161,7 +161,7 @@ export function assertSafePath(p) {
     throw new Error(`unsafe path in manifest: ${JSON.stringify(p)}`);
   }
   for (const seg of p.split("/")) {
-    if (seg === "" || seg === "." || seg === "..") {
+    if (seg === "" || seg === "." || seg === ".." || (process.platform === "win32" && /:|[ .]$|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(seg))) {
       throw new Error(`unsafe path in manifest: ${JSON.stringify(p)}`);
     }
   }
@@ -201,6 +201,52 @@ async function lstatIfPresent(target) {
   }
 }
 
+async function ensureRoot(outDir) {
+  await mkdir(outDir, { recursive: true, mode: 0o700 });
+  const rootStat = await lstat(outDir);
+  if (rootStat.isSymbolicLink()) throw new Error(`output directory is a symbolic link: ${outDir}`);
+  if (!rootStat.isDirectory()) throw new Error(`output path is not a directory: ${outDir}`);
+
+}
+
+// Ask the destination filesystem itself which names alias (including case and
+// normalization), rather than guessing from the OS. Nothing from the vault is
+// written until every path fits; O_EXCL below still protects a late arrival.
+export async function preflightRestore(outDir, paths) {
+  for (const name of paths) assertSafePath(name);
+  await ensureRoot(outDir);
+  const probe = await mkdtemp(path.join(outDir, ".restore-"));
+  try {
+    const owners = new Map();
+    const folders = new Set();
+    for (const name of paths) {
+      let prefix = "";
+      for (const part of name.split("/")) {
+        prefix = prefix ? `${prefix}/${part}` : part;
+        const folder = prefix !== name;
+        if (folder && folders.has(prefix)) continue;
+        const target = path.join(outDir, prefix);
+        const existing = await lstatIfPresent(target);
+        if (existing && !(folder && existing.isDirectory())) {
+          throw new Error(`cannot restore "${name}": destination already exists: ${target}`);
+        }
+        const entry = path.join(probe, prefix);
+        try {
+          await mkdir(entry, { mode: 0o700 });
+        } catch (error) {
+          if (error.code !== "EEXIST") throw error;
+          const other = owners.get((await lstat(entry, { bigint: true })).ino);
+          throw new Error(`restore paths collide: "${other}" and "${name}"`);
+        }
+        owners.set((await lstat(entry, { bigint: true })).ino, name);
+        if (folder) folders.add(prefix);
+      }
+    }
+  } finally {
+    await rm(probe, { recursive: true });
+  }
+}
+
 /**
  * Writes beneath outDir without following pre-existing symlinks in the manifest path.
  *
@@ -215,18 +261,14 @@ async function lstatIfPresent(target) {
  */
 export async function writeFileSafely(outDir, vaultPath, bytes) {
   assertSafePath(vaultPath);
-  await mkdir(outDir, { recursive: true });
-  const rootStat = await lstat(outDir);
-  if (rootStat.isSymbolicLink()) throw new Error(`output directory is a symbolic link: ${outDir}`);
-  if (!rootStat.isDirectory()) throw new Error(`output path is not a directory: ${outDir}`);
-
+  await ensureRoot(outDir);
   const segments = vaultPath.split("/");
   let directory = outDir;
   for (const segment of segments.slice(0, -1)) {
     directory = path.join(directory, segment);
     let stat = await lstatIfPresent(directory);
     if (stat === null) {
-      await mkdir(directory);
+      await mkdir(directory, { mode: 0o700 });
       stat = await lstat(directory);
     }
     if (stat.isSymbolicLink()) {
@@ -242,8 +284,8 @@ export async function writeFileSafely(outDir, vaultPath, bytes) {
 
   const handle = await open(
     target,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
-    0o666
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600
   );
   try {
     await handle.writeFile(bytes);
@@ -407,15 +449,7 @@ async function promptHidden(question, envVar, trim = true) {
   if (process.env[envVar] !== undefined) {
     return trim ? process.env[envVar].trim() : process.env[envVar];
   }
-  const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-  const original = rl._writeToOutput?.bind(rl);
-  rl._writeToOutput = function (s) {
-    if (s.includes(question)) original?.(s);
-  };
-  const answer = await new Promise((resolve) => rl.question(question, resolve));
-  rl.close();
-  process.stdout.write("\n");
-  if (original) rl._writeToOutput = original;
+  const answer = await hiddenInput(question);
   return trim ? answer.trim() : answer;
 }
 
@@ -494,9 +528,9 @@ async function main() {
 
   const entries = Object.entries(files);
   console.log(`${entries.length} file(s) -> ${outDir}`);
+  await preflightRestore(outDir, Object.keys(files));
   let written = 0;
   for (const [vaultPath, entry] of entries) {
-    assertSafePath(vaultPath);
     const stored = await api(`/api/blobs/${entry.c ?? entry.h}`, true);
     const plain = master ? await decryptBlob(master, entry.h, stored) : stored;
     const actual = await sha256Hex(plain);
