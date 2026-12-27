@@ -7,6 +7,12 @@ import type { SyncApiLike } from "../src/sync";
 
 /** In-memory vault. Paths map to string or binary content. */
 export class FakeVault implements VaultAdapter {
+  receipts = "";
+  readonly pullLog = {
+    reset: async () => { this.receipts = ""; },
+    append: async (records: string) => { this.receipts += records; },
+    read: async () => this.receipts,
+  };
   files = new Map<string, { data: Uint8Array; mtime: number }>();
   /**
    * Directories, explicit because the fix depends on them outliving their files: a real vault

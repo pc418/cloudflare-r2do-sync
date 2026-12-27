@@ -1,7 +1,7 @@
 import type { App } from "obsidian";
 import { FileChangedError, type VaultAdapter, type VaultFile } from "./types";
 import { DEFAULT_LANES, clampLanes, mapPool } from "./pool";
-import { ancestorDirs, deepestFirst } from "./paths";
+import { ancestorDirs, deepestFirst, selfDirs } from "./paths";
 
 /**
  * Vault bridge backed by Obsidian's DataAdapter rather than the loaded TFile tree.
@@ -15,6 +15,17 @@ export class ObsidianVault implements VaultAdapter {
     lanes = DEFAULT_LANES
   ) {
     this.#lanes = clampLanes(lanes);
+  }
+
+  get pullLog(): VaultAdapter["pullLog"] {
+    const { adapter, configDir } = this.app.vault;
+    if (typeof adapter.append !== "function") return undefined;
+    const path = `${selfDirs(configDir)[0]}/pull-progress.log`;
+    return {
+      reset: () => adapter.write(path, ""),
+      append: records => adapter.append(path, records),
+      read: async () => (await adapter.stat(path)) === null ? "" : adapter.read(path),
+    };
   }
 
   async list(foldersSeen?: string[]): Promise<VaultFile[]> {

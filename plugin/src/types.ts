@@ -196,6 +196,12 @@ export class FileChangedError extends Error {
 
 /** Report a known missing or retyped input with FileChangedError, not an I/O error. */
 export interface VaultAdapter {
+  /** Device-local lane receipts. Adapters without append use StateStore. */
+  readonly pullLog?: {
+    reset(): Promise<void>;
+    append(records: string): Promise<void>;
+    read(): Promise<string>;
+  };
   /** Collect folder names during the same walk when reserving conflict destinations. */
   list(foldersSeen?: string[]): Promise<VaultFile[]>;
   /** Metadata for one journaled path, or null when it no longer exists. */
@@ -231,7 +237,9 @@ export interface PullIntent {
   copy?: string;
   /** A local backup can land before its canonical replacement. */
   backup?: { path: string; hash: string };
-  /** A settled lane in a partially failed pool. */
+  /** A clean merge leaves neither input on disk. The ancestor is still remote. */
+  output?: string;
+  /** A completed lane, even if its output has since moved or changed. */
   applied?: boolean;
 }
 
@@ -244,6 +252,8 @@ export interface SyncState {
   remoteOnly?: string[];
   /** Write-ahead evidence until the complete pull can replace the base. */
   pendingPull?: PullIntent[];
+  /** Binds the compact completion log to this exact ordered plan. */
+  pullId?: string;
   /** Verified alternate disk spellings, keyed by snapshot path. Never sent to the server. */
   aliases?: Record<string, string>;
   /** Encryption identity the cached entries were built under; null when unencrypted. */

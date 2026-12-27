@@ -554,3 +554,110 @@ it.each(["ordinary", "force", "push", "case"])("reserves empty directory names f
   if (kind === "push") expect(head()[copy]).toBeDefined();
   else expect(disk.text(copy)).toBe(kind === "force" ? "local" : "peer");
 });
+
+describe("durable pull progress", () => {
+  it.each(["move", "delete", "edit"])("respects a %s after a landed lane but before recovery", async change => {
+    peer.set("a.md", "arrived");
+    peer.set("b.md", "waiting");
+    await other.sync();
+    const killed = new FakeStore();
+    let receipts = "";
+    server.beforeGetBlob = hash => {
+      if (hash !== head()["b.md"].h) return;
+      killed.state = structuredClone(store.state);
+      receipts = disk.receipts;
+      throw new Error("killed");
+    };
+    await expect(device({ lanes: 1 }).sync()).rejects.toThrow("killed");
+    server.beforeGetBlob = null;
+    expect(disk.text("a.md")).toBe("arrived");
+    if (change === "move") disk.rename("a.md", "moved.md");
+    if (change === "delete") disk.delete("a.md");
+    if (change === "edit") disk.set("a.md", "edited");
+    disk.receipts = receipts;
+    const recovered = await device({ store: killed }).sync();
+    expect(recovered.conflicts).toEqual([]);
+    expect(disk.text("b.md")).toBe("waiting");
+    if (change === "edit") expect(disk.text("a.md")).toBe("edited");
+    else expect(head()["a.md"]).toBeUndefined();
+    await other.sync();
+    if (change === "move") expect(peer.text("moved.md")).toBe("arrived");
+    if (change === "edit") expect(peer.text("a.md")).toBe("edited");
+    else expect(peer.files.has("a.md")).toBe(false);
+  });
+
+  it("recognizes a clean merge even before the lane can acknowledge its write", async () => {
+    await paired("a\nb\nc\n");
+    disk.set("p.md", "a\nb\nC\n");
+    peer.set("p.md", "A\nb\nc\n");
+    await other.sync();
+    const write = disk.write.bind(disk);
+    const killed = new FakeStore();
+    let receipts = "";
+    vi.spyOn(disk, "write").mockImplementationOnce(async (...args) => {
+      await write(...args);
+      killed.state = structuredClone(store.state);
+      receipts = disk.receipts;
+      throw new Error("killed");
+    });
+    await expect(device().sync()).rejects.toThrow("killed");
+    expect(disk.text("p.md")).toBe("A\nb\nC\n");
+    peer.set("p.md", "a\nb\nc\n");
+    await other.sync();
+    disk.receipts = receipts;
+    const recovered = await device({ store: killed }).sync();
+    expect(recovered.conflicts).toEqual([]);
+    expect(disk.text("p.md")).toBe("a\nb\nC\n");
+    await other.sync();
+    expect(peer.text("p.md")).toBe("a\nb\nC\n");
+  });
+});
+
+it("batches progress without rewriting the full state per file", async () => {
+  for (let i = 0; i < 1000; i++) peer.set(`file-${i}.md`, "remote");
+  await other.sync();
+  const append = vi.spyOn(disk.pullLog, "append");
+  const pass = await device().sync();
+  expect(pass.pulled).toBe(1000);
+  expect(disk.files.size).toBe(1000);
+  expect(store.saves).toBe(3);
+  expect(append.mock.calls.length).toBeLessThan(1000);
+});
+
+it("keeps the move of a landed force-pull file across termination", async () => {
+  peer.set("a.md", "landed");
+  peer.set("b.md", "waiting");
+  await other.sync();
+  const write = disk.write.bind(disk);
+  const killed = new FakeStore();
+  let receipts = "";
+  const spy = vi.spyOn(disk, "write").mockImplementation(async (...args) => {
+    if (args[0] === "b.md") {
+      killed.state = structuredClone(store.state);
+      receipts = disk.receipts;
+      throw new Error("killed");
+    }
+    await write(...args);
+  });
+  await expect(device({ lanes: 1 }).forcePull()).rejects.toThrow("killed");
+  spy.mockRestore();
+  disk.receipts = receipts;
+  disk.rename("a.md", "moved.md");
+  await device({ store: killed }).sync();
+  expect([...disk.files.keys()].sort()).toEqual(["b.md", "moved.md"]);
+  expect(Object.keys(head()).sort()).toEqual(["b.md", "moved.md"]);
+});
+
+it("retains landed evidence but not an absorbed parent when the receipt write fails", async () => {
+  peer.set("a.md", "arrived");
+  peer.set("b.md", "waiting");
+  await other.sync();
+  const failure = new Error("append failed");
+  vi.spyOn(disk.pullLog, "append").mockRejectedValueOnce(failure);
+  await expect(device({ lanes: 1 }).sync()).rejects.toBe(failure);
+  expect(store.state?.lastSyncedHead).toBeNull();
+  expect(disk.files.has("b.md")).toBe(false);
+  disk.delete("a.md");
+  await device().sync();
+  expect([...disk.files.keys()]).toEqual(["b.md"]);
+});

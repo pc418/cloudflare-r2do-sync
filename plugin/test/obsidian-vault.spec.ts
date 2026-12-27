@@ -406,3 +406,42 @@ it.each(["missing", "folder", "read race"])("replans a %s removal through the va
   expect(adapter.systemTrash).toEqual([]);
   if (change === "folder") expect(adapter.entries.get("p.md")).toEqual({ type: "folder" });
 });
+
+it("recovers a completed lane from the active plugin folder after a restart", async () => {
+  const adapter = new FakeDataAdapter();
+  const config = ".custom/plugins/cloudflare-rdo-sync/";
+  const read = async (path: string) => new TextDecoder().decode(await adapter.readBinary(path));
+  Object.assign(adapter, {
+    read,
+    write: async (path: string, data: string) => { adapter.addFile(path, data); },
+    append: async (path: string, data: string) => { adapter.addFile(path, await read(path) + data); },
+  });
+  const api = new FakeServer();
+  await api.seedRemoteCommit({ "a.md": "landed", "b.md": "waiting" });
+  const store = new FakeStore();
+  const restart = () => new SyncEngine({
+    vault: new ObsidianVault({ vault: { adapter, configDir: ".custom" } } as never),
+    api, store, lanes: 1, deviceName: "phone", maxBlobBytes: 1024,
+  });
+  const killed = new FakeStore();
+  let log = "";
+  api.beforeGetBlob = () => {
+    if (!adapter.entries.has("a.md")) return;
+    killed.state = structuredClone(store.state);
+    const receipt = adapter.entries.get(config + "pull-progress.log");
+    if (receipt?.type === "file") log = new TextDecoder().decode(receipt.bytes);
+    throw new Error("killed");
+  };
+  await expect(restart().sync()).rejects.toThrow("killed");
+  api.beforeGetBlob = null;
+  expect(log).not.toBe("");
+  expect(log).not.toContain("a.md");
+  store.state = killed.state;
+  // A torn final append for the next job cannot prove that job landed.
+  adapter.addFile(config + "pull-progress.log", log + `${store.state?.pullId} 1 +`);
+  adapter.entries.delete("a.md");
+  await restart().sync();
+  expect(adapter.entries.has("a.md")).toBe(false);
+  expect(await read("b.md")).toBe("waiting");
+  expect(Object.keys(store.state!.files)).toEqual(["b.md"]);
+});

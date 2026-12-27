@@ -33,7 +33,8 @@ import {
   selfDirs,
 } from "./paths";
 import { DEFAULT_LANES, clampLanes, mapPool } from "./pool";
-import { createUlidFactory } from "./ulid";
+import { pullRecorder, recoverPull, type RecordPull } from "./pull-progress";
+import { createUlidFactory, ulid } from "./ulid";
 import { isSyncMode, type SyncMode } from "./sync-policy";
 import {
   FileChangedError,
@@ -1077,7 +1078,7 @@ export class SyncEngine {
       lastSyncedHead: null,
       files: pathMap<FileEntry>(),
     };
-    const state: SyncState = { ...loaded, files: copyPathMap(loaded.files) };
+    const state = await recoverPull({ ...loaded, files: copyPathMap(loaded.files) }, this.#vault.pullLog);
     this.#state = state;
 
     // A changed master key (or encryption being switched on/off) invalidates every cached
@@ -2109,27 +2110,32 @@ export class SyncEngine {
     return { files, outcome };
   }
 
-  /** Keep the old, authenticated parent until *all* lanes settle. A killed process
-   * leaves only intent; a restart accepts each intent only on matching disk evidence.
-   * Retain previously proven changes too, in case a retry is itself interrupted. */
-  async #beginPull(state: SyncState, local: Snapshot, intents: PullIntent[]): Promise<void> {
-    if (!intents.length) return;
-    await this.#saveSnapshot({
+  /** Save the entire plan before the first mutation. Carry proven prior
+   * results into this plan before recycling their progress log. */
+  async #beginPull(state: SyncState, local: Snapshot, intents: PullIntent[]): Promise<RecordPull> {
+    const log = this.#vault.pullLog;
+    const pullId = log ? ulid() : undefined;
+    const pendingPull = [...landed(state, local), ...intents];
+    const pending = {
       ...state,
       inventory: undefined,
       remoteOnly: state.remoteOnly ?? legacyUntracked(state),
-      pendingPull: [...landed(state, local), ...intents],
-    });
+      pendingPull,
+      pullId,
+    };
+    await this.#saveSnapshot(pending);
+    await log?.reset();
+    return pullRecorder(
+      pendingPull, log, pullId, () => this.#saveSnapshot(pending),
+      this.#lanes > 1 && intents.length > this.#lanes
+    );
   }
 
-  async #failedPull(completed: Set<string>, deleted: string[]): Promise<void> {
-    const state = this.#state;
-    if (state?.pendingPull && completed.size) {
-      // Preserve successful writes even if the user moves them before retrying.
-      const pendingPull = state.pendingPull.map(intent =>
-        completed.has(intent.disk) ? { ...intent, applied: true } : intent
-      );
-      await this.#saveSnapshot({ ...state, pendingPull });
+  /** An append can itself fail after a native write. On a caught failure
+   * fold the settled lanes into the full state before leaving the pass. */
+  async #failedPull(deleted: string[]): Promise<void> {
+    if (this.#state?.pendingPull?.some(intent => intent.applied)) {
+      await this.#saveSnapshot(this.#state);
     }
     await this.#pruneEmptied(deleted);
   }
@@ -2147,8 +2153,8 @@ export class SyncEngine {
     const todo = plan.filter((a) => a.plan !== "keep-ours");
     let done = 0;
 
-    const completed = new Set<string>();
-    await this.#beginPull(state, local, todo.map(action => ({
+    if (!todo.length) return;
+    const record = await this.#beginPull(state, local, todo.map(action => ({
       path: action.path, disk: action.diskPath, remote: action.theirs ?? null,
       copy: action.copy && !parkOurs(action) ? action.copy : undefined,
       backup: action.copy && parkOurs(action) ? { path: action.copy, hash: action.ours!.h } : undefined,
@@ -2173,11 +2179,11 @@ export class SyncEngine {
           break;
         }
         case "merge":
-          await this.#mergeOne(action, local, out);
+          await this.#mergeOne(action, local, out, record);
           break;
       }
       each[index] = out;
-      completed.add(action.diskPath);
+      await record(action.diskPath);
       this.#onProgress?.({ phase: "pull", done: ++done, total: todo.length });
     });
     try {
@@ -2185,7 +2191,7 @@ export class SyncEngine {
     } catch (error) {
       // The pool failure is the pass's error; a prune failure on the way out must not displace it.
       try {
-        await this.#failedPull(completed, deleted);
+        await this.#failedPull(deleted);
       } catch {
         /* The write-ahead record still permits recovery. */
       }
@@ -2211,7 +2217,7 @@ export class SyncEngine {
       lastSyncedHead: null,
       files: pathMap<FileEntry>(),
     };
-    const state: SyncState = { ...loaded, files: copyPathMap(loaded.files) };
+    const state = await recoverPull({ ...loaded, files: copyPathMap(loaded.files) }, this.#vault.pullLog);
     const keyId = this.#crypto?.keyId ?? null;
     const hasPriorSnapshot = state.lastSyncedHead !== null || Object.keys(state.files).length > 0;
     const keyChanged = hasPriorSnapshot && (state.keyId ?? null) !== keyId;
@@ -3203,9 +3209,9 @@ export class SyncEngine {
   /** Compute disk destinations and removals once, before force pull parks anything. */
   async #materialisationPlan(manifest: Manifest): Promise<ForcePullPlan> {
     const remote = await this.#remoteFiles(manifest);
-    const base = this.#state ?? (await this.#store.load()) ?? {
+    const base = await recoverPull(this.#state ?? (await this.#store.load()) ?? {
       lastSyncedHead: null, files: pathMap<FileEntry>(),
-    };
+    }, this.#vault.pullLog);
     const local = await this.#buildSnapshot();
     const tracked = trackedFiles(base, local);
     const paths = this.#casePaths(remote, local, base, { materialising: true, tracked });
@@ -3267,39 +3273,38 @@ export class SyncEngine {
 
     // A force pull absorbs the current parent; restoring a historical snapshot is
     // a deliberate local edit and must never advance the sync base to that snapshot.
+    let record: RecordPull | undefined;
     if (parked) {
-      const intents: PullIntent[] = [];
-      for (const [path, remote] of Object.entries(target.files)) {
-        const disk = diskPath(path, target.aliases);
-        if (files[disk]) intents.push({ path, disk, remote });
-      }
+      const original = new Map(Object.entries(target.aliases ?? {}).map(([path, disk]) => [disk, path]));
+      const intents: PullIntent[] = wanted.map(([disk, remote]) => ({
+        path: original.get(disk) ?? disk, disk, remote,
+      }));
       for (const path of remove) intents.push({ path, disk: path, remote: null });
       for (const intent of intents) {
         const copy = plan.backups.get(intent.disk);
         if (copy) intent.backup = { path: copy, hash: local.files[intent.disk].h };
       }
-      await this.#beginPull(plan.base, local, intents);
+      if (intents.length) record = await this.#beginPull(plan.base, local, intents);
       for (const path of plan.park) {
         const copy = plan.backups.get(path)!;
         await this.#park(copy, await this.#readExpected(path, local.files[path]), local);
         parked.push(copy);
       }
     }
-    const completed = new Set<string>();
     const removed: string[] = [];
     try {
       await mapPool(fetched, this.#lanes, async ({ path, bytes }) => {
         await this.#vault.write(path, bytes, this.#expect(path, local.files[path]));
-        completed.add(path);
+        await record?.(path);
       });
       await mapPool(remove, this.#lanes, async (path) => {
         await this.#vault.remove(path, this.#expect(path, local.files[path]));
-        completed.add(path);
         removed.push(path);
+        await record?.(path);
       });
     } catch (error) {
       try {
-        if (parked) await this.#failedPull(completed, removed);
+        if (parked) await this.#failedPull(removed);
         else await this.#pruneEmptied(removed);
       } catch {
         /* reported error stays the pool's */
@@ -3463,7 +3468,9 @@ export class SyncEngine {
     await this.#vault.write(diskPath, bytes, this.#expect(diskPath, ours));
   }
 
-  async #mergeOne(action: PlannedAction, local: Snapshot, out: MergeOutcome): Promise<void> {
+  async #mergeOne(
+    action: PlannedAction, local: Snapshot, out: MergeOutcome, record: RecordPull
+  ): Promise<void> {
     const { diskPath: path, base } = action;
     const ours = action.ours!;
     const theirs = action.theirs!;
@@ -3477,6 +3484,7 @@ export class SyncEngine {
         const merged = mergeText(baseText, oursText, theirsText);
         if (merged.clean) {
           const mergedBytes = new TextEncoder().encode(merged.text);
+          await record(path, await sha256Hex(mergedBytes));
           await this.#writePlanned(action, mergedBytes);
           out.merged++;
           out.pulled++;
@@ -3895,10 +3903,12 @@ function emptyChain(lastHead: string, alreadyApplied: number): ContinuitySummary
 function landed(state: SyncState, local: Snapshot): PullIntent[] {
   const verified = new Map<string, PullIntent>();
   for (const intent of state.pendingPull ?? []) {
-    const { disk, remote, copy } = intent;
-    if (intent.applied || (remote === null
+    const { disk, remote, copy, output } = intent;
+    // A clean merge supersedes the conflict destination reserved for it.
+    const matches = remote === null
       ? !Object.hasOwn(local.inventory, disk)
-      : sameEntry(local.files[disk], remote) || (copy && sameEntry(local.files[copy], remote)))) {
+      : output ? local.files[disk]?.h === output : sameEntry(local.files[copy ?? disk], remote);
+    if (intent.applied || matches) {
       verified.set(intent.path, { ...intent, applied: true });
     }
   }
