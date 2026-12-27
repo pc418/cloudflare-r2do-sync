@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createCipheriv } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -38,6 +38,7 @@ async function fixture(t) {
     const res = spawnSync(process.execPath, ["--import", "./scripts/test-support/cloud.mjs", `scripts/${script}.mjs`, "--vault", "notes", ...args], {
       cwd: root, encoding: "utf8", timeout: 10000,
       env: { HOME: root, PATH: process.env.PATH, MODE: mode, VAULT_MASTER_KEY: master.toString("base64"),
+        ...(mode === "record-failure" ? { VAULT_CONFIG_DIR: ".custom" } : {}),
         CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CLOUDFLARE_TOKEN: "stub" },
     });
     assert.equal(res.error, undefined);
@@ -47,6 +48,20 @@ async function fixture(t) {
   };
   return { file, run, agent: () => loadEnvFile(root, ".env.agent.notes") };
 }
+
+test("retry after failed recording preserves the installed config directory", async (t) => {
+  const { run, file, agent } = await fixture(t);
+  appendFileSync(file(".env.agent.notes"), "VAULT_CONFIG_DIR=.obsidian\n");
+  const failed = run("deploy-agent", ["--writable"], "record-failure");
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /failed to record credentials.*disk full/);
+  assert.equal(readFileSync(file("uploaded-dir"), "utf8"), ".custom");
+  assert.equal(agent().VAULT_CONFIG_DIR, ".obsidian");
+  const retry = run("deploy-agent", ["--writable"]);
+  assert.equal(readFileSync(file("uploaded-dir"), "utf8"), ".custom");
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.equal(agent().VAULT_CONFIG_DIR, ".custom");
+});
 
 test("routing failure after upload keeps the installed pair; retry retires only its predecessors", async (t) => {
   const { run, agent, file } = await fixture(t);

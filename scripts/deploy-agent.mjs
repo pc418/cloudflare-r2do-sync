@@ -429,7 +429,9 @@ export async function verifyAgentKey(cf, bucket, masterKey) {
 
 export function agentConfigDir(requested, recorded, bindings) {
   const binding = bindings.find((item) => item.name === "VAULT_CONFIG_DIR");
-  const dir = requested ?? recorded ?? (binding ? binding.text : ".obsidian");
+  // Upload precedes local publication. If that write failed, the installed
+  // binding is newer than the record and must survive an ordinary retry.
+  const dir = requested ?? (binding ? binding.text : recorded ?? ".obsidian");
   if (typeof dir !== "string" || !dir || dir !== dir.trim() || /[\/\\\r\n]/.test(dir) || dir === "." || dir === "..") {
     throw new Error("VAULT_CONFIG_DIR must name a single non-empty folder");
   }

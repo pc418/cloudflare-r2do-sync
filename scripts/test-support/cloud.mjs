@@ -2,11 +2,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 
+const mode = process.env.MODE;
 const locked = () => assert.ok(fs.existsSync("DEPLOY-CREDENTIALS.notes.txt.lock"), "deployment lock released early");
 const rename = fs.renameSync;
-fs.renameSync = (...args) => { locked(); return rename(...args); };
+fs.renameSync = (...args) => {
+  locked();
+  if (mode === "record-failure") throw new Error("disk full");
+  return rename(...args);
+};
 syncBuiltinESMExports();
-const mode = process.env.MODE;
 const snapshot = JSON.parse(fs.readFileSync("snapshot.json"));
 const tokens = [];
 function pair(prefix) {
@@ -14,7 +18,9 @@ function pair(prefix) {
 }
 if (mode !== "revoked") pair("old");
 if (mode === "retry") pair("new");
-let bindings = [{ name: "VAULT_CONFIG_DIR", text: ".custom" }];
+const installedDir = fs.existsSync("uploaded-dir") ? fs.readFileSync("uploaded-dir", "utf8") :
+  mode === "record-failure" ? ".obsidian" : ".custom";
+let bindings = [{ name: "VAULT_CONFIG_DIR", text: installedDir }];
 const result = (value) => Response.json({ result: value });
 globalThis.fetch = async (url, { method = "GET", body, headers } = {}) => {
   locked();
@@ -32,7 +38,9 @@ globalThis.fetch = async (url, { method = "GET", body, headers } = {}) => {
       if (mode === "uncertain") throw new Error("connection lost after PUT");
       if (mode === "reject") return Response.json({}, { status: 400 });
       bindings = JSON.parse(await body.get("metadata").text()).bindings;
-      assert.equal(bindings.find((b) => b.name === "VAULT_CONFIG_DIR").text, ".custom");
+      const dir = bindings.find((b) => b.name === "VAULT_CONFIG_DIR").text;
+      fs.writeFileSync("uploaded-dir", dir);
+      assert.equal(dir, ".custom");
       return result({});
     }
     case "POST /workers/scripts/notes-agent/subdomain":
