@@ -378,4 +378,19 @@ describe("case aliases", () => {
     await engine.sync();
     expect(disk.text("note.md")).toBe("FIRST\nmiddle\nNEW\n");
   });
+
+  it("publishes an edit made after matching a pair during the first pull", async () => {
+    disk.set(local, "abc");
+    await server.seedRemoteCommit({ [remote]: "abc", "peer.md": "other" });
+    const fetch = server.getBlob.bind(server);
+    vi.spyOn(server, "getBlob").mockImplementationOnce(async (hash) => {
+      disk.set(local, "new local bytes");
+      return fetch(hash);
+    });
+    const pass = await engine.sync();
+    expect(pass.pushedChanges).toMatchObject([{ path: remote, action: "update" }]);
+    expect(Object.keys(headFiles()).sort()).toEqual([remote, "peer.md"]);
+    expect(server.blobs.get(headFiles()[remote].h)).toEqual(new TextEncoder().encode("new local bytes"));
+    expect(store.state?.aliases).toEqual({ [remote]: local });
+  });
 });

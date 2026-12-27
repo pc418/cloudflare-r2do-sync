@@ -1154,6 +1154,7 @@ export class SyncEngine {
         aliases: baseAliases,
         inventory: baseHead === originalHead ? state.inventory : undefined,
       };
+      let matched: Aliases | undefined;
       let remoteSkipped: SkippedFile[] = [];
       let pushOnlyConflictFiles = pathMap<FileEntry>();
       const pushAttemptOutcome: MergeOutcome = {
@@ -1206,6 +1207,7 @@ export class SyncEngine {
         const local = await buildSnapshot();
         remoteSkipped = local.skipped;
         const paths = this.#casePaths(remoteFiles, local, previous);
+        matched = paths.aliases;
         const ours = toRemote(local.files, paths.planAliases);
         const collisionResolution = this.#resolveRemoteCaseCollisions(
           remoteFiles, remote.device, local, paths
@@ -1323,7 +1325,7 @@ export class SyncEngine {
       if (checkpoint) await checkpoint("scan");
       const local = await buildSnapshot();
       const { files, skipped, inventory } = local;
-      let paths = this.#casePaths(baseFiles, local, previous);
+      let paths = this.#casePaths(baseFiles, local, previous, { matched });
       let carried = this.#carry(baseFiles, paths.skippedPaths);
       // Older caches could record local mtimes and line counts on a content match.
       // Refresh once if reusing that snapshot or carrying its unscanned entries.
@@ -1336,7 +1338,7 @@ export class SyncEngine {
         const mismatch = this.#modeError(parent, serverHead);
         if (mismatch !== null) return this.#halt(mismatch, outcome);
         baseFiles = await this.#remoteFiles(parent);
-        paths = this.#casePaths(baseFiles, local, previous);
+        paths = this.#casePaths(baseFiles, local, previous, { matched });
         carried = this.#carry(baseFiles, paths.skippedPaths);
       }
       const { aliases } = paths;
@@ -1755,7 +1757,7 @@ export class SyncEngine {
     remote: Record<string, FileEntry>,
     local: Snapshot,
     base: CaseBase,
-    materialising = false
+    { materialising = false, matched }: { materialising?: boolean; matched?: Aliases } = {}
   ): CasePaths {
     const aliases = pathMap<string>();
     const renames = pathMap<string>();
@@ -1781,7 +1783,9 @@ export class SyncEngine {
       const priorPath = priorGroup?.length === 1 ? priorGroup[0] : undefined;
       const prior = priorPath === undefined ? undefined : diskPath(priorPath, base.aliases);
       const identical = ours.size === remote[path].size && sameEntry(ours, remote[path]);
-      if (priorPath === path && prior === disk) {
+      // A pair verified before applying this head survives edits during
+      // that pull, even if neither spelling existed in the previous head.
+      if (matched?.[path] === disk || (priorPath === path && prior === disk)) {
         aliases[path] = disk;
       } else if (
         !materialising && prior !== undefined && prior !== disk &&
@@ -3085,7 +3089,7 @@ export class SyncEngine {
     const remote = await this.#remoteFiles(manifest);
     const base: CaseBase = this.#state ?? (await this.#store.load()) ?? { files: pathMap<FileEntry>() };
     const local = await this.#buildSnapshot();
-    const paths = this.#casePaths(remote, local, base, true);
+    const paths = this.#casePaths(remote, local, base, { materialising: true });
     const resolved = this.#resolveRemoteCaseCollisions(remote, manifest.device, local, paths);
     const files = toDisk(resolved.files, paths.aliases);
     const before = toDisk(base.files, base.aliases);
