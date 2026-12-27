@@ -22,7 +22,7 @@ async function fixture() {
   const writer = new VaultWriter({ view, device: "agent" });
   return {
     vault, crypto, view, posts: () => posts,
-    append(http: HttpClient) {
+    append: (http: HttpClient) => {
       intercept = http;
       return writer.seal([{ kind: "append", path: "note.md", text: "capture" }])[0];
     },
