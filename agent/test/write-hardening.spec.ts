@@ -9,7 +9,7 @@ import { describe, it, expect } from "vitest";
 import { SyncApi } from "../../plugin/src/api";
 import { callTool, type ToolContext } from "../src/tools";
 import { VaultView } from "../src/vault";
-import { VaultWriter, type WriteOp } from "../src/write";
+import { VaultWriter } from "../src/write";
 import { fakeVault, policyDoc, seed, testCrypto } from "./helpers";
 
 async function build(notes: Record<string, string | Uint8Array>, policy?: Record<string, unknown>, deny?: string) {
@@ -22,10 +22,7 @@ async function build(notes: Record<string, string | Uint8Array>, policy?: Record
   const writer = new VaultWriter({ view, device: "agent" });
   const ctx: ToolContext = {
     view, writable: true,
-    enqueue: async (op: WriteOp) => {
-      const o = await writer.apply([op]);
-      return { head: o.head, summary: o.applied[0] };
-    },
+    enqueue: (op) => writer.seal([op])[0],
   };
   return { vault, crypto, view, writer, ctx };
 }
@@ -128,7 +125,7 @@ describe("policy changing under a CAS retry", () => {
 
     // Specifically the scope refusal: the retry must judge against the policy that is live
     // now, not the one captured before the first attempt.
-    await expect(writer.apply([{ kind: "delete", path: "Secret.md" }])).rejects.toThrow(
+    await expect(writer.seal([{ kind: "delete", path: "Secret.md" }])[0]).rejects.toThrow(
       /outside what this vault syncs/
     );
 
@@ -161,7 +158,7 @@ describe("policy moving between the snapshot and the scope gate", () => {
     const view = new VaultView({ api: client(), writeApi: client(), crypto });
     const writer = new VaultWriter({ view, device: "agent" });
 
-    await writer.apply([{ kind: "append", path: "Secret.md", text: "appended\n" }]).catch(() => null);
+    await writer.seal([{ kind: "append", path: "Secret.md", text: "appended\n" }])[0].catch(() => null);
 
     const after = await view.snapshot({ fresh: true });
     const text = new TextDecoder().decode(await view.read(after.all["Secret.md"]));
@@ -180,7 +177,7 @@ describe("case-only note/folder clash", () => {
     const writer = new VaultWriter({ view, device: "agent" });
 
     await expect(
-      writer.apply([{ kind: "append", path: "projects/Roadmap.md", text: "x\n" }])
+      writer.seal([{ kind: "append", path: "projects/Roadmap.md", text: "x\n" }])[0]
     ).rejects.toThrow();
   });
 });
@@ -276,5 +273,67 @@ describe("lossless note mutations", () => {
     await expect(callTool("edit", edit, ctx)).rejects.toThrow(/appears 2 times/);
     expect(await callTool("edit", { ...edit, replace_all: true }, ctx)).toContain("1 occurrence");
     expect(await callTool("read", { path }, ctx)).toContain("bXna");
+  });
+});
+
+describe("sealed writes", () => {
+  const path = "note.md";
+  const append = { kind: "append", path, text: "capture" } as const;
+
+  it("records an append, edit, move, delete and recreation in history before superseding them", async () => {
+    const { writer, vault, view } = await build({});
+    const results = await Promise.all(writer.seal([
+      append,
+      { kind: "edit", path, oldText: "capture", newText: "revision" },
+      { kind: "move", from: path, to: "moved.md" },
+      { kind: "delete", path: "moved.md" },
+      { kind: "append", path: "moved.md", text: "new" },
+    ]));
+    expect(results.map((r) => r.head)).toEqual([...vault.manifests.keys()].slice(1));
+    const history = [];
+    for (const { head } of results) {
+      vault.head = head;
+      const { files } = await view.snapshot();
+      const notes: Record<string, string> = {};
+      for (const [name, entry] of Object.entries(files)) {
+        notes[name] = new TextDecoder().decode(await view.read(entry));
+      }
+      history.push(notes);
+    }
+    expect(history).toEqual([
+      { [path]: "capture" }, { [path]: "revision" }, { "moved.md": "revision" }, {}, { "moved.md": "new" },
+    ]);
+  });
+
+  it("does not fail a saved capture when a dependent edit fails or stall the next window", async () => {
+    const { writer } = await build({});
+    const [saved, failed] = await Promise.allSettled(writer.seal([
+      append, { kind: "edit", path, oldText: "missing", newText: "revision" },
+    ]));
+    expect(saved.status).toBe("fulfilled");
+    expect(failed.status).toBe("rejected");
+    expect((await writer.seal([append])[0]).summary).toContain("appended");
+  });
+
+  it("starts the second window only after the first commits", async () => {
+    const { writer, vault, ctx } = await build({});
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let ready!: () => void;
+    const held = new Promise<void>((resolve) => { ready = resolve; });
+    vault.before = async (url) => {
+      if (url !== "/api/commit") return;
+      vault.before = undefined;
+      ready();
+      await gate;
+    };
+    const first = writer.seal([append])[0];
+    await held;
+    const second = writer.seal([{ ...append, text: "later" }])[0];
+    await Promise.resolve();
+    release();
+    await Promise.all([first, second]);
+    expect(vault.requests.filter((r) => r === "POST /api/commit")).toHaveLength(2);
+    expect(await callTool("read", { path }, ctx)).toMatch(/capture\n.*later/);
   });
 });

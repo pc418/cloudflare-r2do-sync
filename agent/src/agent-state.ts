@@ -15,7 +15,7 @@ import { SearchIndex, type IndexStatus } from "./index-store";
 import { callTool, type ToolContext } from "./tools";
 import { resolveZone } from "./tz";
 import { fetchHttp, StoredVaultMarks, VaultView } from "./vault";
-import { VaultWriter, type WriteOp, type WriteOutcome } from "./write";
+import { VaultWriter, type WriteOp, type WriteResult } from "./write";
 import type { AgentEnv } from "./env";
 
 /**
@@ -44,11 +44,13 @@ export class AgentState extends DurableObject<AgentEnv> {
   #view: VaultView | null = null;
   #writer: VaultWriter | null = null;
   #pending: WriteOp[] = [];
-  #flush: Promise<WriteOutcome> | null = null;
+  #flush: Promise<Promise<WriteResult>[]> | null = null;
 
   async #ready(): Promise<{ view: VaultView; writer: VaultWriter }> {
     if (this.#view === null || this.#writer === null) {
       const crypto = await VaultCrypto.fromText(this.env.VAULT_MASTER_KEY);
+      // Another call may have initialized the shared writer while deriving the key.
+      if (this.#view !== null && this.#writer !== null) return { view: this.#view, writer: this.#writer };
       const client = (token: string) =>
         new SyncApi({ baseUrl: this.env.SYNC_URL, token, http: fetchHttp });
       const write = this.env.SYNC_WRITE_TOKEN;
@@ -86,11 +88,11 @@ export class AgentState extends DurableObject<AgentEnv> {
 
   /** Runs one tool call. Called over RPC from the Worker's MCP layer. */
   async call(name: string, args: Record<string, unknown>): Promise<string> {
-    const { view } = await this.#ready();
+    const { view, writer } = await this.#ready();
     const ctx: ToolContext = {
       view,
       writable: view.writable,
-      enqueue: (op) => this.#enqueue(op),
+      enqueue: (op) => this.#enqueue(writer, op),
       index: this.#searchIndex(),
       tz: resolveZone(this.env.AGENT_TZ),
     };
@@ -143,20 +145,15 @@ export class AgentState extends DurableObject<AgentEnv> {
    * it. `#flush` is cleared before the commit runs, so an op arriving during the commit opens
    * the next batch rather than joining one that has already been sealed.
    */
-  async #enqueue(op: WriteOp): Promise<{ head: string; summary: string }> {
-    const { writer } = await this.#ready();
+  async #enqueue(writer: VaultWriter, op: WriteOp): Promise<WriteResult> {
     const index = this.#pending.push(op) - 1;
     const mine = this.#flush ??= (async () => {
       await new Promise((resolve) => setTimeout(resolve, WRITE_DEBOUNCE_MS));
       const batch = this.#pending;
       this.#pending = [];
       this.#flush = null;
-      return writer.apply(batch);
+      return writer.seal(batch);
     })();
-    const outcome = await mine;
-    return {
-      head: outcome.head,
-      summary: outcome.applied[index] ?? `applied ${outcome.applied.length} change(s)`,
-    };
+    return (await mine)[index];
   }
 }

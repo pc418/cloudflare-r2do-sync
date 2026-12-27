@@ -24,7 +24,7 @@ async function fixture() {
     vault, crypto, view, posts: () => posts,
     append(http: HttpClient) {
       intercept = http;
-      return writer.apply([{ kind: "append", path: "note.md", text: "capture" }]);
+      return writer.seal([{ kind: "append", path: "note.md", text: "capture" }])[0];
     },
   };
 }

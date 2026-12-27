@@ -4,7 +4,7 @@
  * The agent holds no replica, so it needs none of the engine's audit, journal, folder pruning
  * or three-way merge against a stale base. Its base is always the head it just absorbed, which
  * is the standing "never publish before absorbing the current remote head" invariant in its
- * degenerate form. A batch of ops becomes exactly one snapshot.
+ * degenerate form. Compatible ops share a snapshot.
  */
 import { StaleHeadError } from "../../plugin/src/api";
 import { sha256Hex } from "../../plugin/src/hash";
@@ -30,7 +30,12 @@ export function opPaths(op: WriteOp): readonly string[] {
   return op.kind === "move" ? [op.from, op.to] : [op.path];
 }
 
-export interface WriteOutcome {
+export interface WriteResult {
+  head: string;
+  summary: string;
+}
+
+interface WriteOutcome {
   head: string;
   /** One line per op, in the order they were applied — what the model is told happened. */
   applied: string[];
@@ -162,6 +167,44 @@ export class VaultWriter {
     this.#configDir = opts.configDir ?? opts.view.configDir;
   }
 
+  #tail: Promise<void> = Promise.resolve();
+
+  /**
+   * Seal one debounce window. Only appends can extend a prior change to the same
+   * path without undoing it. Record removals (including move sources) before
+   * a recreation, and both ends of a move before moving or editing again.
+   *
+   * Chain the entire window synchronously, before the next one can seal. Each
+   * caller awaits only its own snapshot: a later failure cannot undo a success.
+   */
+  seal(ops: readonly WriteOp[]): Promise<WriteResult>[] {
+    const results: Promise<WriteResult>[] = [];
+    const touched = new Map<string, WriteOp["kind"]>();
+    let group: WriteOp[] = [];
+    const flush = () => {
+      const batch = group;
+      const commit = this.#tail.then(() => this.#apply(batch));
+      this.#tail = commit.then(() => {}, () => {});
+      batch.forEach((_, i) => {
+        results.push(commit.then(({ head, applied }) => ({ head, summary: applied[i] })));
+      });
+      group = [];
+      touched.clear();
+    };
+    for (const op of ops) {
+      const paths = opPaths(op);
+      const compatible = paths.every((path) => {
+        const prior = touched.get(path);
+        return prior === undefined || (op.kind === "append" && (prior === "append" || prior === "edit"));
+      });
+      if (!compatible) flush();
+      group.push(op);
+      for (const path of paths) touched.set(path, op.kind);
+    }
+    if (group.length > 0) flush();
+    return results;
+  }
+
   /**
    * Applies a batch as one snapshot, re-applying from the new head if the CAS is lost.
    *
@@ -169,8 +212,7 @@ export class VaultWriter {
    * unique-old-string contract re-checks against whatever the other device just wrote, so it
    * either still matches, or fails loudly instead of clobbering.
    */
-  async apply(ops: readonly WriteOp[]): Promise<WriteOutcome> {
-    if (ops.length === 0) throw new VaultError("no operations to apply");
+  async #apply(ops: readonly WriteOp[]): Promise<WriteOutcome> {
     for (const path of ops.flatMap(opPaths)) {
       const refusal = refuseWrite(path, this.#configDir);
       if (refusal !== null) throw new VaultError(refusal);

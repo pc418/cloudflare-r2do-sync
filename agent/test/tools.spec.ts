@@ -13,7 +13,7 @@ import {
 } from "../src/search";
 import { env, runInDurableObject } from "cloudflare:test";
 import type { AgentState } from "../src/agent-state";
-import { VaultWriter, refuseWrite, type WriteOp } from "../src/write";
+import { VaultWriter, refuseWrite } from "../src/write";
 import { fakeVault, policyDoc, seed, testCrypto } from "./helpers";
 import { manifestAad } from "../../plugin/src/crypto";
 import { sha256Hex } from "../../plugin/src/hash";
@@ -41,10 +41,7 @@ async function context(opts: { writable?: boolean; notes?: Record<string, string
   const ctx: ToolContext = {
     view,
     writable: view.writable,
-    enqueue: async (op: WriteOp) => {
-      const outcome = await writer.apply([op]);
-      return { head: outcome.head, summary: outcome.applied[0] };
-    },
+    enqueue: (op) => writer.seal([op])[0],
   };
   return { vault, crypto, view, writer, ctx };
 }
@@ -498,16 +495,16 @@ describe("write tools", () => {
     const writer = new VaultWriter({ view, device: "agent" });
 
     // Written first, so a per-op check fires on an intermediate state that never reaches R2.
-    await writer.apply([
+    await Promise.all(writer.seal([
       { kind: "append", path: "Projects", text: "now a note\n" },
       { kind: "delete", path: "Projects/Roadmap.md" },
-    ]);
+    ]));
     const after = await view.snapshot({ fresh: true });
     expect(Object.keys(after.files)).toEqual(["Projects"]);
 
     // The genuinely unmaterializable batch still fails, and commits nothing.
     await expect(
-      writer.apply([{ kind: "append", path: "Projects/again.md", text: "x\n" }])
+      writer.seal([{ kind: "append", path: "Projects/again.md", text: "x\n" }])[0]
     ).rejects.toThrow(/is a note, so/);
   });
 
@@ -568,10 +565,7 @@ describe("the agent trusts only authenticated vault state", () => {
     const ctx: ToolContext = {
       view,
       writable: true,
-      enqueue: async (op: WriteOp) => {
-        const o = await writer.apply([op]);
-        return { head: o.head, summary: o.applied[0] };
-      },
+      enqueue: (op) => writer.seal([op])[0],
     };
     return { vault, crypto, view, ctx };
   }
@@ -677,10 +671,7 @@ describe("the shared sync policy governs the agent too", () => {
     const ctx: ToolContext = {
       view,
       writable: true,
-      enqueue: async (op: WriteOp) => {
-        const outcome = await writer.apply([op]);
-        return { head: outcome.head, summary: outcome.applied[0] };
-      },
+      enqueue: (op) => writer.seal([op])[0],
     };
     return { vault, view, writer, ctx };
   }
@@ -1022,10 +1013,7 @@ describe("budgets and configuration", () => {
     const ctx: ToolContext = {
       view,
       writable: true,
-      enqueue: async (op: WriteOp) => {
-        const outcome = await writer.apply([op]);
-        return { head: outcome.head, summary: outcome.applied[0] };
-      },
+      enqueue: (op) => writer.seal([op])[0],
     };
 
     const listed = await callTool("list", {}, ctx);
@@ -1051,7 +1039,7 @@ describe("concurrency", () => {
       }
     };
 
-    const outcome = await writer.apply([{ kind: "append", path: "Welcome.md", text: "mine\n" }]);
+    const outcome = await writer.seal([{ kind: "append", path: "Welcome.md", text: "mine\n" }])[0];
     expect(outcome.head).toBe(vault.head);
     const after = await view.snapshot({ fresh: true });
     // Neither write is lost: the CAS retry re-applied onto what the other device wrote.
@@ -1062,11 +1050,11 @@ describe("concurrency", () => {
   it("commits one snapshot for a batch, not one per operation", async () => {
     const { vault, writer, view } = await context();
     const before = vault.manifests.size;
-    await writer.apply([
+    await Promise.all(writer.seal([
       { kind: "append", path: "Daily/2026-08-28.md", text: "one\n" },
       { kind: "append", path: "Daily/2026-08-28.md", text: "two\n" },
       { kind: "append", path: "Inbox/capture.md", text: "three\n" },
-    ]);
+    ]));
     expect(vault.manifests.size).toBe(before + 1);
     const snap = await view.snapshot({ fresh: true });
     const daily = new TextDecoder().decode(await view.read(snap.files["Daily/2026-08-28.md"]));
@@ -1363,10 +1351,7 @@ describe("AGENT_DENY: paths this connector has no permission on", () => {
     const ctx: ToolContext = {
       view,
       writable: view.writable,
-      enqueue: async (op: WriteOp) => {
-        const outcome = await writer.apply([op]);
-        return { head: outcome.head, summary: outcome.applied[0] };
-      },
+      enqueue: (op) => writer.seal([op])[0],
     };
     return { vault, crypto, view, ctx };
   }
