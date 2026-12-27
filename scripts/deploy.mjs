@@ -3,7 +3,7 @@
 // NEVER use the wrangler CLI here: the local wrangler login belongs to a
 // different Cloudflare account. Auth comes from ../.env (CLOUDFLARE_TOKEN).
 //
-// `deployViaRest()` is exported so scripts/setup.mjs can continue in-process with the
+// `deployViaRestLocked()` is exported so scripts/setup.mjs can continue in-process with the
 // admin token this creates — Cloudflare never reveals a secret again, so scraping it back
 // out of stdout would be the only alternative.
 import { randomBytes } from "node:crypto";

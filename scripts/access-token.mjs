@@ -197,7 +197,6 @@ async function main() {
     console.log(`replaced ${revoked.length} active token(s): ${revoked.map((t) => t.name).join(", ")}`);
     console.log("Any device still holding an old token now fails to sync until it gets this one.");
   }
-
 }
 
 const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;

@@ -430,8 +430,9 @@ node scripts/access-token.mjs --out token.json # new 0600 file instead of the sc
 ```
 
 A token prints only to a terminal; piped into a file or CI log it refuses (use `--out` or
-`--print-token`). Replacing a token kills the old one immediately — devices holding it stop
-syncing until they get the new one.
+`--print-token`). Both setup and token issuance require a new file for `--out`. The replacement
+is delivered before retirement starts. If retirement fails, keep the replacement and use `--list`
+to find any old tokens still active.
 
 A token can also carry less than full authority — without the `reroot` scope (rebuilding
 remote history is the only action that makes remote content stop existing) or with an expiry:
@@ -488,8 +489,8 @@ node scripts/access-token.mjs --vault notes-2 --list
 **Pass `--vault` to every later command for that vault.** Without it a script means your
 default deployment and *succeeds* there rather than failing usefully; the resolved vault is
 printed before anything is created. A name is refused if it is your default deployment's name,
-`example` (the tracked template), an unrelated existing bucket, anything containing `sandbox` (the marker
-`scripts/sandbox.mjs --destroy --all` deletes), or a Worker already on your account —
+`example` (the tracked template), an unrelated existing bucket, anything containing `sandbox`
+(reserved for throwaways), or a Worker already on your account —
 `--adopt-worker` is the deliberate way past, and only right for a vault of your own whose
 `.env.<name>` you lost.
 
