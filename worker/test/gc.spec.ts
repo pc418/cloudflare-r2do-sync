@@ -391,11 +391,6 @@ describe("runGc", () => {
     expect(rebuilt.retainedManifests).toBe(2);
   });
 
-  /**
-   * The migration cannot assume any one invocation can finish it: a request gets 10 ms of CPU
-   * on the free plan, and a chain is one R2 GET and one JSON parse per link. Driven one link
-   * at a time it must reach exactly the index a single pass would have built.
-   */
   it.each([false, true])("refuses a legacy broken ordinary link (already indexed: %s)", async (ready) => {
     const h = await seedBlob("only older history names me");
     const a = makeManifest({ files: { note: { h } } });
@@ -405,6 +400,7 @@ describe("runGc", () => {
     await env.VAULT.delete(`manifests/${b.id}.json`);
     await runInDurableObject(env.VAULT_LOCK.getByName("default"), (_instance, state) => {
       state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_tail'");
+      state.storage.sql.exec("DELETE FROM manifest_ids");
       state.storage.sql.exec("DELETE FROM manifest_index WHERE id = ?", b.id);
       if (!ready) state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_index_backfilled'");
     });
@@ -422,6 +418,7 @@ describe("runGc", () => {
     const lock = env.VAULT_LOCK.getByName("default");
     await runInDurableObject(lock, (_instance, state) => {
       state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_tail'");
+      state.storage.sql.exec("DELETE FROM manifest_ids");
       state.storage.sql.exec("DELETE FROM manifest_index WHERE id = ?", a.id);
       if (!ready) state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_index_backfilled'");
     });
@@ -496,6 +493,20 @@ describe("runGc", () => {
     expect(await env.VAULT.head(`blobs/${h}`)).not.toBeNull();
   });
 
+  it("does not report a successful collection when a live blob is missing", async () => {
+    const h = await seedBlob("lost");
+    await publish(makeManifest({ files: { note: { h } } }), null);
+    const orphan = await seedBlob("should survive");
+    await env.VAULT.delete(`blobs/${h}`);
+    await expect(runGc(env, { now: Date.now() + 2 * DAY })).rejects.toThrow(/retained blob .* missing/);
+    expect(await env.VAULT.head(`blobs/${orphan}`)).not.toBeNull();
+  });
+
+  /**
+   * The migration cannot assume any one invocation can finish it: a request gets 10 ms of CPU
+   * on the free plan, and a chain is one R2 GET and one JSON parse per link. Driven one link
+   * at a time it must reach exactly the index a single pass would have built.
+   */
   it("builds the same reference index one bounded step at a time", async () => {
     const now = Date.now() + 10 * DAY;
     const kept = await seedBlob("kept across the chain");

@@ -102,7 +102,7 @@ async function collectDead(
   expectedEtags?: ReadonlyMap<string, string>
 ): Promise<Array<{ key: string; id: string }>> {
   const dead: Array<{ key: string; id: string }> = [];
-  const seenExpected = new Set<string>();
+  const unseen = new Set(expectedEtags?.keys() ?? live);
   let cursor: string | undefined;
   do {
     const page = await env.VAULT.list({ prefix, cursor });
@@ -111,14 +111,10 @@ async function collectDead(
       if (expectedEtags !== undefined && object.key !== `manifests/${id}.json`) {
         throw new Error("unexpected manifest key; refusing GC");
       }
+      unseen.delete(id);
       const expectedEtag = expectedEtags?.get(id);
-      if (expectedEtag !== undefined) {
-        seenExpected.add(id);
-        if (object.etag !== expectedEtag) {
-          throw new Error(
-            `retained manifest ${id} changed in R2 after it was indexed; refusing GC`
-          );
-        }
+      if (expectedEtag !== undefined && object.etag !== expectedEtag) {
+        throw new Error(`manifest ${id} changed in R2 after it was indexed; refusing GC`);
       }
       if (live.has(id)) continue;
       if (uploadedBefore(object)) dead.push({ key: object.key, id });
@@ -126,12 +122,9 @@ async function collectDead(
     }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor !== undefined);
-  if (expectedEtags !== undefined) {
-    for (const id of expectedEtags.keys()) {
-      if (!seenExpected.has(id)) {
-        throw new Error(`retained manifest ${id} is missing; refusing GC`);
-      }
-    }
+  if (unseen.size > 0) {
+    const kind = expectedEtags === undefined ? "blob" : "manifest";
+    throw new Error(`retained ${kind} ${unseen.values().next().value} is missing; refusing GC`);
   }
   return dead;
 }
