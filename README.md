@@ -426,7 +426,7 @@ node scripts/access-token.mjs --list           # active tokens (no token materia
 node scripts/access-token.mjs --rotate         # fresh token, revokes ALL others
 node scripts/access-token.mjs --name phone     # an extra token, revocable on its own
 node scripts/access-token.mjs --revoke <id>
-node scripts/access-token.mjs --out token.json # new 0600 file instead of the screen
+node scripts/access-token.mjs --out "$HOME/vault-token.json" # new 0600 file outside the checkout
 ```
 
 A token prints only to a terminal; piped into a file or CI log it refuses (use `--out` or
