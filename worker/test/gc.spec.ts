@@ -450,6 +450,52 @@ describe("runGc", () => {
     expect(await reuse.json()).toMatchObject({ error: { code: "duplicate_manifest_id" } });
   });
 
+  it.each(["head", "delta"])("refuses a missing %s reference even with all ETags intact", async (loss) => {
+    const h = await seedBlob("must survive SQL damage");
+    const a = makeManifest({ files: { note: { h } } });
+    const b = makeManifest({ parent: a.id, files: loss === "head" ? a.files : {} });
+    await publish(a, null);
+    await publish(b, a.id);
+    await runInDurableObject(env.VAULT_LOCK.getByName("default"), (_instance, state) => {
+      if (loss === "head") state.storage.sql.exec("DELETE FROM current_blob_refs");
+      else state.storage.sql.exec("DELETE FROM manifest_blob_deltas WHERE manifest_id = ?", b.id);
+    });
+    await expect(runGc(env, { now: Date.now() + 2 * DAY })).rejects.toThrow(/blob reference index/);
+    expect(await env.VAULT.head(`blobs/${h}`)).not.toBeNull();
+  });
+
+  it("checks an existing index in bounded chunks without dropping history or restarting after a commit", async () => {
+    const h = await seedBlob("pre-upgrade");
+    const a = makeManifest({ files: { note: { h } } });
+    const b = makeManifest({ parent: a.id, files: {} });
+    await publish(a, null);
+    await publish(b, a.id);
+    const lock = env.VAULT_LOCK.getByName("default");
+    await runInDurableObject(lock, (_instance, state) => {
+      // A rolled-back Worker still inserts just these two columns.
+      state.storage.sql.exec("DELETE FROM manifest_ids");
+      state.storage.sql.exec("INSERT INTO manifest_ids (id, first_seen) SELECT id, created_at FROM manifest_index");
+    });
+    const opts = { now: Date.now() + 2 * DAY, indexChunk: 1 };
+    expect((await runGc(env, opts)).skipped).toBe("index_backfilling");
+    expect((await lock.listHistory(10)).entries.map((e) => e.id)).toEqual([b.id, a.id]);
+    await publish(makeManifest({ parent: b.id, files: {} }), b.id);
+    expect((await runGc(env, opts)).skipped).toBeNull();
+    expect(await env.VAULT.head(`blobs/${h}`)).not.toBeNull();
+  });
+
+  it("cannot accept a rewritten manifest as the new truth on index reset", async () => {
+    const h = await seedBlob("kept through a reset");
+    const a = makeManifest({ files: { note: { h } } });
+    await publish(a, null);
+    await runInDurableObject(env.VAULT_LOCK.getByName("default"), (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_index_backfilled'");
+    });
+    await env.VAULT.put(`manifests/${a.id}.json`, JSON.stringify({ ...a, files: {} }));
+    await expect(runGc(env, { now: Date.now() + 2 * DAY })).rejects.toThrow(/changed since registration/);
+    expect(await env.VAULT.head(`blobs/${h}`)).not.toBeNull();
+  });
+
   it("builds the same reference index one bounded step at a time", async () => {
     const now = Date.now() + 10 * DAY;
     const kept = await seedBlob("kept across the chain");

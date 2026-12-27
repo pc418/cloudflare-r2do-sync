@@ -144,6 +144,7 @@ export async function setUploads(ids: string[], times?: number[]): Promise<void>
     for (const [i, id] of ids.entries()) {
       const time = times === undefined ? noon + i : times[i];
       state.storage.sql.exec("UPDATE manifest_index SET uploaded_at = ? WHERE id = ?", time, id);
+      state.storage.sql.exec("UPDATE manifest_ids SET original_upload = ? WHERE id = ?", time, id);
     }
   });
 }

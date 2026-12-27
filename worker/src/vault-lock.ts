@@ -119,11 +119,25 @@ type ChainRow = {
   parent: string | null;
   uploaded_at: number;
   etag: string;
+  ref_sum: string | null;
+  original_parent: string | null;
+  original_etag: string | null;
+  original_upload: number | null;
   device: string | null;
   created_at: string | null;
   splice_parent: string | null;
   spliced: number | null;
 };
+
+/** An independent checksum of a manifest's whole reference set, computed from the
+ * manifest, never the delta. Addition lets GC check it in time proportional to the
+ * changes rather than re-hashing a vault per survivor. The leading digit makes even
+ * an all-zero hash count. This detects index damage, not malicious SQL edits. */
+function referenceSum(hashes: Iterable<string>): bigint {
+  let sum = 0n;
+  for (const hash of hashes) sum += BigInt(`0x1${hash}`);
+  return sum;
+}
 
 /** The boundary records both ends of the exact ordinary link retired by GC. The
  * manifest itself keeps its original parent, including across an index rebuild. */
@@ -301,6 +315,17 @@ export class VaultLock extends DurableObject<Env> {
       `);
       this.#addTokenColumns();
       this.#addHistoryColumns();
+      // Nullable: older Workers still insert just id and first_seen. Unlike the
+      // disposable index, the registry survives resets and remembers the original.
+      const registry = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(manifest_ids)");
+      if (!registry.toArray().some(({ name }) => name === "ref_sum")) {
+        this.ctx.storage.sql.exec(`
+          ALTER TABLE manifest_ids ADD COLUMN original_parent TEXT;
+          ALTER TABLE manifest_ids ADD COLUMN original_etag TEXT;
+          ALTER TABLE manifest_ids ADD COLUMN original_upload INTEGER;
+          ALTER TABLE manifest_ids ADD COLUMN ref_sum TEXT;
+        `);
+      }
     });
   }
 
@@ -466,6 +491,29 @@ export class VaultLock extends DurableObject<Env> {
       id,
       new Date().toISOString()
     );
+  }
+
+  /** Never re-baseline an issued identity from a possibly rewritten R2 object. */
+  #registerManifest(link: Pick<ChainLink, "id" | "parent" | "uploadedAt" | "etag" | "hashes">): number {
+    const sum = referenceSum(link.hashes).toString(16);
+    const written = this.ctx.storage.sql.exec(
+      `INSERT INTO manifest_ids (id, first_seen, original_parent, original_etag, original_upload, ref_sum)
+       VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+         original_parent = excluded.original_parent, original_etag = excluded.original_etag,
+         original_upload = excluded.original_upload, ref_sum = excluded.ref_sum
+       WHERE manifest_ids.ref_sum IS NULL`,
+      link.id, new Date().toISOString(), link.parent, link.etag, link.uploadedAt, sum
+    );
+    if (written.rowsWritten === 0) {
+      const same = this.ctx.storage.sql.exec<{ original_upload: number }>(
+        `SELECT original_upload FROM manifest_ids WHERE id = ? AND original_parent IS ? AND original_etag = ? AND ref_sum = ?`,
+        link.id, link.parent, link.etag, sum
+      );
+      const original = same.toArray()[0];
+      if (original === undefined) throw new Error(`manifest ${link.id} changed since registration`);
+      return original.original_upload;
+    }
+    return link.uploadedAt;
   }
 
   /**
@@ -644,7 +692,7 @@ export class VaultLock extends DurableObject<Env> {
     const link = await this.#readChainLink(head);
     if (link === null) throw new Error(`head manifest ${head} is missing`);
     this.ctx.storage.transactionSync(() => {
-      this.#writeIndexRow(link);
+      this.#writeIndexRow({ ...link, uploadedAt: this.#registerManifest(link) });
       // The head's own set is the live set every older delta is replayed against.
       this.#insertBatched(
         (values) => `INSERT INTO current_blob_refs (hash) VALUES ${values}`,
@@ -719,15 +767,22 @@ export class VaultLock extends DurableObject<Env> {
 
   /** One indexed snapshot with the link it is actually followed by. Undefined when unindexed. */
   #chainRow(id: string): ChainRow | undefined {
-    return this.ctx.storage.sql
+    const row = this.ctx.storage.sql
       .exec<ChainRow>(
-        `SELECT i.id, i.parent, i.uploaded_at, i.etag, i.device, i.created_at, s.splice_parent, s.spliced
+        `SELECT i.id, i.parent, i.uploaded_at, i.etag, i.device, i.created_at, s.splice_parent, s.spliced,
+                m.ref_sum, m.original_parent, m.original_etag, m.original_upload
            FROM manifest_index i
+           LEFT JOIN manifest_ids m ON m.id = i.id
            LEFT JOIN manifest_splices s ON s.survivor_id = i.id
           WHERE i.id = ?`,
         id
       )
       .toArray()[0];
+    if (row !== undefined && row.ref_sum !== null &&
+        (row.original_parent !== row.parent || row.original_etag !== row.etag || row.original_upload !== row.uploaded_at)) {
+      throw new Error(`manifest ${id} index disagrees with the ID registry`);
+    }
+    return row;
   }
 
   /**
@@ -790,15 +845,19 @@ export class VaultLock extends DurableObject<Env> {
    * resumes from the last committed link instead of starting over.
    */
   async advanceGcIndex(opts: { maxManifests?: number } = {}): Promise<GcIndexProgress> {
-    if (this.#gcIndexReady()) return { done: true, indexed: 0, cursor: null };
+    // The completed case must not wait on a commit that is itself waiting for GC.
+    if (this.#gcIndexReady() && !this.ctx.storage.sql.exec(
+      `SELECT 1 FROM manifest_index i LEFT JOIN manifest_ids m ON m.id = i.id
+       WHERE m.ref_sum IS NULL LIMIT 1`
+    ).toArray().length) return { done: true, indexed: 0, cursor: null };
     const max = Math.max(1, opts.maxManifests ?? DEFAULT_GC_INDEX_CHUNK);
     const run = this.#commitChain.then(async (): Promise<GcIndexProgress> => {
-      if (this.#gcIndexReady()) return { done: true, indexed: 0, cursor: null };
       if (this.#gcLeaseUntil() > Date.now()) throw new Error("cannot rebuild under a GC lease");
       // The same fence a commit takes: GC cannot acquire a deletion lease, and no commit can
       // advance the head, while the authoritative chain is being translated into SQLite.
       this.#commitInFlight++;
       try {
+        if (this.#gcIndexReady()) return await this.#advanceRegistry(max);
         return await this.#advanceGcIndex(max);
       } finally {
         this.#commitInFlight--;
@@ -806,6 +865,45 @@ export class VaultLock extends DurableObject<Env> {
     });
     this.#commitChain = run.catch(() => {});
     return run;
+  }
+
+  /** A pre-upgrade index can already contain faulty deltas. Check it against
+   * manifests once, without clearing it or rewriting its deltas. Each registration
+   * is a checkpoint. Walk only the active chain: a reroot can leave unrelated rows. */
+  async #advanceRegistry(max: number): Promise<GcIndexProgress> {
+    const tail = this.#meta("gc_tail");
+    const seen = new Set<string>();
+    let id = this.#storedHead();
+    let child: ChainRow | undefined;
+    const batch: ChainRow[] = [];
+    let cursor: string | null = null;
+    while (id !== null) {
+      if (seen.has(id)) throw new Error(`manifest index cycles at ${id}`);
+      const row = this.#chainRow(id);
+      if (row === undefined) {
+        // Reconcile a flat cut on the first sweep, not after the last chunk. A
+        // real index hole still goes to the normal invalidation path in getGcPlan.
+        if (child?.splice_parent === null && !(await this.env.VAULT.head(`manifests/${id}.json`))) {
+          await this.#adoptLegacyTail(child.id, id, seen);
+        }
+        break;
+      }
+      seen.add(id);
+      if (row.ref_sum === null) {
+        if (batch.length < max) batch.push(row);
+        else cursor ??= id;
+      }
+      child = row;
+      id = previous(row, tail);
+    }
+    for (const row of batch) {
+      const link = await this.#readChainLink(row.id);
+      if (link === null || link.etag !== row.etag || link.parent !== row.parent || link.uploadedAt !== row.uploaded_at) {
+        throw new Error(`manifest ${row.id} missing or changed during registry backfill`);
+      }
+      this.#registerManifest(link);
+    }
+    return { done: cursor === null, indexed: batch.length, cursor };
   }
 
   /** Flat retention used to leave no receipt. Only adopt a missing ordinary parent
@@ -877,7 +975,7 @@ export class VaultLock extends DurableObject<Env> {
         return { done: true, indexed: indexed + 1, cursor: null };
       }
       this.ctx.storage.transactionSync(() => {
-        this.#writeIndexRow(parent);
+        this.#writeIndexRow({ ...parent, uploadedAt: this.#registerManifest(parent) });
         this.#writeBlobDeltas(
           older.id,
           setDifference(older.hashes, parent.hashes),
@@ -941,7 +1039,7 @@ export class VaultLock extends DurableObject<Env> {
         id
       )
       .toArray()[0];
-    return row === undefined ? null : { spliceParent: row.splice_parent, spliced: row.spliced ?? 0 };
+    return row === undefined ? null : { spliceParent: row.splice_parent, spliced: row.spliced };
   }
 
   /**
@@ -1014,6 +1112,7 @@ export class VaultLock extends DurableObject<Env> {
     const liveHashes = new Set(
       this.ctx.storage.sql.exec<{ hash: string }>("SELECT hash FROM current_blob_refs").toArray().map((r) => r.hash)
     );
+    let sum = referenceSum(liveHashes);
     const buckets = new Set<string>();
     const visited = new Set<string>();
     let thinned = 0;
@@ -1066,6 +1165,7 @@ export class VaultLock extends DurableObject<Env> {
           // What this step's ancestor holds and its child no longer does. Adding it is how
           // the union grows to cover every retained snapshot without ever materializing one.
           for (const hash of composed.removed) liveHashes.add(hash);
+          sum += referenceSum(composed.removed) - referenceSum(composed.added);
           if (pruned.length > 0) {
             splices.push({
               survivor: survivor.id,
@@ -1075,6 +1175,9 @@ export class VaultLock extends DurableObject<Env> {
               removed: composed.removed,
             });
           }
+        }
+        if (sum.toString(16) !== row.ref_sum) {
+          throw new Error(`blob reference index disagrees with manifest ${row.id}; refusing GC`);
         }
         retainedIds.push(row.id);
         survivor = { id: row.id, spliced: row.spliced ?? 0 };
@@ -1130,8 +1233,8 @@ export class VaultLock extends DurableObject<Env> {
 
   /**
    * Prunes only the disposable GC index, plus every splice row that mentions a snapshot being
-   * removed — at either end of the link. No permanent manifest ID is ever freed, and
-   * so is every splice between two snapshots that survive; those are the chain.
+   * removed — at either end of the link. No permanent manifest ID is ever freed. Splices between
+   * survivors stay: those are the chain.
    */
   async pruneGcIndex(
     leaseId: string,
@@ -1183,8 +1286,9 @@ export class VaultLock extends DurableObject<Env> {
     // snapshot inherited — a live set that GC would delete against. The scheduled backfill
     // reads this manifest off the head chain instead. Once the migration has *started*, the
     // live set is the start head's, so commits from then on extend it (`#gcIndexMigrating`).
-    if (!this.#gcIndexReady() && !this.#gcIndexMigrating()) return;
     const next = new Set(manifestHashes(manifest));
+    this.#registerManifest({ id: manifest.id, parent: manifest.parent, uploadedAt, etag, hashes: next });
+    if (!this.#gcIndexReady() && !this.#gcIndexMigrating()) return;
     this.#writeIndexRow({
       id: manifest.id,
       parent: manifest.parent,
@@ -1417,7 +1521,6 @@ export class VaultLock extends DurableObject<Env> {
         // A reroot during migration retires the cursor along with the old chain.
         if (this.#gcIndexMigrating()) this.#finishGcIndex();
       }
-      this.#registerId(manifest.id);
       this.#setMeta("head", manifest.id);
     });
     // Mirror for disaster recovery / S3-tool reads. If this throws, the commit is
