@@ -175,6 +175,8 @@ export type ContinuityReason =
    * replaced the vault's history wholesale.
    */
   | "replaced"
+  /** The server no longer has a head at all. */
+  | "empty"
   /** An ancestor is no longer stored. Ordinary once a device is past the retention window. */
   | "truncated"
   /** The chain was longer than this check walks. Says nothing either way. */
@@ -3861,7 +3863,7 @@ function toRemote<T>(source: Record<string, T>, aliases: Aliases): Record<string
 }
 
 function emptyChain(lastHead: string, alreadyApplied: number): ContinuitySummary {
-  return { head: null, lastHead, walked: 0, reason: "truncated", alreadyApplied };
+  return { head: null, lastHead, walked: 0, reason: "empty", alreadyApplied };
 }
 
 /** An unstarted addition must never become a deletion. For an interrupted

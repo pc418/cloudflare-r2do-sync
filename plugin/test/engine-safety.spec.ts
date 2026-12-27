@@ -354,7 +354,9 @@ describe("absorption", () => {
     await paired();
     const previous = server.head;
     server.head = null;
-    expect((await device().preview()).continuity).toMatchObject({ head: null, lastHead: previous, walked: 0 });
+    expect((await device().preview()).continuity).toMatchObject({
+      head: null, lastHead: previous, walked: 0, reason: "empty",
+    });
     expect((await device().sync()).status).toBe("needs-continuity");
     disk.set("extra.md", "edit");
     expect((await device().sync()).status).toBe("needs-continuity");

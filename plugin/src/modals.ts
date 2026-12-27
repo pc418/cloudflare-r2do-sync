@@ -212,6 +212,10 @@ export function continuityBody(summary: ContinuitySummary): string[] {
       "The remote's history now starts from a snapshot that has no parent, and this device's " +
       "own snapshot is not anywhere in it. That is exactly what \"Rebuild remote history\" on " +
       "another device does — and also what a remote whose history was replaced looks like.",
+    empty:
+      "The server has no snapshot at all, but this device has synced with this vault before. " +
+      "That happens when the server's storage was reset or lost, and also when the address " +
+      "now leads to a different, new vault.",
     truncated:
       "The remote's history stops before this device's own snapshot. That is ordinary once a " +
       "device has been away longer than the server keeps history — and also what a remote " +
@@ -229,8 +233,11 @@ export function continuityBody(summary: ContinuitySummary): string[] {
   return [
     what[summary.reason],
     `Remote head: ${shortSnapshot(summary.head)}. Last synced from this device: ${shortSnapshot(summary.lastHead)}.`,
-    "Continuing merges the remote in the ordinary way: nothing is deleted here without the " +
-      "usual large-change question, and anything that cannot be merged keeps both versions.",
+    summary.reason === "empty"
+      ? "Continuing keeps every file on this device. If this device uploads, it fills the " +
+        "empty vault again with what it has."
+      : "Continuing merges the remote in the ordinary way: nothing is deleted here without the " +
+        "usual large-change question, and anything that cannot be merged keeps both versions.",
     // Never "stopping changes nothing": a pass that applied a verified snapshot and then lost
     // the head race has already written files, and saying otherwise would be a false promise
     // about the very thing the user is being asked to judge.
@@ -240,7 +247,9 @@ export function continuityBody(summary: ContinuitySummary): string[] {
         `whose history it did confirm. The question comes back on the next sync.`
       : "Stopping leaves both sides exactly as they are, and the question comes back on the " +
         "next sync.",
-    "If you did not expect this, check Browse snapshot history before continuing.",
+    summary.reason === "empty"
+      ? "If you did not expect this, check the server address before continuing."
+      : "If you did not expect this, check Browse snapshot history before continuing.",
   ];
 }
 

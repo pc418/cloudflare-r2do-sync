@@ -813,6 +813,28 @@ describe("continuity gate", () => {
     );
   });
 
+  it("explains a missing head without suggesting a walk through missing history", async () => {
+    const { plugin, app } = configured({ syncSettings: false });
+    emptyVault(app);
+    okServer(null);
+    await plugin.onload();
+    const pass = plugin.syncNow();
+    await untilModal();
+    const modal = lastModal();
+    const text = modal.contentEl.log.paragraphs.join(" ");
+    modal.close();
+    await pass;
+
+    expect(text).toContain("The server has no snapshot at all");
+    expect(text).toContain("Remote head: (empty vault). Last synced from this device: 01head.");
+    expect(text).toContain("Continuing keeps every file on this device.");
+    expect(text).toContain("Stopping leaves both sides exactly as they are");
+    expect(text).toContain("check the server address before continuing.");
+    expect(text).not.toContain("Browse snapshot history");
+    expect(text).not.toContain("away longer than the server keeps history");
+    expect(lastSave(plugin).state).toMatchObject({ lastSyncedHead: "01HEAD" });
+  });
+
   it("names the ordinary cause of each reason instead of only the alarming one", () => {
     const summary = { head: "01NEW", lastHead: "01OURS", walked: 3, alreadyApplied: 0 } as const;
     const replaced = continuityBody({ ...summary, reason: "replaced" }).join(" ");
