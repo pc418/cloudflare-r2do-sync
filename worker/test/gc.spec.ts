@@ -391,6 +391,34 @@ describe("runGc", () => {
     expect(rebuilt.retainedManifests).toBe(2);
   });
 
+  it("does not trust a disconnected index row when resuming at a legacy break", async () => {
+    const h = await seedBlob("only the disconnected ancestor holds this");
+    const a = makeManifest({ files: { note: { h } } });
+    const missing = makeManifest({ parent: a.id, files: {} });
+    const cursor = makeManifest({ parent: missing.id, files: {} });
+    const head = makeManifest({ parent: cursor.id, files: {} });
+    const older = await env.VAULT.put(`manifests/${a.id}.json`, JSON.stringify(a));
+    if (older === null) throw new Error("failed to seed disconnected ancestor");
+    for (const m of [cursor, head]) await env.VAULT.put(`manifests/${m.id}.json`, JSON.stringify(m));
+    const lock = env.VAULT_LOCK.getByName("default");
+    await runInDurableObject(lock, (_instance, state) => {
+      state.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('head', ?)", head.id);
+    });
+    expect(await lock.advanceGcIndex({ maxManifests: 1 })).toMatchObject({ done: false, cursor: cursor.id });
+    // A surviving row beyond the break is not evidence that the head walk visited it.
+    await runInDurableObject(lock, (_instance, state) => {
+      state.storage.sql.exec(
+        "INSERT INTO manifest_index (id, parent, uploaded_at, etag) VALUES (?, NULL, ?, ?)",
+        a.id, older.uploaded.getTime(), older.etag
+      );
+    });
+
+    await expect.soft(runGc(env, { now: Date.now() + 2 * DAY })).rejects.toThrow(a.id);
+    expect.soft(await env.VAULT.head(`manifests/${a.id}.json`)).not.toBeNull();
+    expect.soft(await env.VAULT.head(`blobs/${h}`)).not.toBeNull();
+    expect((await lock.listHistory(10)).complete).toBe(false);
+  });
+
   it.each([false, true])("refuses a legacy broken ordinary link beside a harmless extra (already indexed: %s)", async (ready) => {
     const h = await seedBlob("only older history names me");
     const a = makeManifest({ files: { note: { h } } });

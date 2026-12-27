@@ -983,6 +983,25 @@ export class VaultLock extends DurableObject<Env> {
     return null;
   }
 
+  /** Only the path from the current head to the exact break can anchor legacy
+   * extras. A resumed migration can have unrelated rows left in the index. */
+  #chainToLegacyBreak(child: string, parent: string): Set<string> {
+    const chain = new Set<string>();
+    let id = this.#storedHead();
+    while (id !== null) {
+      if (chain.has(id)) throw new Error(`manifest index cycles at ${id}`);
+      const row = this.#chainRow(id);
+      if (row === undefined) throw new Error(`missing index row ${id} before legacy break at ${child}`);
+      chain.add(id);
+      if (id === child) {
+        if (row.splice_parent === null && row.parent === parent) return chain;
+        break;
+      }
+      id = previous(row, null);
+    }
+    throw new Error(`legacy break at ${child} naming ${parent} is not on the head chain`);
+  }
+
   async #advanceGcIndex(maxManifests: number): Promise<GcIndexProgress> {
     const start = await this.#startOrResumeGcIndex();
     if (start === null) return { done: true, indexed: 0, cursor: null };
@@ -1013,9 +1032,7 @@ export class VaultLock extends DurableObject<Env> {
           );
         }
         if (parentId !== null) {
-          // A fresh migration has only indexed descendants of the authoritative head.
-          const rows = this.ctx.storage.sql.exec<{ id: string }>("SELECT id FROM manifest_index");
-          const chain = new Set(rows.toArray().map((r) => r.id));
+          const chain = this.#chainToLegacyBreak(older.id, parentId);
           const pending = await this.#adoptLegacyTail(older.id, parentId, chain, maxManifests);
           if (pending !== null) return { done: false, indexed, cursor: pending };
         }
