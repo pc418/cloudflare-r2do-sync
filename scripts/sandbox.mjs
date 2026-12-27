@@ -73,7 +73,9 @@ function target(suffix) {
   const record = loadEnvFile(VAULT_DIR, path.basename(envFileFor(suffix)));
   const script = nameFor(base.scriptName, suffix);
   const bucket = nameFor(base.bucket, suffix);
-  return { base, accountId: account.id, run, record, script, bucket };
+  const identity = `${account.id}:${script}:${bucket}`;
+  const bucketOnly = !record.R2DO_SANDBOX_OWNER && record.R2DO_SANDBOX_BUCKET_ONLY === identity;
+  return { base, accountId: account.id, run, record, script, bucket, identity, bucketOnly };
 }
 
 /**
@@ -109,22 +111,29 @@ function sandboxConfig(base, suffix) {
 }
 
 async function deploy(suffix) {
-  const { base, accountId, run, record, script, bucket } = target(suffix);
+  const { base, accountId, run, record, script, bucket, identity, bucketOnly } = target(suffix);
   console.log(`sandbox account ${accountId.slice(0, 8)}…, Worker "${script}"`);
   const known = Object.keys(record).length > 0;
-  if (known) checkSandbox(record, accountId, script, bucket);
-  else requireAbsentWorker(run, script);
+  const needsWorker = !known || bucketOnly;
+  if (needsWorker) requireAbsentWorker(run, script);
+  else checkSandbox(record, accountId, script, bucket);
+  mkdirSync(VAULT_DIR, { recursive: true, mode: 0o700 });
   const created = run(["r2", "bucket", "create", bucket], { check: false });
   const exists = /already exists|\[code: 10004\]/i.test(created.out);
   if (exists ? !known : created.status !== 0) throw new Error(`cannot provision sandbox bucket ${bucket}`);
-  const out = withConfig(`.sandbox-${suffix || "default"}.jsonc`, sandboxConfig(base, suffix), (file) =>
-    run(["deploy", "-c", file]).out
+  // Creation authorizes reuse of the bucket, never replacement of a Worker.
+  if (!known) writeSecretFile(envFileFor(suffix), `R2DO_SANDBOX_BUCKET_ONLY=${identity}\n`);
+  const deployed = withConfig(`.sandbox-${suffix || "default"}.jsonc`, sandboxConfig(base, suffix), (file) =>
+    run(["deploy", "-c", file], { check: false })
   );
-  // If routing or token minting fails, teardown must still know what we own.
-  mkdirSync(VAULT_DIR, { recursive: true, mode: 0o700 });
-  const owner = `R2DO_SANDBOX_OWNER=${accountId}:${script}:${bucket}`;
-  if (!known) writeSecretFile(envFileFor(suffix), `${owner}\n`);
-  const url = deployedUrl(out, script);
+  // Wrangler reports the accepted upload before configuring triggers, which
+  // can still fail. An ambiguous failure leaves only the bucket claim.
+  const owner = `R2DO_SANDBOX_OWNER=${identity}`;
+  const uploaded = /^Uploaded ([a-z0-9-]+) \(\d+\.\d{2} sec\)$/m.exec(deployed.stdout)?.[1] === script;
+  if (needsWorker && uploaded) writeSecretFile(envFileFor(suffix), `${owner}\n`);
+  if (deployed.status !== 0) throw new Error(`wrangler deploy failed: ${deployed.out}`);
+  const url = deployedUrl(deployed.out, script);
+  if (needsWorker && !uploaded) writeSecretFile(envFileFor(suffix), `${owner}\n`);
   console.log(`deployed ${url}`);
 
   // A fresh admin credential every time. The sandbox is disposable; carrying one over would
@@ -218,7 +227,15 @@ async function purgeBucket(base, suffix, run) {
 }
 
 async function destroy(suffix) {
-  const { base, accountId, run, record, script, bucket } = target(suffix);
+  const { base, accountId, run, record, script, bucket, bucketOnly } = target(suffix);
+  if (bucketOnly) {
+    // Do not purge objects or remove an unconfirmed script. R2 itself
+    // refuses deletion if anything has been written to the bucket.
+    requireAbsentWorker(run, script);
+    run(["r2", "bucket", "delete", bucket]);
+    console.log(`deleted empty sandbox bucket ${bucket}`);
+    return;
+  }
   checkSandbox(record, accountId, script, bucket);
   console.log(`tearing down "${script}"`);
 
