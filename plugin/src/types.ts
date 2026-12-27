@@ -254,6 +254,9 @@ export interface SyncState {
   files: Record<string, FileEntry>;
   /** Snapshot entries never reconciled with this disk. Missing on legacy states. */
   remoteOnly?: string[];
+  /** Plugin conversions awaiting publication. The hash is the original snapshot's,
+   * not necessarily the bytes renamed on disk. Never part of a manifest. */
+  markdownRenames?: { path: string; from: string; to: string; hash: string }[];
   /** Write-ahead evidence until the complete pull can replace the base. */
   pendingPull?: PullIntent[];
   /** Binds the compact completion log to this exact ordered plan. */

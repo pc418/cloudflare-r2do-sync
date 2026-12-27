@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import LogSyncPlugin, { type Settings } from "../src/main";
 import { LARGE_MARKDOWN_BYTES } from "../src/large-markdown";
+import { generateMasterKey, generateVaultSalt, VaultCrypto } from "../src/crypto";
 import { sha256Hex } from "../src/hash";
 import { LifecycleApp, Modal, Notice, TFile, TFolder, requestUrlMock } from "./obsidian-fake";
 
@@ -876,5 +877,158 @@ describe("the button's report", () => {
     await plugin.renameLargeMarkdownNow();
     expect(vault.renames).toHaveLength(1);
     expect(Notice.shown.some((n) => n.startsWith("R2DO Sync: renamed"))).toBe(false);
+  });
+});
+
+describe("a pending Markdown replacement", () => {
+  async function converted(limit: "size" | "scope" = "size") {
+    const big = bytesOf(OVER, "published");
+    const device = await syncedDevice({ "big.md": big }, { largeMarkdownAsText: false });
+    const { plugin, vault, server } = device;
+    server.blobs.set(await sha256Hex(big), big);
+    await plugin.onload();
+    await plugin.renameLargeMarkdownNow();
+    expect(vault.files.has("big.txt")).toBe(true);
+    if (limit === "size") plugin.settings.maxBlobMB = 1;
+    else plugin.settings.excludes = "big.txt";
+    await plugin.saveSettings();
+    return device;
+  }
+
+  it.each(["size", "scope"] as const)("carries the original through %s limits, rebuild and restart", async limit => {
+    const { plugin, vault, server, state } = await converted(limit);
+    vault.files.set("other.md", bytesOf(8, "other"));
+    await plugin.syncNow();
+    const carried = server.commits[0];
+    expect(carried.files["big.md"]).toEqual(state.files["big.md"]);
+    expect(JSON.stringify(carried)).not.toContain("markdownRenames");
+    expect(JSON.stringify(carried)).not.toContain("big.txt");
+    expect(Object.keys(carried.files).sort()).toEqual(["big.md", "other.md"]);
+    if (limit === "size") expect(Notice.shown.join()).toContain("big.txt (exceeds");
+    plugin.onunload();
+    const next = makePlugin(null);
+    (next.plugin as unknown as { persisted: unknown }).persisted = JSON.parse(JSON.stringify(lastSave(plugin)));
+    const disk = memoryVault(next.app, Object.fromEntries(vault.files));
+    await next.plugin.onload();
+    await next.plugin.syncNow();
+    expect(disk.files.has("big.md")).toBe(false);
+    expect(server.commits).toHaveLength(1);
+    next.plugin.settings.excludes = "";
+    next.plugin.settings.maxBlobMB = 4;
+    await next.plugin.saveSettings();
+    await next.plugin.syncNow();
+    expect(server.commits).toHaveLength(2);
+    expect(Object.keys(server.commits[1].files).sort()).toEqual(["big.txt", "other.md"]);
+    expect(server.commits[1].files["big.txt"].h).toBe(state.files["big.md"].h);
+    expect(disk.files.has("big.md")).toBe(false);
+    expect(lastSave(next.plugin).state).not.toHaveProperty("markdownRenames");
+  });
+
+  it("ends the relation when a user reverses the rename, even if the target name is reused", async () => {
+    const { plugin, server } = await converted("scope");
+    await plugin.syncNow();
+    expect(server.commits).toEqual([]);
+    const file = plugin.app.vault.getAbstractFileByPath("big.txt")!;
+    await plugin.app.vault.rename(file, "big.md");
+    await plugin.syncNow();
+    expect(server.commits).toEqual([]);
+    await plugin.app.vault.rename(file, "big.txt");
+    await plugin.syncNow();
+    expect(server.commits.at(-1)?.files).toEqual({});
+  });
+
+  it("keeps a growing target on the journal without treating the carried source as a disk file", async () => {
+    const { plugin, app, vault, server } = await syncedDevice(
+      { "big.md": bytesOf(OVER, "published") }, { largeMarkdownAsText: false, maxBlobMB: 2 }
+    );
+    await plugin.onload();
+    layoutReady(app);
+    await plugin.renameLargeMarkdownNow();
+    edit(app, vault, "big.txt", bytesOf(2 * 1024 * 1024 + 1, "over"));
+    await plugin.syncNow();
+    expect(server.commits).toEqual([]);
+    edit(app, vault, "other.md", bytesOf(6, "other"));
+    await elapse(DEBOUNCE_MS * 2);
+    await until(() => !!lastSave(plugin).state?.files["other.md"]);
+    expect(Object.keys(server.commits[0].files).sort()).toEqual(["big.md", "other.md"]);
+    edit(app, vault, "big.txt", bytesOf(5, "fits"));
+    await elapse(DEBOUNCE_MS * 2);
+    await until(() => !!lastSave(plugin).state?.files["big.txt"]);
+    expect(Object.keys(server.commits[1].files).sort()).toEqual(["big.txt", "other.md"]);
+  });
+
+  it("accounts for the encryption tag when a converted file grows to the server limit", async () => {
+    const key = generateMasterKey();
+    const { plugin, state } = await syncedDevice({ "big.md": bytesOf(OVER, "published") }, {
+      largeMarkdownAsText: false, maxBlobMB: 100, encryptionMode: "encrypted",
+      masterKey: key, masterKeyBackedUp: true, vaultSalt: generateVaultSalt(),
+    });
+    Object.assign(state, { keyId: (await VaultCrypto.fromText(key)).keyId });
+    await plugin.onload();
+    await plugin.renameLargeMarkdownNow();
+    // An over-limit stat alone must suffice: don't allocate the 100 MiB body.
+    const adapter = plugin.app.vault.adapter;
+    const size = 100 * 1024 * 1024;
+    adapter.stat = async path => path === "big.txt" ? { type: "file", size, mtime: 2, ctime: 1 } : null;
+    const read = vi.fn(async () => new ArrayBuffer(0));
+    adapter.readBinary = read;
+    await plugin.previewSync();
+    expect(read).not.toHaveBeenCalledWith("big.txt");
+    const modal = Modal.shown.at(-1) as unknown as { preview: unknown };
+    expect(modal.preview).toMatchObject({ push: [], pull: [], skipped: [{ path: "big.txt" }] });
+  });
+
+  it("previews neither a deletion nor a download", async () => {
+    const { plugin } = await converted();
+    await plugin.previewSync();
+    const modal = Modal.shown.at(-1) as unknown as { preview: unknown };
+    expect(modal.preview).toMatchObject({ push: [], pull: [], skipped: [{ path: "big.txt" }] });
+  });
+
+  it.each(["forcePull", "forcePush"] as const)("carries the original during %s", async action => {
+    const { plugin, server, vault } = await converted("scope");
+    await plugin[action]();
+    const { opts } = Modal.shown.at(-1) as unknown as { opts: { body: string; onConfirm: () => Promise<void> } };
+    expect(opts.body).toContain(action === "forcePull" ? "0 file(s) from snapshot" : "1 path(s) this device does not sync");
+    await opts.onConfirm();
+    expect(server.commits).toEqual([]);
+    expect(vault.files.has("big.md")).toBe(false);
+    expect(vault.files.has("big.txt")).toBe(true);
+  });
+
+  it("keeps a newer remote original when the replacement becomes publishable", async () => {
+    const { plugin, server, vault } = await converted();
+    const newer = bytesOf(42, "edited elsewhere");
+    const changed = await entry(newer);
+    server.blobs.set(changed.h, newer);
+    server.head = "02NEXT";
+    server.manifests.set("02NEXT", { ...server.manifests.get("01HEAD")!, id: "02NEXT", parent: "01HEAD",
+      files: { "big.md": changed } });
+    await plugin.syncNow();
+    expect(vault.files.has("big.md")).toBe(false);
+    plugin.settings.maxBlobMB = 4;
+    await plugin.saveSettings();
+    await plugin.syncNow();
+    expect(server.commits.at(-1)?.files["big.md"]).toEqual(changed);
+    expect(server.commits.at(-1)?.files["big.txt"]).toBeDefined();
+  });
+
+  it("returns to a normal deletion when the user removes the replacement", async () => {
+    const { plugin, server, vault } = await converted();
+    await plugin.syncNow();
+    expect(server.commits).toEqual([]);
+    vault.files.delete("big.txt");
+    await plugin.syncNow();
+    expect(server.commits.at(-1)?.files).toEqual({});
+  });
+
+  it("does not infer a plugin conversion from a user rename", async () => {
+    const big = bytesOf(OVER, "published");
+    const { plugin, server, vault } = await syncedDevice({ "big.md": big }, { maxBlobMB: 1 });
+    await plugin.onload();
+    vault.files.delete("big.md");
+    vault.files.set("big.txt", big);
+    await plugin.syncNow();
+    expect(server.commits.at(-1)?.files).toEqual({});
   });
 });

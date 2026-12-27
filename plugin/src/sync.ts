@@ -663,7 +663,7 @@ interface SnapshotBuildOptions {
 
 type Aliases = Record<string, string>;
 type TrackedState = SyncState & { remoteOnly: string[] };
-type CaseBase = Pick<SyncState, "files" | "aliases" | "inventory">;
+type CaseBase = Pick<SyncState, "files" | "aliases" | "inventory" | "markdownRenames">;
 
 interface CasePaths {
   base: CaseBase;
@@ -974,7 +974,8 @@ export class SyncEngine {
   }
 
   /** Records exact event paths. Folder events request a full scan because they cover a subtree. */
-  markDirty(paths: readonly string[], opts: { fullScan?: boolean } = {}): void {
+  markDirty(paths: readonly string[], opts: { fullScan?: boolean; markdownRenames?: SyncState["markdownRenames"] } = {}): void {
+    if (this.#state && opts.markdownRenames) this.#state.markdownRenames = opts.markdownRenames;
     this.#revision++;
     for (const path of paths) {
       if (path !== "") this.#dirtyPaths.add(path);
@@ -1053,8 +1054,27 @@ export class SyncEngine {
   /** Released readers seed their disk journal directly from files. Keep
    * mismatched inventory in memory only, so rollback starts with a listing. */
   async #saveSnapshot(state: SyncState): Promise<void> {
+    // A carried original is still a tracked deletion, not a remote addition
+    // when the replacement becomes eligible. A different hash is a new edit.
+    const pending = state.markdownRenames ?? this.#state?.markdownRenames;
+    if (pending?.length) {
+      const tracked = new Set<string>();
+      const remoteOnly = new Set(state.remoteOnly);
+      const keep = pending.filter(({ path, from, to, hash }) => {
+        if (!state.files[path]) return false;
+        if (state.files[path].h === hash) tracked.add(path);
+        // Only the publication scan can discharge the rename. Pull checkpoints
+        // have no inventory and must carry the evidence into a retry or restart.
+        return !state.inventory || (!state.inventory[from] && !!state.inventory[to] &&
+          (!state.files[to] || remoteOnly.has(to)));
+      });
+      if (keep.length) state.markdownRenames = keep;
+      else delete state.markdownRenames;
+      if (state.remoteOnly) state.remoteOnly = state.remoteOnly.filter(path => !tracked.has(path));
+    }
     this.#state = state;
-    const mismatched = Object.keys(state.aliases ?? {}).length > 0 || (state.remoteOnly?.length ?? 0) > 0;
+    const mismatched = state.markdownRenames?.length ||
+      Object.keys(state.aliases ?? {}).length > 0 || (state.remoteOnly?.length ?? 0) > 0;
     await this.#store.save(mismatched ? { ...state, inventory: undefined } : state);
   }
 
@@ -1196,6 +1216,7 @@ export class SyncEngine {
         files: baseFiles,
         aliases: baseAliases,
         inventory: baseHead === originalHead ? state.inventory : undefined,
+        markdownRenames: state.markdownRenames,
       };
       let matched: Aliases | undefined;
       let remoteSkipped: SkippedFile[] = [];
@@ -1872,6 +1893,15 @@ export class SyncEngine {
     const aliases = pathMap<string>();
     const renames = pathMap<string>();
     const skippedPaths = untouchable(local.skipped);
+    // Apply the same protection to planning, publication, previews and forced
+    // directions. Inventory includes excluded names; files includes only bytes
+    // we could publish. Never spend the deletion on another device's edit.
+    for (const { path, from, to, hash } of base.markdownRenames ?? []) {
+      if (!local.inventory[from] && local.inventory[to] &&
+          (!local.files[to] || (remote[path] && remote[path].h !== hash))) {
+        skippedPaths.add(path);
+      }
+    }
     const onDisk = groupPaths(local.occupiedPaths);
     const inSnapshot = groupPaths(Object.keys(remote).sort());
     // Establish a new, case-only correspondence across an edit only with
@@ -2531,6 +2561,8 @@ export class SyncEngine {
   #scannedEntries(state: SyncState): Record<string, FileEntry> {
     const scanned = pathMap<FileEntry>();
     const remoteOnly = new Set(state.remoteOnly);
+    // These names are still tracked for merge, but aren't journal inputs on disk.
+    for (const pair of state.markdownRenames ?? []) remoteOnly.add(pair.path);
     for (const [path, entry] of Object.entries(state.files)) {
       if (!remoteOnly.has(path) && !this.#notScanned(path)) scanned[path] = entry;
     }
@@ -3472,6 +3504,7 @@ export class SyncEngine {
       base,
       target: {
         lastSyncedHead: manifest.id, files: remote, aliases: paths.aliases,
+        markdownRenames: base.markdownRenames,
         keyId: this.#crypto?.keyId ?? null,
         remoteOnly: Object.keys(remote).filter(path =>
           !Object.hasOwn(files, diskPath(path, paths.aliases))

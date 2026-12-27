@@ -1106,9 +1106,10 @@ export default class LogSyncPlugin extends Plugin {
     this.registerEvent(this.app.vault.on("create", onChange));
     this.registerEvent(this.app.vault.on("modify", onChange));
     this.registerEvent(
-      this.app.vault.on("delete", (file) =>
-        this.#scheduleChanged([file.path], file instanceof TFolder)
-      )
+      this.app.vault.on("delete", (file) => {
+        this.#forgetReplacement(file.path);
+        this.#scheduleChanged([file.path], file instanceof TFolder);
+      })
     );
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
@@ -1118,6 +1119,7 @@ export default class LogSyncPlugin extends Plugin {
           this.#ownRenames.delete(file.path);
           return;
         }
+        this.#forgetReplacement(oldPath);
         this.#scheduleChanged([oldPath, file.path], file instanceof TFolder);
         this.#noteLargeMarkdown(file);
       })
@@ -1751,6 +1753,13 @@ export default class LogSyncPlugin extends Plugin {
     return this.#state?.lastSyncedHead != null;
   }
 
+  /** Conversion and publication must agree, even if the file grows after the
+   * rename. The Worker caps the stored body at 100 MiB including the GCM tag. */
+  #publishableBytes(): number {
+    return Math.min(Math.round(this.settings.maxBlobMB * 1024 * 1024),
+      100 * 1024 * 1024 - (this.encryptionEnabled ? 16 : 0));
+  }
+
   /** Rebuilds the engine/scheduler after a settings change. */
   async rebuild(): Promise<void> {
     const current = this.#currentCredentials();
@@ -1877,7 +1886,7 @@ export default class LogSyncPlugin extends Plugin {
       // Not the literal `.obsidian`: a vault that renamed its config folder keeps this
       // plugin's `data.json` — access token and master key — somewhere else entirely.
       configDir: configDirOf(this.app),
-      maxBlobBytes: Math.round(this.settings.maxBlobMB * 1024 * 1024),
+      maxBlobBytes: this.#publishableBytes(),
       crypto,
       protectPercent: this.settings.protectPercent,
       conflictMode: this.settings.conflictMode,
@@ -2398,13 +2407,11 @@ export default class LogSyncPlugin extends Plugin {
     stop: () => string | null
   ): Promise<RenameOutcome> {
     const identity = this.#identity;
-    return await renameLargeMarkdown(
+    const outcome = await renameLargeMarkdown(
       paths,
       obsidianRenameFs(this.app, this.#ownRenames),
       {
-        // The Worker caps the stored body at 100 MiB, including the GCM tag.
-        maxBlobBytes: Math.min(Math.round(this.settings.maxBlobMB * 1024 * 1024),
-          100 * 1024 * 1024 - (this.encryptionEnabled ? 16 : 0)),
+        maxBlobBytes: this.#publishableBytes(),
         pullOnly: this.settings.syncMode === "pull-only",
         rules: {
           excludes: parseGlobs(this.settings.excludes),
@@ -2422,13 +2429,36 @@ export default class LogSyncPlugin extends Plugin {
         },
       }
     );
+    // An earlier event may already have recorded the owed pass before this
+    // batch. Save the pairs as well, without rewriting all state per file.
+    if (identity === this.#identity && outcome.renamed.length && this.#state?.markdownRenames?.length) {
+      this.#rememberWork();
+    }
+    return outcome;
+  }
+
+  /** A later file at the same destination is not our conversion. */
+  #forgetReplacement(path: string): void {
+    const state = this.#state;
+    if (!state?.markdownRenames) return;
+    const keep = state.markdownRenames.filter(pair => pair.to !== path && !pair.to.startsWith(path + "/"));
+    if (keep.length === state.markdownRenames.length) return;
+    state.markdownRenames = keep;
+    this.#engine?.markDirty([], { fullScan: true, markdownRenames: keep });
+    this.#rememberWork();
   }
 
   /** Journals one of our renames, and asks for a pass through the ordinary event gates. */
   #journalRename(from: string, to: string, schedule: boolean): void {
-    const engine = this.#engine;
+    const state = this.#state;
+    const path = Object.entries(state?.aliases ?? {}).find(([, disk]) => disk === from)?.[0] ?? from;
+    const original = state?.files[path];
+    if (state && original) {
+      const pending = (state.markdownRenames ?? []).filter(pair => pair.path !== path);
+      state.markdownRenames = [...pending, { path, from, to, hash: original.h }];
+    }
     this.#journalVersion++;
-    if (engine !== null) engine.markDirty([from, to]);
+    this.#engine?.markDirty([from, to], { markdownRenames: state?.markdownRenames });
     if (schedule) this.#scheduleChanged([from, to], false);
     else this.#oweAudit();
   }
@@ -3388,7 +3418,7 @@ export default class LogSyncPlugin extends Plugin {
             Object.keys(files).every(path => Object.hasOwn(state.files, path) &&
               state.files[path].h === files[path].h && state.files[path].size === files[path].size)) {
           this.#state = { lastSyncedHead: head, files, keyId, aliases: state.aliases,
-            remoteOnly: state.remoteOnly, lines: state.lines };
+            remoteOnly: state.remoteOnly, lines: state.lines, markdownRenames: state.markdownRenames };
         }
       }
       return outcome;
