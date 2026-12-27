@@ -1858,8 +1858,19 @@ export class SyncEngine {
     const before = remote === tracked ? inSnapshot : groupPaths(Object.keys(tracked));
     for (const [fold, group] of inSnapshot) {
       const diskGroup = onDisk.get(fold);
-      if (group.length !== 1 || diskGroup?.length !== 1) continue;
+      if (group.length !== 1) continue;
       const path = group[0];
+      const paired = base.aliases?.[path];
+      // A verified disk spelling can leave scope independently of its remote
+      // spelling. Keep the pair dormant so the next scan also carries the
+      // remote, without treating an unrelated case collision as a match.
+      if (paired && this.#notScanned(paired) && !this.#notScanned(path) &&
+        (!diskGroup || (diskGroup.length === 1 && diskGroup[0] === paired))) {
+        aliases[path] = paired;
+        skippedPaths.add(path);
+        continue;
+      }
+      if (diskGroup?.length !== 1) continue;
       const disk = diskGroup[0];
       // A skipped file is not a deletion. Even after dropping a pair, a unique
       // skipped destination must protect the parent on subsequent scans too.

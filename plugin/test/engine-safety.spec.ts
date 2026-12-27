@@ -457,3 +457,29 @@ describe("legacy tracking evidence", () => {
     }
   );
 });
+
+it("carries a pair when only its disk spelling is excluded, including across reload", async () => {
+  peer.set("Images/a.bin", "remote");
+  disk.set("images/a.bin", "remote");
+  await other.sync();
+  await device().sync();
+  const limited = { excludes: ["images/**"] };
+  disk.set("images/a.bin", "private");
+  const engine = device(limited);
+  const preview = await engine.preview();
+  const summary = await engine.forcePushSummary();
+  const before = head()["Images/a.bin"];
+  await engine.sync();
+  expect(head()["Images/a.bin"]).toEqual(before);
+  expect(preview.push).toEqual([]);
+  expect(summary.drop).toEqual([]);
+  peer.set("Images/a.bin", "new");
+  await other.sync();
+  const updated = head()["Images/a.bin"];
+  disk.set("edit", "publish");
+  const result = await device(limited).sync();
+  expect(result.conflicts).toEqual([]);
+  expect(head()["Images/a.bin"]).toEqual(updated);
+  expect(disk.text("images/a.bin")).toBe("private");
+  expect(head()["images/a.bin"]).toBeUndefined();
+});
