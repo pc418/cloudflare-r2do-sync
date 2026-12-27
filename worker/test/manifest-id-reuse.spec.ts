@@ -153,6 +153,29 @@ describe("manifest id reuse", () => {
 });
 
 describe("gc chain walking", () => {
+  it("does not derive a child delta or acknowledge a retry from a rewritten head", async () => {
+    const h = await putBlob(token, "not inherited");
+    const parent = makeManifest({ files: {} });
+    await commitOk(parent, null);
+    const rewritten = makeManifest({ id: parent.id, files: { note: { h } } });
+    await env.VAULT.put(`manifests/${parent.id}.json`, JSON.stringify(rewritten));
+    const child = makeManifest({ parent: parent.id, files: rewritten.files });
+    expect((await commit(token, rewritten, null)).status).toBe(500);
+    expect((await commit(token, child, parent.id)).status).toBe(500);
+    expect(await head()).toBe(parent.id);
+    expect(await storedManifest(child.id)).toBeNull();
+  });
+
+  it("checks a pre-index parent's identity even without an ETag", async () => {
+    const id = ulid();
+    await env.VAULT.put(`manifests/${id}.json`, JSON.stringify(makeManifest({ files: {} })));
+    await runInDurableObject(env.VAULT_LOCK.getByName("default"), (_instance, state) => {
+      state.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('head', ?)", id);
+    });
+    expect((await commit(token, makeManifest({ parent: id, files: {} }), id)).status).toBe(500);
+    expect(await head()).toBe(id);
+  });
+
   it("fails closed when a retained manifest is rewritten in R2 behind the index", async () => {
     const h = await putBlob(token, "cycle content");
     const m1 = makeManifest({ files: { "a.md": { h } } });

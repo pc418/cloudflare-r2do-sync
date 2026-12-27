@@ -612,6 +612,7 @@ export class VaultLock extends DurableObject<Env> {
     const cursor = this.#meta("gc_index_cursor");
     if (cursor !== null && cursor !== "") {
       const resumed = await this.#readChainLink(cursor);
+      if (resumed !== null) this.#checkIndexedManifest(cursor, resumed.etag);
       // The cursor names a manifest already recorded as retained, and GC will not delete
       // while the index is incomplete, so its disappearance is corruption rather than a race.
       if (resumed === null) throw new Error(`gc index cursor ${cursor} vanished from R2`);
@@ -1371,6 +1372,7 @@ export class VaultLock extends DurableObject<Env> {
           message: `stored head manifest ${head} is missing; refusing to overwrite it`,
         };
       }
+      this.#checkIndexedManifest(head, stored.etag);
       if (canonicalJson(await stored.json()) !== canonicalJson(manifest)) {
         return {
           ok: false,
@@ -1397,17 +1399,33 @@ export class VaultLock extends DurableObject<Env> {
     return await this.#commitVerified(manifest);
   }
 
+  /** An indexed parent is evidence for both the existence shortcut and the reference
+   *  delta. A missing row in an active index is not a pre-index vault. */
+  #checkIndexedManifest(id: string, etag: string): boolean {
+    const row = this.#indexRow(id);
+    if (row === undefined) {
+      if (this.#gcIndexReady() || this.#gcIndexMigrating()) {
+        throw new Error(`manifest ${id} is missing from the GC index`);
+      }
+      return false;
+    }
+    if (row.etag !== etag) throw new Error(`manifest ${id} changed in R2 after it was indexed`);
+    return true;
+  }
+
   /** The critical section: blob liveness through head advancement. GC is excluded. */
   async #commitVerified(manifest: Manifest): Promise<CommitResult> {
-    // Verify only blobs that are new relative to the parent snapshot.
     let parentHashes = new Set<string>();
     if (manifest.parent !== null) {
       const obj = await this.env.VAULT.get(`manifests/${manifest.parent}.json`);
       if (obj === null) {
         return { ok: false, code: "invalid_manifest", message: `parent manifest ${manifest.parent} not found` };
       }
+      const indexed = this.#checkIndexedManifest(manifest.parent, obj.etag);
       const parent: Manifest = await obj.json();
-      parentHashes = new Set(manifestHashes(parent));
+      if (parent.id !== manifest.parent) throw new Error(`stored parent does not identify itself as ${manifest.parent}`);
+      // Without a trusted ETag, verify every blob. No delta is recorded until backfill starts.
+      if (indexed) parentHashes = new Set(manifestHashes(parent));
     }
     // Normally a handful, so this normally heads them individually — but a first sync and a
     // reroot both parent onto nothing and verify the whole snapshot, which is the shape that
