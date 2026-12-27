@@ -21,6 +21,7 @@ import {
 } from "./lines";
 import {
   alwaysSkip,
+  ancestorDirs,
   DEFAULT_CONFIG_DIR,
   isConfigPath,
   makeExcluder,
@@ -1060,8 +1061,8 @@ export class SyncEngine {
    * mismatched inventory in memory only, so rollback starts with a listing. */
   async #saveSnapshot(state: SyncState): Promise<void> {
     this.#state = state;
-    const paired = Object.keys(state.aliases ?? {}).length > 0;
-    await this.#store.save(paired ? { ...state, inventory: undefined } : state);
+    const mismatched = Object.keys(state.aliases ?? {}).length > 0 || state.remoteOnly?.length;
+    await this.#store.save(mismatched ? { ...state, inventory: undefined } : state);
   }
 
   async #sync(
@@ -1109,7 +1110,9 @@ export class SyncEngine {
       !forceKeepLocal &&
       !requestedScan.fullScan &&
       requestedScan.dirtyPaths.length > 0 &&
-      state.inventory !== undefined &&
+      state.inventory !== undefined && state.remoteOnly !== undefined &&
+      !state.remoteOnly.some(path => !this.#notScanned(path)) &&
+      Object.keys(state.files).every(path => !this.#notScanned(path)) &&
       !ambiguousJournal(requestedScan.dirtyPaths, state.inventory) &&
       // A rebuilt engine can inherit inventory from a wider scan policy.
       // Do not seed its disk map with a spelling it can no longer pair.
@@ -1181,7 +1184,10 @@ export class SyncEngine {
         conflictDetails: [],
       };
 
-      if (serverHead !== null && serverHead !== baseHead) {
+      const pushOnly = this.#mode === "push-only" && !forceKeepLocal;
+      const reconcile = this.#state ?? state;
+      if (serverHead !== null && (serverHead !== baseHead ||
+        (!forceKeepLocal && this.#needsPlan(reconcile, serverHead)))) {
         // A pass that touches the remote is a full audit from here on, and that has to include
         // the snapshot the plan is built from — not just the one that gets published. An
         // event journal describes edits, not the whole vault, so its `skipped` list covers
@@ -1203,7 +1209,7 @@ export class SyncEngine {
         // like. The difference is whether the snapshot this device already absorbed is an
         // ancestor of the one being offered. Forced pushes and reroots skip the check: they
         // were previewed against a named head and deliberately do not merge what they find.
-        if (baseHead !== null && !forceKeepLocal && reroot === null && previewedHead === undefined) {
+        if (baseHead !== null && serverHead !== baseHead && !forceKeepLocal) {
           const gap = await this.#verifyDescent(remote, baseHead, outcome.pulled);
           if (gap !== null) {
             const decision = this.#decideContinuity
@@ -1212,7 +1218,6 @@ export class SyncEngine {
             if (decision !== "continue") {
               // Not a halt, for the same reason the mass-change guard is not one: the question
               // should re-raise itself on the next pass rather than wait for an explicit reset.
-              await this.#persistAbsorbed(originalHead, baseHead, previous, diskLines, keyId, outcome);
               this.status = { phase: "idle" };
               return this.#result({ status: "needs-continuity", continuity: gap, ...outcome });
             }
@@ -1222,7 +1227,8 @@ export class SyncEngine {
         if (checkpoint) await checkpoint("scan");
         const local = await buildSnapshot();
         remoteSkipped = local.skipped;
-        const paths = this.#casePaths(remoteFiles, local, previous);
+        const mergeBase = trackedFiles(reconcile, local);
+        const paths = this.#casePaths(remoteFiles, local, { ...previous, files: mergeBase });
         matched = paths.aliases;
         const ours = toRemote(local.files, paths.planAliases);
         const collisionResolution = this.#resolveRemoteCaseCollisions(
@@ -1234,9 +1240,9 @@ export class SyncEngine {
           // carried unscanned paths — nothing else. Planning it would only produce actions
           // the operator has explicitly overruled, and the guard would ask a question they
           // have already answered.
-        } else if (this.#mode === "push-only") {
+        } else if (pushOnly) {
           const planned = this.#planPushOnly(
-            baseFiles,
+            mergeBase,
             ours,
             collisionResolution.files,
             remote.device,
@@ -1257,7 +1263,7 @@ export class SyncEngine {
           );
         } else {
           const plan = this.#planRemote(
-            baseFiles,
+            mergeBase,
             ours,
             collisionResolution.files,
             paths.skippedPaths,
@@ -1274,7 +1280,6 @@ export class SyncEngine {
               // Deliberately not a halt: halts are sticky and need an explicit reset, but a
               // pending decision should re-raise itself on the next pass so the user can
               // answer it whenever they next sync.
-              await this.#persistAbsorbed(originalHead, baseHead, previous, diskLines, keyId, outcome);
               this.status = { phase: "idle" };
               return this.#result({
                 status: "needs-decision",
@@ -1326,6 +1331,15 @@ export class SyncEngine {
         for (const [path, prior] of Object.entries(paths.renames)) {
           if (prior !== path) baseAliases[path] = prior;
         }
+        if (!forceKeepLocal && !pushOnly) {
+          const remoteOnly = Object.keys(baseFiles).filter(path =>
+            this.#notScanned(path) || paths.skippedPaths.has(path)
+          );
+          await this.#saveSnapshot({
+            lastSyncedHead: baseHead, files: baseFiles, aliases: baseAliases, remoteOnly, keyId,
+            lines: carryLineCounts(baseFiles, toRemote(applyLineDeltas(diskLines, outcome.pulledChanges), baseAliases), {}),
+          });
+        }
       }
 
       if (this.#passMode === "pull-only") {
@@ -1334,10 +1348,8 @@ export class SyncEngine {
           // under the spelling of a directory already present on this disk.
           if (outcome.pulledChanges.some((c) => c.action === "add" && c.path.includes("/"))) {
             Object.assign(baseAliases, this.#casePaths(baseFiles, await buildSnapshot(), previous).aliases);
+            await this.#saveSnapshot({ ...this.#state!, aliases: baseAliases });
           }
-          await this.#persistAbsorbed(
-            originalHead, baseHead, { files: baseFiles, aliases: baseAliases }, diskLines, keyId, outcome
-          );
           this.status = { phase: "idle", lastSyncAt: this.#now() };
           return this.#result({
             status: "pulled",
@@ -1359,7 +1371,7 @@ export class SyncEngine {
       // Older caches could record local mtimes and line counts on a content match.
       // Refresh once if reusing that snapshot or carrying its unscanned entries.
       if (
-        state.aliases === undefined && serverHead !== null && serverHead === originalHead &&
+        remoteFiles === null && state.aliases === undefined && serverHead !== null && serverHead === originalHead &&
         Object.keys(baseFiles).length > 0 &&
         (Object.keys(carried).length > 0 || sameFiles(files, baseFiles))
       ) {
@@ -1374,12 +1386,16 @@ export class SyncEngine {
       // Keep pairs first seen after the writes across a rescan or lost CAS too.
       Object.assign(baseAliases, aliases);
       const freshLines = toRemote(local.lines, aliases);
+      const published = toRemote(files, aliases);
       const finalFiles = mergePathMaps(
         carried,
-        toRemote(files, aliases),
+        published,
         parked,
         pushOnlyConflictFiles
       );
+
+      const remoteOnly = Object.keys(finalFiles).filter(path => !Object.hasOwn(published, path));
+      assertMaterialisable(finalFiles);
 
       // Compare with the real parent, never the collision-safe working map. Even on a
       // content match its metadata (e.g. mtime) can differ from the local scan's.
@@ -1387,6 +1403,7 @@ export class SyncEngine {
         await this.#saveSnapshot({
           lastSyncedHead: baseHead,
           files: baseFiles,
+          remoteOnly,
           aliases,
           keyId,
           lines: carryLineCounts(baseFiles, baseLines, freshLines),
@@ -1394,7 +1411,7 @@ export class SyncEngine {
         });
         this.status = { phase: "idle", lastSyncAt: this.#now() };
         return this.#result({
-          ...(baseHead === originalHead
+          ...(baseHead === originalHead && outcome.pulled === 0
             ? { status: "unchanged" as const }
             : { status: "pulled" as const, head: baseHead! }),
           skipped,
@@ -1475,6 +1492,7 @@ export class SyncEngine {
       await this.#saveSnapshot({
         lastSyncedHead: head,
         files: finalFiles,
+        remoteOnly,
         aliases,
         keyId,
         lines: carryLineCounts(finalFiles, baseLines, freshLines),
@@ -1567,6 +1585,7 @@ export class SyncEngine {
     const targetFiles = pathMap<FileEntry>();
     for (const { path, entry } of transformed) targetFiles[path] = entry;
 
+    assertMaterialisable(targetFiles);
     const hashes = [...new Set(Object.values(targetFiles).map(blobKey))];
     const missing = await this.#api.checkBlobs(hashes);
     const targetPathByBlob = indexByBlob(targetFiles);
@@ -1617,6 +1636,7 @@ export class SyncEngine {
     this.#state = {
       lastSyncedHead: head,
       files: targetFiles,
+      remoteOnly: paths.filter(path => !Object.hasOwn(local.files, diskPath(path, aliases))),
       aliases,
       keyId: targetKeyId,
       lines: carryLineCounts(targetFiles, this.#state?.lines, {}),
@@ -2013,8 +2033,7 @@ export class SyncEngine {
       const local = ours[path];
       const remote = theirs[path];
 
-      // A path first created remotely is not evidence of a local deletion. Preserve it as
-      // canonical; after this head is recorded a later local deletion can propagate.
+      // Absence can propagate only after this path was actually tracked here.
       if (before === undefined && local === undefined && remote !== undefined) {
         files[path] = remote;
         continue;
@@ -2120,7 +2139,7 @@ export class SyncEngine {
     let remoteFiles: Record<string, FileEntry> | null = null;
     let remoteDevice: string | null = null;
     let continuity: ContinuitySummary | undefined;
-    if (serverHead !== null && serverHead !== state.lastSyncedHead) {
+    if (serverHead !== null && this.#needsPlan(state, serverHead)) {
       const remote = await this.#api.getManifest(serverHead);
       const mismatch = this.#modeError(remote, serverHead);
       if (mismatch !== null) {
@@ -2132,7 +2151,7 @@ export class SyncEngine {
       // Preview is read-only, so this reports rather than asks — but it must report, or the
       // window a cautious user opens *before* syncing is the one place that stays quiet.
       // Nothing has been applied by definition here, hence the zero.
-      if (state.lastSyncedHead !== null) {
+      if (state.lastSyncedHead !== null && serverHead !== state.lastSyncedHead) {
         continuity = (await this.#verifyDescent(remote, state.lastSyncedHead, 0)) ?? undefined;
       }
       remoteDevice = remote.device;
@@ -2141,7 +2160,8 @@ export class SyncEngine {
     const keyMigrationPending = keyChanged && remoteFiles === null;
     const local = await this.#buildSnapshot();
     const parent = remoteFiles ?? state.files;
-    const paths = this.#casePaths(parent, local, state);
+    const mergeBase = trackedFiles(state, local);
+    const paths = this.#casePaths(parent, local, { ...state, files: mergeBase });
     const ours = toRemote(local.files, paths.planAliases);
     const finalFiles = mergePathMaps(
       this.#carry(parent, paths.skippedPaths),
@@ -2171,7 +2191,7 @@ export class SyncEngine {
     if (this.#mode === "push-only") {
       if (remoteFiles !== null && remoteDevice !== null) {
         const planned = this.#planPushOnly(
-          state.files, ours, remoteFiles, remoteDevice, paths.skippedPaths, local.occupiedPaths
+          mergeBase, ours, remoteFiles, remoteDevice, paths.skippedPaths, local.occupiedPaths
         );
         Object.assign(finalFiles, planned.files);
       }
@@ -2186,7 +2206,7 @@ export class SyncEngine {
     }
 
     const plan = this.#planRemote(
-      state.files, ours, remoteFiles ?? parent, paths.skippedPaths, paths.planAliases
+      mergeBase, ours, remoteFiles ?? parent, paths.skippedPaths, paths.planAliases
     );
     const pull: PreviewAction[] = [];
     for (const a of plan) {
@@ -2235,38 +2255,11 @@ export class SyncEngine {
     );
   }
 
-  /**
-   * Record a verified remote applied to disk without committing, either on a pull-only
-   * pass or when the pass stops to ask something on a later turn of the loop.
-   *
-   * Without this, a pass that absorbed R1, lost the head race, and then stopped on R2 would
-   * leave the vault holding R1's files while persisted state still named R0 — and the next
-   * pass would read everything it had just pulled as new local work. Saving the absorbed base
-   * is also what makes the question re-raise against the right snapshot. A no-op when nothing
-   * was absorbed, which is the usual case.
-   *
-   * `inventory` is deliberately dropped: files were just written underneath the discovery
-   * cache, so the next pass has to be a full scan.
-   */
-  async #persistAbsorbed(
-    originalHead: string | null,
-    baseHead: string | null,
-    base: CaseBase,
-    diskLines: LineCounts,
-    keyId: string | null,
-    outcome: MergeOutcome
-  ): Promise<void> {
-    if (baseHead === originalHead) return;
-    this.#state = {
-      lastSyncedHead: baseHead,
-      files: base.files,
-      aliases: base.aliases,
-      keyId,
-      lines: carryLineCounts(
-        base.files, toRemote(applyLineDeltas(diskLines, outcome.pulledChanges), base.aliases ?? {}), {}
-      ),
-    };
-    await this.#store.save(this.#state);
+  // A newly eligible path is a remote addition even on an unchanged head.
+  // Push-only has not absorbed a competing parent until its CAS succeeds.
+  #needsPlan(state: SyncState, head: string): boolean {
+    return state.lastSyncedHead !== head || state.remoteOnly === undefined ||
+      state.remoteOnly.some(path => !this.#notScanned(path));
   }
 
   /**
@@ -3716,6 +3709,33 @@ function toRemote<T>(source: Record<string, T>, aliases: Aliases): Record<string
     }
   }
   return out;
+}
+
+/** The CAS parent includes other devices' files; the merge ancestor must not. */
+function trackedFiles(state: SyncState, local: Snapshot): Record<string, FileEntry> {
+  const tracked = copyPathMap(state.files);
+  if (state.remoteOnly !== undefined) {
+    for (const path of state.remoteOnly) delete tracked[path];
+  } else {
+    // Old inventory included skipped files. Absent evidence of a local baseline,
+    // prefer downloading a file twice to inventing a deletion on upgrade.
+    for (const path of Object.keys(tracked)) {
+      const disk = diskPath(path, state.aliases);
+      if (!sameEntry(tracked[path], local.files[disk]) && !Object.hasOwn(state.inventory ?? {}, disk)) {
+        delete tracked[path];
+      }
+    }
+  }
+  return tracked;
+}
+
+function assertMaterialisable(files: Record<string, FileEntry>): void {
+  const names = new Set(Object.keys(files).map(foldPath));
+  for (const path of Object.keys(files)) {
+    for (const parent of ancestorDirs(path)) {
+      if (names.has(foldPath(parent))) throw new Error(`parent path is not a folder: ${parent}`);
+    }
+  }
 }
 
 function changed(path: string): FileChangedError {

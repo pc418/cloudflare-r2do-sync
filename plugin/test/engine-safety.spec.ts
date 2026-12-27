@@ -131,6 +131,77 @@ describe("pull destinations", () => {
   });
 });
 
+describe("remote-only entries", () => {
+  it.each(["unchanged", "advanced", "legacy", "push-only"])("never publishes a deletion for a path not downloaded (%s)", async kind => {
+    peer.set("archive/a.md", "remote");
+    await other.sync();
+    const limited = kind === "push-only" ? { mode: "push-only" as const } : { onlyPaths: ["daily/**"] };
+    await device(limited).sync();
+    expect(disk.files.size).toBe(0);
+    if (kind === "advanced") {
+      peer.set("daily/new.md", "new");
+      await other.sync();
+    }
+    if (kind === "legacy") store.state = { lastSyncedHead: server.head, files: head() };
+    if (kind === "push-only") {
+      await device(limited).sync();
+      expect(head()["archive/a.md"]).toBeDefined();
+    }
+    expect((await device().preview()).push).toEqual([]);
+    await device().sync();
+    expect(disk.text("archive/a.md")).toBe("remote");
+    await other.sync();
+    expect(peer.text("archive/a.md")).toBe("remote");
+  });
+
+  it("reconciles a previously skipped local version instead of replacing the parent's", async () => {
+    peer.set("p.bin", "peer");
+    disk.set("p.bin", "local");
+    await other.sync();
+    await device({ maxBlobBytes: 3 }).sync();
+    const engine = device();
+    disk.set("journal.md", "event");
+    engine.markDirty(["journal.md"]);
+    const pass = await engine.sync();
+    expect(pass.conflicts).toHaveLength(1);
+    expect([disk.text("p.bin"), disk.text(pass.conflicts[0])].sort()).toEqual(["local", "peer"]);
+  });
+
+  it.each(["rescan", "CAS"])("recomputes push-only parking after a %s", async reason => {
+    await paired();
+    peer.set("p.md", "theirs");
+    await other.sync();
+    const remote = head()["p.md"];
+    disk.set("p.md", "ours");
+    disk.set("upload.md", "initial");
+    if (reason === "rescan") {
+      disk.beforeRead = (p, n) => {
+        if (p === "upload.md" && n === 3) disk.set(p, "changed");
+      };
+    } else {
+      const commit = server.commit.bind(server);
+      vi.spyOn(server, "commit").mockImplementationOnce(async (...args) => {
+        peer.set("peer.md", "unrelated");
+        await other.sync();
+        return commit(...args);
+      });
+    }
+    const pass = await device({ mode: "push-only" }).sync();
+    expect(pass.conflicts).toHaveLength(1);
+    expect(head()[pass.conflicts[0]]).toEqual(remote);
+    await device().sync();
+    expect(disk.text(pass.conflicts[0])).toBe("theirs");
+  });
+
+  it("refuses a file above a carried child before publication", async () => {
+    peer.set("Projects/a.md", "child");
+    await other.sync();
+    const parent = server.head;
+    disk.set("projects", "file");
+    await expect(device({ excludes: ["Projects/**"] }).sync()).rejects.toThrow(/folder/);
+    expect(server.head).toBe(parent);
+  });
+
   it("does not ask an indexed parent to repair a missing inherited blob", async () => {
     await paired();
     const hash = head()["p.md"].h;

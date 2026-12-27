@@ -212,6 +212,8 @@ export interface SyncState {
   lastSyncedHead: string | null;
   /** Exact snapshot at lastSyncedHead, never rewritten to match this disk. */
   files: Record<string, FileEntry>;
+  /** Snapshot entries never reconciled with this disk. Missing on legacy states. */
+  remoteOnly?: string[];
   /** Verified alternate disk spellings, keyed by snapshot path. Never sent to the server. */
   aliases?: Record<string, string>;
   /** Encryption identity the cached entries were built under; null when unencrypted. */
