@@ -170,9 +170,9 @@ export class VaultWriter {
   #tail: Promise<void> = Promise.resolve();
 
   /**
-   * Seal one debounce window. Only appends can extend a prior change to the same
-   * path without undoing it. Record removals (including move sources) before
-   * a recreation, and both ends of a move before moving or editing again.
+   * Seal one debounce window. Repeated appends preserve every earlier capture
+   * as a prefix. Even an append after an edit can undo it (e.g. an edit
+   * removing the last line), so record other same-path changes separately.
    *
    * Chain the entire window synchronously, before the next one can seal. Each
    * caller awaits only its own snapshot: a later failure cannot undo a success.
@@ -195,7 +195,7 @@ export class VaultWriter {
       const paths = opPaths(op);
       const compatible = paths.every((path) => {
         const prior = touched.get(path);
-        return prior === undefined || (op.kind === "append" && (prior === "append" || prior === "edit"));
+        return prior === undefined || (op.kind === "append" && prior === "append");
       });
       if (!compatible) flush();
       group.push(op);

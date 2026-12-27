@@ -305,6 +305,16 @@ describe("sealed writes", () => {
     ]);
   });
 
+  it("records a removal even when an append restores the same bytes", async () => {
+    const { writer, vault, view } = await build({ [path]: "capture" });
+    const [edited, restored] = await Promise.all(writer.seal([
+      { kind: "edit", path, oldText: "capture", newText: "" }, append,
+    ]));
+    expect(vault.manifests.get(restored.head)?.parent).toBe(edited.head);
+    vault.head = edited.head;
+    expect((await view.snapshot()).files[path].size).toBe(0);
+  });
+
   it("does not fail a saved capture when a dependent edit fails or stall the next window", async () => {
     const { writer } = await build({});
     const [saved, failed] = await Promise.allSettled(writer.seal([
