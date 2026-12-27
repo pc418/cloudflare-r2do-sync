@@ -248,8 +248,8 @@ instructions for this vault say — an empty answer means that client dropped th
 
 ### Redeploying, rotating, removing
 
-Redeploying is safe and boring: code and settings are replaced, and **nothing is reissued unless
-you ask**, so a working client keeps working.
+An ordinary redeploy keeps working credentials. It replaces missing, revoked or expired vault
+tokens, not the connector bearer.
 
 | To change | Pass | What it costs |
 |---|---|---|
@@ -258,10 +258,10 @@ you ask**, so a working client keeps working.
 | what it may not touch | `--deny "…"` | immediate; `--deny ""` clears it |
 | read-only ⇄ read-write | add or drop `--writable` | dropping it deletes the write credential outright, not just the tool list |
 
-A failed deploy revokes anything it created before stopping; a successful one retires what it
-replaced only after the new deployment answers. So you are never left with a live credential
-nothing names, nor a working agent whose credential was withdrawn under it. While the handover
-file still exists a redeploy keeps the admin token it names — otherwise the file would quietly
+Before upload, a failed deploy revokes newly minted tokens. After an accepted or uncertain
+upload it keeps them and records pending retirements for retry. It checks the deployed config,
+active token scopes and a read through the connector before retiring old credentials.
+While the handover file still exists a redeploy keeps the admin token it names — otherwise the file would quietly
 stop being true — and once you delete it the next deploy issues a fresh one.
 
 To remove it: delete the agent Worker in the Cloudflare dashboard and revoke its tokens with

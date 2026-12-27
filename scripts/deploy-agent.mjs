@@ -22,6 +22,7 @@ import {
   fingerprint,
   handoffPath,
   loadEnvFile,
+  listAccessTokens,
   normalizeWorkerUrl,
   localBin,
   upsertEnvFile,
@@ -452,6 +453,29 @@ export function agentIdentity({ agentEnv, vaultEnv, vault, scriptName, syncScrip
   return url;
 }
 
+// A secret name alone survives an external access-token rotation. Check that
+// the corresponding active vault token still grants precisely its intended role.
+export function usableTokens(active, readId, writeId, writable) {
+  const grants = (id, scope) => active.some((token) => token.id === id &&
+    token.scopes?.length === 1 && token.scopes[0] === scope &&
+    (token.expiresAt == null || Date.parse(token.expiresAt) > Date.now()));
+  return grants(readId, "read") && (!writable || grants(writeId, "sync"));
+}
+
+// /health is anonymous and does not touch the vault. Check a real read without
+// logging any part of the response (even errors can contain private paths).
+async function checkConnector(url, bearer) {
+  const res = await fetch(`${url}/mcp`, {
+    method: "POST", redirect: "error",
+    headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list", arguments: { max_results: 1 } } }),
+  });
+  const reply = res.ok ? await res.json() : null;
+  if (!reply?.result?.content?.length || reply.result.isError) {
+    throw new Error("agent vault read failed; retry after propagation, then check credentials or use --rotate-tokens");
+  }
+}
+
 export async function deployAgent(opts) {
   const target = agentTarget(opts);
   const deploymentName = opts.live ? null : target.vault;
@@ -598,6 +622,9 @@ export async function deployAgentLocked(opts) {
   const existing = workerLookup("read the Worker's settings", await settings());
   if (existing.exists && !agentEnv.AGENT_URL) throw new Error(`Worker "${scriptName}" already exists; pick another --name`);
   if (existing.exists && !Array.isArray(existing.result?.bindings)) throw new Error("missing agent bindings");
+  if (existing.exists && agentEnv.UNCERTAIN_UPLOAD &&
+      !existing.result.bindings.some((item) => item.name === "DEPLOY_ID" && item.text === agentEnv.UNCERTAIN_UPLOAD) &&
+      !agentEnv.PREVIOUS_AGENT_URL) throw new Error("cannot verify ownership after an uncertain first upload");
   const configDir = agentConfigDir(process.env.VAULT_CONFIG_DIR, agentEnv.VAULT_CONFIG_DIR, existing.result?.bindings ?? []);
   const sync = workerLookup("read vault bindings", await cf(`/workers/scripts/${encodeURIComponent(syncScript)}/settings`));
   if (!sync.result?.bindings?.some((item) => item.type === "r2_bucket" && item.name === "VAULT" && item.bucket_name === bucket)) {
@@ -607,12 +634,14 @@ export async function deployAgentLocked(opts) {
 
   // Pre-upload failures roll back. Once installed, keep the new credentials and
   // defer retirement of the old ones until routing, settings and health agree.
+  const activeTokens = () => listAccessTokens({ workerUrl: SYNC_URL, adminToken: ADMIN_TOKEN });
   const minted = [];
   const tokenIdOf = (token) => token.tokenId ?? token.id ?? "";
 
   const revoke = async (id) => {
-    const res = await fetch(`${SYNC_URL.replace(/\/$/, "")}/api/tokens/${encodeURIComponent(id)}`, {
+    const res = await fetch(`${SYNC_URL}/api/tokens/${encodeURIComponent(id)}`, {
       method: "DELETE",
+      redirect: "error",
       headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
     });
     // 404 is success by any definition that matters: the credential is not live.
@@ -620,42 +649,36 @@ export async function deployAgentLocked(opts) {
   };
 
   const mint = async (name, scopes) => {
-    const res = await fetch(`${SYNC_URL.replace(/\/$/, "")}/api/tokens`, {
+    const res = await fetch(`${SYNC_URL}/api/tokens`, {
       method: "POST",
+      redirect: "error",
       headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json" },
       body: JSON.stringify({ name, scopes }),
     });
-    if (res.status !== 201) throw new Error(`minting "${name}" failed: ${res.status} ${await res.text()}`);
+    if (res.status !== 201) throw new Error(`minting "${name}" failed: HTTP ${res.status}`);
     const token = await res.json();
     minted.push(tokenIdOf(token));
+    if (!tokenIdOf(token) || !(token.accessToken ?? token.token)) throw new Error("invalid mint response");
     return token;
   };
 
-  // Everything from the first mint to a healthy /health is one unit: if any of it throws, the
-  // credentials this run created are revoked before the error is re-raised. Without that, a
-  // deploy that fails at upload leaves a live vault token whose id was never written anywhere.
+  // A timeout during PUT does not mean the Worker rejected those secrets.
+  const deployId = randomBytes(16).toString("hex");
+  let uncertain = false;
+  let uploadError;
   let readToken;
   let writeToken = null;
   let bearer;
-  let healthy = false;
   try {
-    // **Minted only when asked, or when there is nothing to keep.** A redeploy used to mint a
-    // fresh pair every time, which is how the dummy reached 51 live full-vault credentials.
-    // Keeping them is possible because Cloudflare never deletes a secret on a deployment: an
-    // upload that omits SYNC_TOKEN leaves the existing one in place, so the deploy does not
-    // need a value it deliberately never kept a copy of.
-    //
-    // Decided from the secrets the Worker ACTUALLY has, never from the recorded ids. Those two
-    // disagree whenever a run died between the upload and `/health`: a read-only deploy that
-    // deletes SYNC_WRITE_TOKEN and then fails leaves WRITE_TOKEN_ID recorded, and the next
-    // `--writable` run would read that id, skip minting, omit the binding, and report success
-    // over an agent that cannot write. Asking the platform also covers the day the
-    // never-deletes-a-secret behaviour stops being true: the binding is simply absent, and this
-    // mints rather than deploying a tokenless agent.
+    // Keep only when the Worker has the secrets AND the vault accepts the ids.
     const live = workerLookup("list the Worker's secrets", await cf(`/workers/scripts/${SCRIPT}/secrets`));
+    if (live.exists && !Array.isArray(live.result)) throw new Error("invalid Worker secret list");
     const present = new Set((live.result ?? []).map((secret) => secret.name));
     const needsWrite = opts.writable && !present.has("SYNC_WRITE_TOKEN");
-    const mintTokens = opts.rotateTokens === true || !present.has("SYNC_TOKEN") || needsWrite;
+    if (live.exists !== existing.exists) throw new Error("Worker changed during preflight; retry");
+    const active = await activeTokens();
+    const mintTokens = opts.rotateTokens === true || !present.has("SYNC_TOKEN") || needsWrite ||
+      Boolean(agentEnv.UNCERTAIN_UPLOAD) || !usableTokens(active, agentEnv.READ_TOKEN_ID, agentEnv.WRITE_TOKEN_ID, opts.writable);
     if (mintTokens) {
       log(
         opts.rotateTokens
@@ -729,6 +752,7 @@ export async function deployAgentLocked(opts) {
           ? []
           : [{ type: "secret_text", name: "SYNC_TOKEN", text: readToken.accessToken ?? readToken.token }]),
         { type: "secret_text", name: "MCP_BEARER", text: bearer },
+        { type: "plain_text", name: "DEPLOY_ID", text: deployId },
         { type: "plain_text", name: "AGENT_DEVICE", text: labels.device },
         // Every date the agent renders, and every day boundary a range resolves to.
         { type: "plain_text", name: "AGENT_TZ", text: timezone },
@@ -757,62 +781,39 @@ export async function deployAgentLocked(opts) {
       const form = new FormData();
       form.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
       form.append("worker.js", new Blob([bundled], { type: "application/javascript+module" }), "worker.js");
-      return cf(`/workers/scripts/${SCRIPT}`, { method: "PUT", body: form });
+      uncertain = true;
+      const result = await cf(`/workers/scripts/${SCRIPT}`, { method: "PUT", body: form });
+      uncertain = result.status === 408 || result.status >= 500;
+      return result;
     };
 
     log("uploading script...");
     let up = await uploadScript(true);
-    if (up.status !== 200 && JSON.stringify(up.body ?? "").includes("migration")) {
+    if (!uncertain && up.status !== 200 && JSON.stringify(up.body ?? "").includes("migration")) {
       log("migration tag already applied, retrying without migrations...");
       up = await uploadScript(false);
     }
     if (up.status !== 200) fail("upload", up);
-    log("script uploaded");
-
-    // A deployment never deletes a secret — which is what lets the tokens be kept, and is
-    // exactly what would make a writable agent stay writable after a read-only redeploy. So
-    // the downgrade has to be performed, not merely not-declared. Loud on failure: the wrong
-    // outcome here is an agent that can still write when the operator asked that it could not.
-    if (!opts.writable) {
-      const dropped = await cf(`/workers/scripts/${SCRIPT}/secrets/SYNC_WRITE_TOKEN`, {
-        method: "DELETE",
-      });
-      if (dropped.status !== 200 && dropped.status !== 204 && dropped.status !== 404) {
-        fail("drop-write-secret", dropped);
-      }
-      if (dropped.status !== 404) log("write capability removed (SYNC_WRITE_TOKEN deleted)");
-    }
-
-    const enable = await cf(`/workers/scripts/${SCRIPT}/subdomain`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ enabled: true, previews_enabled: false }),
-    });
-    if (enable.status !== 200) fail("enable-subdomain", enable);
-
-    const installed = workerLookup("verify agent bindings", await settings());
-    if (!installed.result?.bindings?.some((item) => item.name === "VAULT_CONFIG_DIR" && item.text === configDir)) {
-      throw new Error("deployed VAULT_CONFIG_DIR was not verified");
-    }
-    log(`smoke testing ${url}/health ...`);
-    healthy = await waitForHealth({ workerUrl: url });
   } catch (error) {
-    // Rollback, and loud about its own failure: an id that could not be revoked is the one
-    // thing here an operator must act on by hand, and it is unrecoverable from any file.
-    const stuck = [];
-    for (const id of minted) {
-      if (id === "") continue;
-      const gone = await revoke(id).catch(() => false);
-      if (!gone) stuck.push(id);
+    if (!uncertain) {
+      // Rollback, and loud about its own failure: an id that could not be revoked is the one
+      // thing here an operator must act on by hand, and it is unrecoverable from any file.
+      const stuck = [];
+      for (const id of minted) {
+        if (id === "") continue;
+        const gone = await revoke(id).catch(() => false);
+        if (!gone) stuck.push(id);
+      }
+      if (minted.length > 0) {
+        log(
+          stuck.length === 0
+            ? `deploy failed — revoked the ${minted.length} token(s) this run created`
+            : `deploy failed — COULD NOT REVOKE: ${stuck.join(", ")} — revoke by hand`
+        );
+      }
+      throw error;
     }
-    if (minted.length > 0) {
-      log(
-        stuck.length === 0
-          ? `deploy failed — revoked the ${minted.length} token(s) this run created`
-          : `deploy failed — COULD NOT REVOKE: ${stuck.join(", ")} — revoke by hand`
-      );
-    }
-    throw error;
+    uploadError = error;
   }
 
   const readTokenId = readToken === undefined ? (agentEnv.READ_TOKEN_ID ?? "") : tokenIdOf(readToken);
@@ -829,23 +830,57 @@ export async function deployAgentLocked(opts) {
     activeIds: [readTokenId, writeTokenId],
   });
 
-  upsertEnvFile(ROOT, {
-    AGENT_URL: url,
-    // Recorded so redeploys reuse it. Renaming later is not an edit: it is a second Worker,
-    // with its own empty Durable Object and a new connector URL, and the old script has to be
-    // deleted by hand.
-    AGENT_SCRIPT: scriptName,
-    AGENT_ACCOUNT_ID: ACCOUNT_ID,
-    VAULT_CONFIG_DIR: configDir,
-    MCP_BEARER: bearer,
-    VAULT_NAME: vault,
-    AGENT_DENY: deny,
-    // The id of whatever is live now: this run's, or the one it chose to keep.
-    READ_TOKEN_ID: readTokenId,
-    WRITE_TOKEN_ID: writeTokenId,
-    // Still owed a revocation until a healthy run clears it.
-    PENDING_REVOKE_TOKEN_IDS: retire.join(","),
-  }, agentEnvName);
+  try {
+    upsertEnvFile(ROOT, {
+      UNCERTAIN_UPLOAD: uncertain ? deployId : "",
+      PREVIOUS_AGENT_URL: uncertain && existing.exists ? url : "",
+      AGENT_URL: url,
+      // An explicit name change requires a separate migration.
+      AGENT_SCRIPT: scriptName,
+      AGENT_ACCOUNT_ID: ACCOUNT_ID,
+      VAULT_CONFIG_DIR: configDir,
+      MCP_BEARER: bearer,
+      VAULT_NAME: vault,
+      AGENT_DENY: deny,
+      // The id of whatever is live now: this run's, or the one it chose to keep.
+      READ_TOKEN_ID: readTokenId,
+      WRITE_TOKEN_ID: writeTokenId,
+      // Still owed a revocation until a healthy run clears it.
+      PENDING_REVOKE_TOKEN_IDS: retire.join(","),
+    }, agentEnvName);
+  } catch (error) {
+    throw new Error(`upload may be live; failed to record credentials for ${scriptName}; token ids ${minted.join(", ")}: ${error.message}`);
+  }
+  if (uploadError) throw new Error(`upload uncertain; credentials retained for retry: ${uploadError.message}`);
+  log("script uploaded");
+
+  // A deployment never deletes a secret — which is what lets the tokens be kept, and is
+  // exactly what would make a writable agent stay writable after a read-only redeploy. So
+  // the downgrade has to be performed, not merely not-declared. Loud on failure: the wrong
+  // outcome here is an agent that can still write when the operator asked that it could not.
+  if (!opts.writable) {
+    const dropped = await cf(`/workers/scripts/${SCRIPT}/secrets/SYNC_WRITE_TOKEN`, {
+      method: "DELETE",
+    });
+    if (dropped.status !== 200 && dropped.status !== 204 && dropped.status !== 404) {
+      fail("drop-write-secret", dropped);
+    }
+    if (dropped.status !== 404) log("write capability removed (SYNC_WRITE_TOKEN deleted)");
+  }
+
+  const enable = await cf(`/workers/scripts/${SCRIPT}/subdomain`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ enabled: true, previews_enabled: false }),
+  });
+  if (enable.status !== 200) fail("enable-subdomain", enable);
+
+  const installed = workerLookup("verify agent bindings", await settings());
+  if (!installed.result?.bindings?.some((item) => item.name === "VAULT_CONFIG_DIR" && item.text === configDir)) {
+    throw new Error("deployed VAULT_CONFIG_DIR was not verified");
+  }
+  log(`smoke testing ${url}/health ...`);
+  const healthy = await waitForHealth({ workerUrl: url });
 
   // --- retire the pair this deployment replaced --------------------------------
   //
@@ -862,6 +897,10 @@ export async function deployAgentLocked(opts) {
         `(recorded in ${agentEnvName} for the next run). Re-run the deploy once the Worker is healthy.`
     );
   }
+  if (!usableTokens(await activeTokens(), readTokenId, writeTokenId, opts.writable)) {
+    throw new Error("agent credentials are no longer active; redeploy to repair them");
+  }
+  await checkConnector(url, bearer);
   const orphaned = [];
   for (const id of retire) {
     const gone = await revoke(id).catch(() => false);

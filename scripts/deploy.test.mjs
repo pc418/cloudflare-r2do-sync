@@ -329,7 +329,7 @@ test("minting is the exception, and a read-only redeploy really removes write", 
   // Mint only on request, on a first deploy, or when write is newly needed — and decide that
   // from the secrets the Worker actually has, never from the locally recorded ids. A run that
   // died between the upload and /health leaves those two disagreeing.
-  assert.match(source, /const mintTokens = opts\.rotateTokens === true \|\| !present\.has\("SYNC_TOKEN"\) \|\| needsWrite;/);
+  assert.match(source, /const mintTokens = opts\.rotateTokens === true \|\| !present\.has\("SYNC_TOKEN"\) \|\| needsWrite \|\|/);
   assert.match(source, /const needsWrite = opts\.writable && !present\.has\("SYNC_WRITE_TOKEN"\);/);
   assert.doesNotMatch(source, /needsWrite = opts\.writable && !agentEnv\./);
   // Kept tokens are kept by OMITTING the binding: Cloudflare never deletes a secret on a
@@ -340,7 +340,7 @@ test("minting is the exception, and a read-only redeploy really removes write", 
   assert.match(source, /fail\("drop-write-secret", dropped\)/);
 });
 
-test("a failed agent deploy leaves no vault credential behind", () => {
+test("a rejected agent upload rolls back the tokens it minted", () => {
   // P1 of the 2026-08-31 security review. These are permanent unexpiring credentials for the
   // whole vault, minted before the upload, and a failure recorded no id anywhere — so a broken
   // deploy used to leave a live token nothing could name afterwards.
@@ -348,10 +348,8 @@ test("a failed agent deploy leaves no vault credential behind", () => {
   // Every mint is tracked, and the tracking is what the rollback iterates.
   assert.match(source, /minted\.push\(tokenIdOf\(token\)\)/);
   assert.match(source, /for \(const id of minted\)/);
-  // The guarded region starts at the first mint and ends no earlier than the health check.
-  const guard = source.indexOf("  try {");
-  assert.ok(guard < source.indexOf("readToken = await mint("), "the mint must be inside the try");
-  assert.ok(source.indexOf("await waitForHealth(") < source.indexOf("  } catch (error) {"), "health check must be inside the try");
+  const guard = source.indexOf("if (!uncertain) {");
+  assert.ok(guard > 0 && guard < source.indexOf("for (const id of minted)"));
 });
 
 test("superseded tokens are revoked only after the new deployment is recorded and healthy", () => {
@@ -362,7 +360,7 @@ test("superseded tokens are revoked only after the new deployment is recorded an
   const record = source.indexOf("READ_TOKEN_ID: readTokenId,");
   const unhealthy = source.indexOf("if (!healthy) {");
   const retire = source.indexOf("for (const id of retire) {");
-  assert.ok(health < record, "env file is written after the smoke test");
+  assert.ok(record > 0 && record < health, "installed tokens are recorded even if the smoke test fails");
   assert.ok(record < unhealthy && unhealthy < retire, "nothing is revoked unless /health passed, and only after the new ids are on disk");
   // A revocation that fails is reported by id, because nothing else can name it afterwards.
   assert.match(source, /COULD NOT REVOKE/);
