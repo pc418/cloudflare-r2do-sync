@@ -121,6 +121,10 @@ async function flushToDisk(plugin: LogSyncPlugin): Promise<PersistedData> {
   return lastSave(plugin);
 }
 
+function committedId(req: unknown): string {
+  return (JSON.parse((req as { body: string }).body) as { manifest: { id: string } }).manifest.id;
+}
+
 /** Match persisted() unless the test explicitly starts with no snapshot. */
 function okServer(head: string | null = "01HEAD"): void {
   requestUrlMock.impl = async (req) => {
@@ -137,7 +141,7 @@ function okServer(head: string | null = "01HEAD"): void {
     }
     if (url.endsWith("/api/blobs/check")) return { status: 200, text: "{}", json: { missing: [] } };
     if (url.endsWith("/api/commit")) {
-      head = (JSON.parse((req as { body: string }).body) as { manifest: { id: string } }).manifest.id;
+      head = committedId(req);
       return { status: 200, text: JSON.stringify({ head }), json: { head } };
     }
     return { status: 200, text: "{}", json: {} };
@@ -324,8 +328,7 @@ describe("first-sync consent", () => {
 
     expect(plugin.settings.firstSyncAcknowledged).toBe(true);
     expect(lastSave(plugin).settings?.firstSyncAcknowledged).toBe(true);
-    // Consent is what unblocks the network, so the pass got as far as talking to the server.
-    expect(requestUrlMock.calls.length).toBeGreaterThan(0);
+    expect(requestUrlMock.calls).toContainEqual(expect.objectContaining({ url: `${CONFIGURED.serverUrl}/api/head` }));
   });
 
   it("asks a device with nothing of its own to download rather than to merge", async () => {
@@ -1126,7 +1129,7 @@ describe("the silent level", () => {
         fireSettingsPush = null;
         return { status: 200, text: '{"head":"01HEAD"}', json: { head: "01HEAD" } };
       }
-      if (url.endsWith("/api/commit")) return { status: 200, text: "{}", json: { head: (JSON.parse((req as { body: string }).body) as { manifest: { id: string } }).manifest.id } };
+      if (url.endsWith("/api/commit")) return { status: 200, text: "{}", json: { head: committedId(req) } };
       return { status: 200, text: "{}", json: {} };
     };
     await plugin.onload();
@@ -1281,7 +1284,7 @@ describe("the silent level", () => {
       if (url.endsWith("/api/settings")) {
         return { status: 404, text: "{}", json: { error: { code: "not_found", message: "none" } } };
       }
-      if (url.endsWith("/api/commit")) return { status: 200, text: "{}", json: { head: (JSON.parse((req as { body: string }).body) as { manifest: { id: string } }).manifest.id } };
+      if (url.endsWith("/api/commit")) return { status: 200, text: "{}", json: { head: committedId(req) } };
       return { status: 200, text: "{}", json: {} };
     };
     await plugin.onload();
@@ -2180,7 +2183,7 @@ describe("startup readiness gate", () => {
       }
       if (url.endsWith("/api/blobs/check")) return { status: 200, text: "", json: { missing: [] } };
       if (url.endsWith("/api/commit")) {
-        head = (JSON.parse((req as { body: string }).body) as { manifest: { id: string } }).manifest.id;
+        head = committedId(req);
         return { status: 200, text: "", json: { head } };
       }
       throw new Error(`unexpected request in a steady-state test: ${url}`);
@@ -2332,7 +2335,7 @@ describe("startup readiness gate", () => {
     expect(outcomes(plugin)).toEqual(["committed", "committed"]);
   });
 
-  it.each(["before", "during", "restart"])("preserves a debounced edit %s a rebuild", async when => {
+  it.each(["before", "during", "restart"])("preserves a debounced edit across a rebuild: %s", async when => {
     const { plugin, app } = startup({ syncOnStartup: false });
     await plugin.onload();
     layoutReady(app);
@@ -2356,6 +2359,16 @@ describe("startup readiness gate", () => {
     expect(outcomes(active)).toEqual(["committed"]);
   });
 
+  it("does not publish an event on an acknowledged device still awaiting its first policy", async () => {
+    const { plugin, app } = startup({ syncOnStartup: false, syncSettings: true }, null);
+    requestUrlMock.impl = async () => { throw new Error("policy offline"); };
+    await plugin.onload();
+    layoutReady(app);
+    app.vault.fire("modify", { path: "n0.md" });
+    await elapse(DEBOUNCE_MS * 2);
+    expect(requestUrlMock.calls).toEqual([expect.objectContaining({ url: `${CONFIGURED.serverUrl}/api/settings` })]);
+  });
+
   it("keeps the periodic timer and the mobile resume from starting a pass before layout-ready", async () => {
     Platform.isMobile = true;
     const { plugin, app } = makePlugin(
@@ -2375,6 +2388,14 @@ describe("startup readiness gate", () => {
     );
     countingVault(app);
     steadyServer();
+    const respond = requestUrlMock.impl!;
+    requestUrlMock.impl = async req => {
+      if ((req as { url: string }).url.endsWith("/api/commit")) {
+        // Keep the startup pass open past the old fixed wait, deterministically.
+        await new Promise<void>(resolve => setTimeout(resolve, DEBOUNCE_MS + 50));
+      }
+      return respond(req);
+    };
     await plugin.onload();
 
     const tick = live("interval").find((t) => t.ms === 3 * 60_000);
@@ -2388,6 +2409,7 @@ describe("startup readiness gate", () => {
     expect(headCalls()).toBe(0);
 
     layoutReady(app);
+    await elapse(DEBOUNCE_MS);
     await awaitRecordedPasses(plugin, 1);
     expect(headCalls()).toBe(1);
 
@@ -2508,6 +2530,31 @@ describe("vault identity and first-pass policy", () => {
     expect(plugin.settings.historyLimit).toBe(DEFAULT_SETTINGS.historyLimit);
     expect(requestUrlMock.calls).toHaveLength(1);
     expect(lastSave(plugin).sharedSettings).toBeNull();
+  });
+
+  it("does not dispatch a waiting sync through a second setup after its refusal", async () => {
+    const { plugin, app } = makePlugin(persisted());
+    emptyVault(app);
+    await plugin.onload();
+    let release = () => {};
+    const gate = new Promise<void>(resolve => (release = resolve));
+    requestUrlMock.impl = async req => {
+      const { url } = req as { url: string };
+      if (url.startsWith(CONFIGURED.serverUrl)) await gate;
+      if (url.endsWith("/api/settings")) return { status: 404, text: "{}", json: {} };
+      return { status: 200, text: "{}", json: { head: null } };
+    };
+    const pending = plugin.syncNow();
+    await vi.waitFor(() => expect(requestUrlMock.calls).toHaveLength(1));
+    await plugin.applySetup({ v: 2, mode: "plaintext", name: "phone", token: "new-token", url: other });
+    await untilModal();
+    answerConfirm(false);
+    await flush();
+    const before = requestUrlMock.calls.length;
+    release();
+    await pending;
+    expect(requestUrlMock.calls).toHaveLength(before);
+    expect(plugin.settings.firstSyncAcknowledged).toBe(false);
   });
 
   it("cannot accept a first-sync question for a different credential", async () => {

@@ -4,6 +4,8 @@ import { ApiError } from "./api";
 export interface SchedulerOptions {
   engine: { sync(opts?: SyncPassOptions): Promise<SyncResult> };
   debounceMs?: number;
+  /** Return true to handle the trigger outside the lane (it may replace this scheduler). */
+  onDebounced?: () => boolean;
   retryDelaysMs?: number[];
   onResult?: (result: SyncResult) => void;
   onError?: (error: Error) => void;
@@ -46,6 +48,7 @@ export function isRetryable(error: unknown): error is ApiError {
 export class SyncScheduler {
   readonly #engine: { sync(opts?: SyncPassOptions): Promise<SyncResult> };
   readonly #debounceMs: number;
+  readonly #onDebounced?: () => boolean;
   readonly #retryDelaysMs: number[];
   readonly #onResult?: (result: SyncResult) => void;
   readonly #onError?: (error: Error) => void;
@@ -71,6 +74,7 @@ export class SyncScheduler {
 
   constructor(opts: SchedulerOptions) {
     this.#engine = opts.engine;
+    this.#onDebounced = opts.onDebounced;
     this.#debounceMs = opts.debounceMs ?? DEFAULT_DEBOUNCE_MS;
     this.#retryDelaysMs = opts.retryDelaysMs ?? DEFAULT_RETRIES_MS;
     this.#onResult = opts.onResult;
@@ -92,6 +96,8 @@ export class SyncScheduler {
     if (this.#timer !== null) clearTimeout(this.#timer);
     this.#timer = setTimeout(() => {
       this.#timer = null;
+      if (this.#stopped) return;
+      if (this.#onDebounced?.()) return;
       void this.syncNow().catch(() => {
         // already reported via lastError/onError
       });

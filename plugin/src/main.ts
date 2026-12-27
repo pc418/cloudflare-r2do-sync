@@ -12,8 +12,8 @@ import { SettingsStaleError, SyncApi, type HttpClient } from "./api";
 import {
   VaultCrypto,
   generateMasterKey,
-  manifestAad,
   generateVaultSalt,
+  manifestAad,
   parseMasterKey,
   parseVaultSalt,
   settingsAad,
@@ -306,9 +306,11 @@ export interface Settings {
    * because it relieves this device's indexer. The explicit rename button ignores it.
    */
   largeMarkdownAsText: boolean;
-  /** Path-free local obligations. Older releases carry unknown settings through a save. */
   /** Revision opened before migration; zero also covers a confirmed absence. */
   rewritePolicyRev?: number;
+  /** A first pass approved but not yet completed must be confirmed again on restart. */
+  firstPassPending?: boolean;
+  /** Path-free local obligations. Older releases carry unknown settings through a save. */
   automaticWork?: "event" | "cooldown" | "audit";
 }
 
@@ -611,6 +613,34 @@ const obsidianHttp: HttpClient = async (url, req) => {
   };
 };
 
+/** A retired pull may already hold downloaded bytes when the vault changes. */
+class BoundVault extends ObsidianVault {
+  constructor(app: Plugin["app"], lanes: number, private readonly current: () => void) {
+    super(app, lanes);
+  }
+
+  #guard(check?: () => Promise<void>) {
+    this.current();
+    return async () => {
+      await check?.();
+      this.current();
+    };
+  }
+
+  override write(path: string, bytes: Uint8Array, check?: () => Promise<void>): Promise<void> {
+    return super.write(path, bytes, this.#guard(check));
+  }
+
+  override remove(path: string, check?: () => Promise<void>): Promise<void> {
+    return super.remove(path, this.#guard(check));
+  }
+
+  override removeFolderIfEmpty(path: string): Promise<boolean> {
+    this.current();
+    return super.removeFolderIfEmpty(path);
+  }
+}
+
 export default class LogSyncPlugin extends Plugin {
   settings: Settings = { ...DEFAULT_SETTINGS };
   #state: SyncState | null = null;
@@ -840,6 +870,7 @@ export default class LogSyncPlugin extends Plugin {
       this.#auditOwed = work === "audit" || this.#eventOwed || this.#cooldownOwed;
     }
     delete this.settings.automaticWork;
+    this.#dropPendingConsent();
     this.#state = sameEndpoint ? (data?.state ?? null) : null;
     // A hand-edited `data.json` can point this device at a different vault between loads.
     // Dropping the cached head without dropping the consent leaves the flag alone to
@@ -1064,12 +1095,7 @@ export default class LogSyncPlugin extends Plugin {
     }
     // File events are automatic work too. Keep the journal, but never let an edit
     // publish a fresh device's files before the same consent startup/timer sync needs.
-    if (
-      needsFirstSyncConsent({
-        acknowledged: this.settings.firstSyncAcknowledged,
-        hasSyncedSnapshot: this.hasSyncedSnapshot,
-      })
-    ) return;
+    if (this.#needsConsent()) return;
     if (!this.#eventOwed) {
       this.#eventOwed = true;
       this.#rememberWork();
@@ -1118,14 +1144,7 @@ export default class LogSyncPlugin extends Plugin {
     }
     if (!this.#scheduler || this.#phase === "decision") return;
     // The first-sync gate needs an answer, and an unattended pass has nobody to give one.
-    if (
-      needsFirstSyncConsent({
-        acknowledged: this.settings.firstSyncAcknowledged,
-        hasSyncedSnapshot: this.hasSyncedSnapshot,
-      })
-    ) {
-      return;
-    }
+    if (this.#needsConsent() || this.settings.firstPassPending) return;
     const identity = this.#identity;
     try {
       await this.#syncSharedSettings();
@@ -1135,7 +1154,7 @@ export default class LogSyncPlugin extends Plugin {
       console.error("R2DO Sync: shared settings check failed", e);
       if (!this.hasSyncedSnapshot) return;
     }
-    if (identity !== this.#identity || !this.#scheduler || this.#needsConsent()) return;
+    if (identity !== this.#identity || !this.#scheduler || this.#needsConsent() || this.settings.firstPassPending) return;
     try {
       // Never downgraded: this path already returned above if the first-sync gate was still
       // owed an answer, so an unattended pass is by definition not a device's first one.
@@ -1518,6 +1537,7 @@ export default class LogSyncPlugin extends Plugin {
   }
 
   async #pushSharedSettings(identity: number): Promise<void> {
+    if (this.#pendingEncryptionTransition !== null) return;
     const rewrite = this.settings.rewritePolicyRev;
     if (rewrite === undefined && this.#sharedSettings === null && !this.#policyAbsent) return;
     const api = this.#settingsApi();
@@ -1562,7 +1582,7 @@ export default class LogSyncPlugin extends Plugin {
       doc = { v: 1, ...rev, ...vaultSalt, plain: shared };
     }
     this.#checkIdentity(identity);
-    if (!this.settings.syncSettings) return;
+    if (!this.settings.syncSettings || this.#pendingEncryptionTransition !== null) return;
     await api.putSettingsDoc(doc);
     this.#checkIdentity(identity);
     this.#policyAbsent = false;
@@ -1607,12 +1627,19 @@ export default class LogSyncPlugin extends Plugin {
 
   /** Rebuilds the engine/scheduler after a settings change. */
   async rebuild(): Promise<void> {
+    const current = this.#currentCredentials();
+    if (current.endpoint !== this.#credentials.endpoint || current.accessToken !== this.#credentials.accessToken) {
+      await this.saveSettings();
+      return;
+    }
+    this.#bindIdentity();
     const generation = this.#retireScheduler();
     await this.#finishRebuild(generation);
   }
 
   /** Invalidates callbacks immediately and adds any active pass to the replacement barrier. */
   #retireScheduler(): number {
+    this.#dropPendingConsent();
     const generation = ++this.#generation;
     const retiring = this.#scheduler;
     this.#engine = null;
@@ -1702,8 +1729,9 @@ export default class LogSyncPlugin extends Plugin {
       },
     };
 
+    const identity = this.#identity;
     this.#engine = new SyncEngine({
-      vault: new ObsidianVault(this.app, this.settings.lanes),
+      vault: new BoundVault(this.app, this.settings.lanes, () => this.#checkIdentity(identity)),
       api: new SyncApi({
         baseUrl: serverUrl,
         token: this.settings.accessToken,
@@ -1759,6 +1787,8 @@ export default class LogSyncPlugin extends Plugin {
           throw new AutomaticSyncBlockedError("automatic sync is paused");
         }
         await this.#localMaintenance;
+        if (generation !== this.#generation) throw new Error("sync configuration changed");
+        if (!isManualSync(opts) && this.#needsConsent()) throw new AutomaticSyncBlockedError();
         // An automatic request can wait behind pre-existing maintenance while a manual pass
         // recovers an unread record into a cooldown. Check again at the engine boundary.
         if (diagnostics?.blocksAutomatic && !isManualSync(opts)) {
@@ -1779,6 +1809,7 @@ export default class LogSyncPlugin extends Plugin {
           if (token !== null) await diagnostics?.finishPass(token, { result });
           if (generation !== this.#generation) return result;
           if (result.status === "committed" || result.status === "pulled" || result.status === "unchanged") {
+            delete this.settings.firstPassPending;
             this.#cooldownPaid = Math.max(this.#cooldownPaid, covers);
             if (version === this.#journalVersion) {
               this.#eventOwed = false;
@@ -1800,6 +1831,14 @@ export default class LogSyncPlugin extends Plugin {
 
     this.#scheduler = new SyncScheduler({
       engine: marked,
+      // A released device may have acknowledged without ever completing a pass.
+      // Its file events must learn the shared policy too, outside the scheduler lane.
+      onDebounced: () => {
+        if (generation !== this.#generation) return true;
+        if (this.hasSyncedSnapshot || !this.settings.syncSettings) return false;
+        void this.#autoSync();
+        return true;
+      },
       debounceMs: Math.max(500, this.settings.debounceSeconds * 1000),
       retryDelaysMs: RETRY_DELAYS_MS.slice(0, this.settings.retryAttempts),
       onResult: (r) => {
@@ -1817,12 +1856,7 @@ export default class LogSyncPlugin extends Plugin {
     // The engine is built either way: answering the first-sync gate needs a manual sync, and
     // that runs through this scheduler. The status has to say so, or a device that is not
     // syncing at all looks identical to one that is up to date.
-    this.#phase = needsFirstSyncConsent({
-      acknowledged: this.settings.firstSyncAcknowledged,
-      hasSyncedSnapshot: this.hasSyncedSnapshot,
-    })
-      ? "first-sync"
-      : "idle";
+    this.#phase = this.#needsConsent() ? "first-sync" : "idle";
     this.#renderStatus();
     // Work that a retired scheduler dropped, or that a settings change just switched on.
     this.#requestLargeMarkdownDrain();
@@ -1853,6 +1887,11 @@ export default class LogSyncPlugin extends Plugin {
     });
   }
 
+  #dropPendingConsent(): void {
+    if (this.settings.firstPassPending === true) this.settings.firstSyncAcknowledged = false;
+    delete this.settings.firstPassPending;
+  }
+
   #needsConsent(): boolean {
     return needsFirstSyncConsent({
       acknowledged: this.settings.firstSyncAcknowledged,
@@ -1870,9 +1909,9 @@ export default class LogSyncPlugin extends Plugin {
   async #confirmFirstSync({ mayPullOnly = false } = {}): Promise<FirstSyncConsent> {
     const identity = this.#identity;
     const stop = { proceed: false, pullOnly: false };
-    const first = this.#needsConsent();
-    if (!first) {
+    if (!this.#needsConsent()) {
       if (!this.settings.firstSyncAcknowledged) await this.#acknowledge(identity);
+      this.#checkIdentity(identity);
       if (mayPullOnly || !this.hasSyncedSnapshot) {
         try {
           await this.#syncSharedSettings();
@@ -1921,7 +1960,7 @@ export default class LogSyncPlugin extends Plugin {
         if (identity !== this.#identity || policy !== this.#consentPolicy()) continue;
         await this.#acknowledge(identity);
         if (policy === this.#consentPolicy()) return { proceed: true, pullOnly };
-        this.settings.firstSyncAcknowledged = false;
+        this.#dropPendingConsent();
         await this.#persist();
       }
       return stop;
@@ -1933,7 +1972,13 @@ export default class LogSyncPlugin extends Plugin {
   #firstPassBody(): readonly string[] {
     const { syncMode, conflictMode, encryptionMode, serverUrl } = this.settings;
     const body = firstSyncConsentBody(encryptionMode, serverOrigin(serverUrl));
-    if (syncMode === "two-way" && conflictMode === "keep-both") return body;
+    const { onlyPaths, excludes, syncConfigDir } = this.settings;
+    const scope = [
+      ...(onlyPaths.trim() ? [`Only sync matching paths: ${onlyPaths}`] : []),
+      ...(excludes.trim() ? [`Exclude globs: ${excludes}`] : []),
+      ...(syncConfigDir ? ["Sync Obsidian configuration directory"] : []),
+    ];
+    if (syncMode === "two-way" && conflictMode === "keep-both") return [...body, ...scope];
     const direction = {
       "two-way": "Two-way merges both sides.",
       "pull-only": "Pull-only never commits.",
@@ -1944,7 +1989,7 @@ export default class LogSyncPlugin extends Plugin {
       newest: "Newest wins — overwrite",
       largest: "Largest wins — overwrite",
     }[conflictMode];
-    return [direction, conflicts, ...body.slice(1)];
+    return [direction, ...(syncMode === "push-only" ? [] : [conflicts]), ...scope, ...body.slice(1)];
   }
 
   async #acknowledge(identity: number): Promise<void> {
@@ -1952,6 +1997,7 @@ export default class LogSyncPlugin extends Plugin {
     await this.#persist(true);
     this.#checkIdentity(identity);
     this.settings.firstSyncAcknowledged = true;
+    if (!this.hasSyncedSnapshot) this.settings.firstPassPending = true;
   }
 
   async #prepareFirstPass(mayPullOnly = false): Promise<FirstSyncConsent> {
@@ -2017,7 +2063,9 @@ export default class LogSyncPlugin extends Plugin {
       // publish, and `firstSyncAcknowledged` is true by now, so it can never repeat.
       await this.#scheduler.syncNow(manualPass({ fullScan: true, pullOnly: consent.pullOnly }));
     } catch {
-      // reported through onError
+      // A failed download is not approval for a later two-way publication. Whole-pass
+      // retries inside the scheduler still use the original options.
+      if (identity === this.#identity) this.#dropPendingConsent();
     } finally {
       this.#dismissStartNotice(started, startedAt);
       if (identity === this.#identity) this.#interactive--;
@@ -2199,6 +2247,7 @@ export default class LogSyncPlugin extends Plugin {
     schedule: boolean,
     stop: () => string | null
   ): Promise<RenameOutcome> {
+    const identity = this.#identity;
     return await renameLargeMarkdown(
       paths,
       obsidianRenameFs(this.app, this.#ownRenames),
@@ -2218,7 +2267,9 @@ export default class LogSyncPlugin extends Plugin {
           if (this.#vaultRewrite !== null) return "the vault is being rewritten";
           return stop();
         },
-        onRenamed: (from, to) => this.#journalRename(from, to, schedule),
+        onRenamed: (from, to) => {
+          if (identity === this.#identity) this.#journalRename(from, to, schedule);
+        },
       }
     );
   }
@@ -2388,7 +2439,8 @@ export default class LogSyncPlugin extends Plugin {
 
   /** Deepest first, sequentially: `a/b` only becomes removable once `a/b/c` is gone. */
   async #removeFoldersOnDisk(folders: readonly string[]): Promise<void> {
-    const vault = new ObsidianVault(this.app, this.settings.lanes);
+    const identity = this.#identity;
+    const vault = new BoundVault(this.app, this.settings.lanes, () => this.#checkIdentity(identity));
     const removed: string[] = [];
     const kept: string[] = [];
     const failed: string[] = [];
@@ -2407,6 +2459,7 @@ export default class LogSyncPlugin extends Plugin {
           // sees those; without this the removals would run straight into one.
           if (this.#vaultRewrite !== null) throw new Error(this.#vaultRewrite);
           for (const folder of folders) {
+            this.#checkIdentity(identity);
             try {
               if (await vault.removeFolderIfEmpty(folder)) removed.push(folder);
               else kept.push(folder);
@@ -2461,7 +2514,10 @@ export default class LogSyncPlugin extends Plugin {
       snapshotFiles: (id) => engine.snapshotFiles(id),
       inspectRestore: (id, path) => engine.inspectRestore(id, path),
       restoreFile: (id, path, opts) => engine.restoreFile(id, path, opts),
-      restoreAll: (id) => this.#withVaultRewrite(RESTORE_ALL_BLOCK, () => engine.restoreAll(id)),
+      restoreAll: async (id) => {
+        this.#checkIdentity(identity);
+        return await this.#withVaultRewrite(RESTORE_ALL_BLOCK, () => engine.restoreAll(id));
+      },
       syncsPath: (path) => engine.syncsPath(path),
       restoreDestinationBlock: (path) => engine.restoreDestinationBlock(path),
       historyLimit: this.settings.historyLimit,
@@ -2552,7 +2608,7 @@ export default class LogSyncPlugin extends Plugin {
     if (!(await this.#prepareFirstPass()).proceed || identity !== this.#identity) return;
     const engine = this.#engine;
     const scheduler = this.#scheduler;
-    if (!engine || !this.#scheduler || this.#needsConsent()) return;
+    if (!engine || !scheduler || this.#needsConsent()) return;
     const summary = await this.#summarise(() => engine.forcePushSummary(), "push this device over the remote");
     if (summary === null || engine !== this.#engine) return;
 
@@ -2614,7 +2670,7 @@ export default class LogSyncPlugin extends Plugin {
     if (!(await this.#prepareFirstPass()).proceed || identity !== this.#identity) return;
     const engine = this.#engine;
     const scheduler = this.#scheduler;
-    if (!engine || !this.#scheduler || this.#needsConsent()) return;
+    if (!engine || !scheduler || this.#needsConsent()) return;
     const summary = await this.#summarise(
       () => engine.rerootSummary(this.settings.historyLimit),
       "rebuild the remote history"
@@ -2949,7 +3005,7 @@ export default class LogSyncPlugin extends Plugin {
         void this.#applyEncryptionTarget({ mode, key: trimmedKey, backedUp: false, vaultSalt })
           .catch((error: unknown) => {
             if (identity !== this.#identity) return;
-            if (identity === this.#identity) this.#backupModalOpen = false;
+            this.#backupModalOpen = false;
             new Notice(`Cannot create the vault key: ${message(error)}`, 0);
           });
         return;
@@ -3464,7 +3520,7 @@ export default class LogSyncPlugin extends Plugin {
     const read = async (path: string): Promise<Uint8Array | null> => {
       const bytes = await vault.exists(path) ? await vault.read(path) : null;
       if ((bytes === null ? null : await sha256Hex(bytes)) !== expected.get(path)) {
-        throw new Error(`file "${path}" changed on disk mid-sync`);
+        throw new Error(`file "${path}" changed on disk`);
       }
       this.#checkIdentity(identity);
       return bytes;
@@ -3759,6 +3815,7 @@ export default class LogSyncPlugin extends Plugin {
         ...this.settings,
         automaticWork: this.#cooldownOwed ? "cooldown" : this.#eventOwed ? "event" : this.#auditOwed ? "audit" : undefined,
         firstSyncAcknowledged: acknowledge || this.settings.firstSyncAcknowledged,
+        firstPassPending: acknowledge && !this.hasSyncedSnapshot ? true : this.settings.firstPassPending,
       },
       state: this.#state,
       stateServerUrl: this.#stateServerUrl,

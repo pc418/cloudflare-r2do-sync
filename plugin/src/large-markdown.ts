@@ -155,7 +155,11 @@ export async function renameLargeMarkdown(
         fail(`exceeds ${opts.maxBlobBytes} byte limit`);
         continue;
       }
-      if (opts.pullOnly || pathError(target) !== null || !eligible(target)) {
+      if (opts.pullOnly) {
+        fail("Pull-only never commits.");
+        continue;
+      }
+      if (pathError(target) !== null || !eligible(target)) {
         fail("the .txt name would be outside what this device syncs");
         continue;
       }
@@ -172,7 +176,7 @@ export async function renameLargeMarkdown(
       }
       const latest = await fs.stat(path);
       if (latest?.type !== "file" || latest.size !== stat.size) {
-        fail(`file "${path}" changed on disk mid-sync`);
+        fail(`file "${path}" changed on disk`);
         continue;
       }
       const changed = opts.shouldStop?.() ?? null;

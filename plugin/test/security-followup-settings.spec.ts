@@ -401,10 +401,12 @@ describe("B1: an interrupted encryption change resumes only on proof", () => {
     r.server.head = (await engine.migrateEncryption(null)).head;
     const edited = new TextEncoder().encode("edited before recovery\n");
     const { plugin } = await boot(r.data, app => {
+      const disk = new Map<string, Uint8Array>([["Note.md", edited]]);
       app.vault.adapter = {
-        list: async () => ({ files: ["Note.md"], folders: [] }),
-        stat: async (path: string) => path === "Note.md" ? { type: "file", size: edited.length, mtime: 2 } : null,
-        readBinary: async () => edited.slice().buffer,
+        list: async () => ({ files: [...disk.keys()], folders: [] }),
+        stat: async (path: string) => disk.has(path) ? { type: "file", size: disk.get(path)!.length, mtime: 2 } : null,
+        readBinary: async (path: string) => disk.get(path)!.slice().buffer,
+        writeBinary: async (path: string, data: ArrayBuffer) => { disk.set(path, new Uint8Array(data)); },
       };
     });
     expect(plugin.settings.encryptionMode).toBe("plaintext");
@@ -853,7 +855,6 @@ describe("B5: first-sync consent after a setup link", () => {
     expect(content.children.some((el) => el.tag === "p" && el.text.includes("https://other.example.net"))).toBe(true);
   });
 });
-
 
 describe("migration obligations", () => {
   it.each([false, true])("backs up a minted key before migrating plaintext (restart: %s)", async restart => {
