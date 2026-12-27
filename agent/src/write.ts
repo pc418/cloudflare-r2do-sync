@@ -154,6 +154,33 @@ function pathMap(from: Record<string, FileEntry>): Record<string, FileEntry> {
   return Object.assign(Object.create(null) as Record<string, FileEntry>, from);
 }
 
+/**
+ * KMP for a nonempty edit anchor. A match can end with the start of the
+ * next one. Reuse that prefix instead of comparing the whole anchor again
+ * at each offset, which is quadratic on a long run of one character.
+ */
+function countOverlapping(text: string, anchor: string): number {
+  if (anchor.length > text.length) return 0;
+  const prefix = new Uint32Array(anchor.length);
+  function advance(matched: number, code: number): number {
+    while (matched > 0 && anchor.charCodeAt(matched) !== code) matched = prefix[matched - 1];
+    return anchor.charCodeAt(matched) === code ? matched + 1 : 0;
+  }
+  for (let i = 1; i < anchor.length; i++) {
+    prefix[i] = advance(prefix[i - 1], anchor.charCodeAt(i));
+  }
+  let count = 0;
+  let matched = 0;
+  for (let i = 0; i < text.length; i++) {
+    matched = advance(matched, text.charCodeAt(i));
+    if (matched === anchor.length) {
+      count++;
+      matched = prefix[matched - 1];
+    }
+  }
+  return count;
+}
+
 export class VaultWriter {
   readonly #view: VaultView;
   readonly #device: string;
@@ -412,22 +439,19 @@ export class VaultWriter {
             `"old_text" is empty, so there is nothing to find. Give the exact text to replace.`
           );
         }
-        const first = current.indexOf(op.oldText);
+        // Replace-all consumes disjoint matches. Uniqueness includes overlaps.
+        const parts = op.replaceAll === true ? current.split(op.oldText) : null;
+        const count = parts === null ? countOverlapping(current, op.oldText) : parts.length - 1;
         // Zero still fails loud in both modes. "Replace every one of them" is not an answer to
         // "there are none of them", and silently succeeding would report an edit that no
         // subsequent read could find.
-        if (first === -1) throw new VaultError(`the text to replace does not appear in "${op.path}"`);
-        if (op.replaceAll === true) {
-          const parts = current.split(op.oldText);
-          const count = parts.length - 1;
+        if (count === 0) throw new VaultError(`the text to replace does not appear in "${op.path}"`);
+        if (parts !== null) {
           text = parts.join(op.newText);
           summary = `edited ${op.path} (${count} occurrence(s) replaced)`;
           break;
         }
-        // Unlike replace-all, uniqueness includes overlapping anchors.
-        if (first !== current.lastIndexOf(op.oldText)) {
-          let count = 1;
-          for (let i = first; (i = current.indexOf(op.oldText, i + 1)) !== -1;) count++;
+        if (count > 1) {
           throw new VaultError(
             `the text to replace appears ${count} times in "${op.path}" — include enough surrounding context to make it unique, or pass replace_all to change all of them`
           );

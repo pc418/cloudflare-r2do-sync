@@ -8,7 +8,7 @@
 import { describe, it, expect } from "vitest";
 import { SyncApi } from "../../plugin/src/api";
 import { callTool, type ToolContext } from "../src/tools";
-import { VaultView } from "../src/vault";
+import { MAX_READ_BYTES, VaultView } from "../src/vault";
 import { VaultWriter } from "../src/write";
 import { fakeVault, policyDoc, seed, testCrypto } from "./helpers";
 
@@ -280,6 +280,20 @@ describe("lossless note mutations", () => {
     await expect(callTool("edit", edit, ctx)).rejects.toThrow(/appears 2 times/);
     expect(await callTool("edit", { ...edit, replace_all: true }, ctx)).toContain("1 occurrence");
     expect(await callTool("read", { path }, ctx)).toContain("bXna");
+  });
+
+  it("finds a unique anchor starting inside an earlier partial match", async () => {
+    const { ctx, view } = await build({ [path]: "abababac" });
+    await callTool("edit", { path, old_text: "ababac", new_text: "X" }, ctx);
+    expect(await view.read((await view.snapshot()).files[path])).toEqual(encode("abX"));
+  });
+
+  it("refuses a long repetitive anchor with the exact overlapping count and no upload", async () => {
+    const { ctx, vault } = await build({ [path]: "a".repeat(MAX_READ_BYTES) });
+    const anchor = "a".repeat(MAX_READ_BYTES / 4);
+    await expect(callTool("edit", { path, old_text: anchor, new_text: "b" }, ctx))
+      .rejects.toThrow(`appears ${MAX_READ_BYTES - anchor.length + 1} times`);
+    expect(vault.requests.every((r) => r.startsWith("GET "))).toBe(true);
   });
 });
 
