@@ -688,6 +688,8 @@ interface RemoteCollisionResolution {
   conflictDetails: ConflictInfo[];
   /** Existing local spellings that a case-variant remote entry must not remove. */
   protectedLocalPaths: string[];
+  /** Remote paths whose identical bytes this device keeps under its own spelling. */
+  respelled: { remote: string; local: string }[];
 }
 
 interface MergeOutcome {
@@ -1103,6 +1105,12 @@ export class SyncEngine {
     // the "another device keeps committing" message lie about which happened.
     let casAttempt = 1;
     let rescans = 0;
+    /**
+     * This device renamed a file by case alone while the head moved. The absorbed base already
+     * carries the new spelling, so nothing else would say that the remote still has the old one.
+     * Outside the loop because a lost CAS absorbs again and must not forget it.
+     */
+    let caseRenamed = false;
     const checkpoint = this.#onCheckpoint;
 
     for (;;) {
@@ -1193,7 +1201,14 @@ export class SyncEngine {
           local.files
         );
         remoteFiles = collisionResolution.files;
-        normalizedRemoteCollision = collisionResolution.conflicts.length > 0;
+        // Only a rename made here is published: the base still has the remote's spelling. A
+        // spelling that merely differs between devices is not, or two peers would answer each
+        // other's commit with their own forever.
+        caseRenamed ||= collisionResolution.respelled.some(
+          ({ remote: theirs, local: ours }) =>
+            Object.hasOwn(baseFiles, theirs) && !Object.hasOwn(baseFiles, ours)
+        );
+        normalizedRemoteCollision = caseRenamed || collisionResolution.conflicts.length > 0;
         if (forceKeepLocal) {
           // Forced push. The remote head is absorbed as the CAS parent and as the source of
           // carried unscanned paths — nothing else. Planning it would only produce actions
@@ -1316,7 +1331,13 @@ export class SyncEngine {
 
       // A reroot commits even when nothing changed: discarding history IS the change, and
       // "your files already match" is not an answer to "stop storing the old versions".
-      if (reroot === null && remoteFiles === null && !keyMigrationPending && sameFiles(finalFiles, baseFiles)) {
+      if (
+        reroot === null &&
+        remoteFiles === null &&
+        !caseRenamed &&
+        !keyMigrationPending &&
+        sameFiles(finalFiles, baseFiles)
+      ) {
         this.#state = {
           lastSyncedHead: baseHead,
           files: finalFiles,
@@ -1511,7 +1532,17 @@ export class SyncEngine {
       local.files
     );
     if (!sameFiles(converged, sourceFiles)) {
-      throw new Error("sync under the current encryption mode first before migrating");
+      // An ordinary pass accepts identical bytes under another case spelling and commits
+      // nothing, so asking for one more sync here would be asking for something that cannot help.
+      const resolved = this.#resolveRemoteCaseCollisions(
+        sourceFiles,
+        sourceManifest.device,
+        local.occupiedPaths,
+        local.files
+      );
+      if (resolved.conflicts.length > 0 || !sameFiles(converged, resolved.files)) {
+        throw new Error("sync under the current encryption mode first before migrating");
+      }
     }
 
     const paths = Object.keys(sourceFiles).sort();
@@ -1754,6 +1785,7 @@ export class SyncEngine {
     const conflicts: string[] = [];
     const conflictDetails: ConflictInfo[] = [];
     const protectedLocalPaths: string[] = [];
+    const respelled: { remote: string; local: string }[] = [];
     const localByFold = new Map<string, string[]>();
     for (const path of occupiedPaths) {
       const folded = foldPath(path);
@@ -1826,7 +1858,10 @@ export class SyncEngine {
             !this.#notScanned(source) &&
             canonicalEntry.size === remote[source].size &&
             sameEntry(canonicalEntry, remote[source])
-          ) continue;
+          ) {
+            respelled.push({ remote: source, local: canonical });
+            continue;
+          }
           park(source, canonical, "ours", canonicalEntry, remote[source]);
         }
         continue;
@@ -1852,7 +1887,7 @@ export class SyncEngine {
         park(loser, winner, "theirs", remote[loser], winnerEntry);
       }
     }
-    return { files, conflicts, conflictDetails, protectedLocalPaths };
+    return { files, conflicts, conflictDetails, protectedLocalPaths, respelled };
   }
 
   /**
@@ -3204,8 +3239,17 @@ export class SyncEngine {
     const remote = await this.#remoteFiles(manifest);
     const carried = this.#carry(remote, untouchable(local.skipped));
     summary.carried = Object.keys(carried).length;
+    // The same bytes under another case spelling are published, not dropped.
+    const keptBytes = new Set(
+      Object.entries(local.files).map(([path, entry]) => `${foldPath(path)}\0${entry.h}`)
+    );
     summary.drop = Object.keys(remote)
-      .filter((path) => !Object.hasOwn(carried, path) && !Object.hasOwn(local.files, path))
+      .filter(
+        (path) =>
+          !Object.hasOwn(carried, path) &&
+          !Object.hasOwn(local.files, path) &&
+          !keptBytes.has(`${foldPath(path)}\0${remote[path].h}`)
+      )
       .sort();
     return summary;
   }

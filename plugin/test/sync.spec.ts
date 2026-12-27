@@ -692,6 +692,39 @@ describe("SyncEngine.sync — pull", () => {
     expect(server.head).toBe(head);
   });
 
+  it("publishes a case-only rename made here while the head moved, and only once", async () => {
+    const peer = new FakeVault();
+    const other = makeEngine({ vault: peer, store: new FakeStore(), deviceName: "peer" });
+    vault.set("Images/icon.png", "abc");
+    await engine.sync();
+    await other.sync();
+
+    vault.rename("Images/icon.png", "images/icon.png");
+    peer.set("note.md", "edit");
+    await other.sync();
+
+    const renamed = await engine.sync();
+    expect(renamed.status).toBe("committed");
+    expect(renamed.conflicts).toEqual([]);
+    expect(Object.keys(plainFiles(server.manifests.get(server.head!)!)).sort()).toEqual([
+      "images/icon.png",
+      "note.md",
+    ]);
+
+    const head = server.head;
+    expect((await other.sync()).conflicts).toEqual([]);
+    expect((await engine.sync()).status).toBe("unchanged");
+    expect(server.head).toBe(head);
+    expect(peer.text("Images/icon.png")).toBe("abc");
+  });
+
+  it("does not count identical bytes under another case spelling as dropped by a forced push", async () => {
+    vault.set("images/icon.png", "abc");
+    await server.seedRemoteCommit({ "Images/icon.png": "abc", "Images/gone.png": "old" });
+
+    expect((await engine.forcePushSummary()).drop).toEqual(["Images/gone.png"]);
+  });
+
   it("keeps both case variants when equal-sized files have different bytes", async () => {
     vault.set("images/icon.png", "abc");
     await server.seedRemoteCommit({ "Images/icon.png": "xyz" });
@@ -1289,6 +1322,18 @@ describe("SyncEngine.sync — encrypted", () => {
     expect(peer.text("images/icon.png")).toBe("abc");
     expect(vault.files.has("images/icon.png")).toBe(false);
     expect(peer.files.has("Images/icon.png")).toBe(false);
+  });
+
+  it("migrates when the remote holds the same bytes under another case spelling", async () => {
+    vault.set("images/icon.png", "abc");
+    await server.seedRemoteCommit({ "Images/icon.png": "abc" });
+    await engine.sync();
+    expect((await engine.sync()).status).toBe("unchanged");
+
+    await engine.migrateEncryption(crypto_);
+
+    expect(server.manifests.get(server.head!)!.v).toBe(3);
+    expect(vault.text("images/icon.png")).toBe("abc");
   });
 
   it("commits a v3 snapshot whose encrypted map round-trips", async () => {
