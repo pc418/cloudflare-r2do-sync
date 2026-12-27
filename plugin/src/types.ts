@@ -207,6 +207,17 @@ export interface VaultAdapter {
   emptyFolders(): Promise<string[]>;
 }
 
+/** A planned local mutation, not proof that the write finished. */
+export interface PullIntent {
+  path: string;
+  disk: string;
+  remote: FileEntry | null;
+  /** For a keep-both merge the remote bytes can land here instead. */
+  copy?: string;
+  /** A settled lane in a partially failed pool. */
+  applied?: boolean;
+}
+
 /** What this device believes it last pushed. The basis for divergence detection. */
 export interface SyncState {
   lastSyncedHead: string | null;
@@ -214,6 +225,8 @@ export interface SyncState {
   files: Record<string, FileEntry>;
   /** Snapshot entries never reconciled with this disk. Missing on legacy states. */
   remoteOnly?: string[];
+  /** Write-ahead evidence until the complete pull can replace the base. */
+  pendingPull?: PullIntent[];
   /** Verified alternate disk spellings, keyed by snapshot path. Never sent to the server. */
   aliases?: Record<string, string>;
   /** Encryption identity the cached entries were built under; null when unencrypted. */

@@ -215,6 +215,90 @@ describe("remote-only entries", () => {
 });
 
 describe("absorption", () => {
+  it.each(["write", "delete"])("does not undo a later restore after a failed commit (%s)", async action => {
+    await paired();
+    if (action === "write") peer.set("p.md", "obsolete");
+    else peer.delete("p.md");
+    await other.sync();
+    disk.set("extra.md", "local");
+    server.failNextCommitWith = new Error("offline");
+    await expect(device().sync()).rejects.toThrow("offline");
+    peer.set("p.md", "base");
+    await other.sync();
+    await device().sync();
+    expect(disk.text("p.md")).toBe("base");
+    await other.sync();
+    expect(peer.text("p.md")).toBe("base");
+  });
+
+  it.each(["commit", "prune", "force"])("does not replay a pulled move after %s", async interruption => {
+    peer.set("D/X", "bytes");
+    await other.sync();
+    await device().sync();
+    peer.rename("D/X", "Y");
+    await other.sync();
+    if (interruption === "force") await device().forcePull();
+    else {
+      disk.set("upload.md", "local");
+      const failure = new Error("interrupted");
+      if (interruption === "prune") vi.spyOn(disk, "removeFolderIfEmpty").mockRejectedValueOnce(failure);
+      else server.failNextCommitWith = failure;
+      await expect(device().sync()).rejects.toBe(failure);
+    }
+    disk.rename("Y", "Z");
+    await device().sync();
+    expect(head().Y).toBeUndefined();
+    expect(disk.files.has("Y")).toBe(false);
+    expect(disk.text("Z")).toBe("bytes");
+  });
+
+  it("does not multiply a conflict after publication fails", async () => {
+    await paired();
+    disk.set("p.md", "ours");
+    peer.set("p.md", "theirs");
+    await other.sync();
+    server.failNextCommitWith = new Error("offline");
+    await expect(device().sync()).rejects.toThrow("offline");
+    const names = [...disk.files.keys()];
+    expect(names).toHaveLength(2);
+    await device().sync();
+    expect([...disk.files.keys()]).toEqual(names);
+  });
+
+  it("recovers landed work but not the unfinished download after termination", async () => {
+    await paired();
+    peer.set("p.md", "obsolete");
+    peer.set("waiting.md", "must survive");
+    await other.sync();
+    const waiting = head()["waiting.md"].h;
+    const killed = new FakeStore();
+    server.beforeGetBlob = h => {
+      if (h === waiting) {
+        killed.state = structuredClone(store.state);
+        throw new Error("killed");
+      }
+    };
+    await expect(device({ lanes: 1 }).sync()).rejects.toThrow("killed");
+    expect(disk.text("p.md")).toBe("obsolete");
+    server.beforeGetBlob = null;
+    peer.set("p.md", "base");
+    await other.sync();
+    await device({ store: killed }).sync();
+    expect(disk.text("p.md")).toBe("base");
+    expect(disk.text("waiting.md")).toBe("must survive");
+  });
+
+  it("does not start a pull it cannot journal", async () => {
+    await paired();
+    peer.rename("p.md", "moved.md");
+    await other.sync();
+    vi.spyOn(store, "save").mockRejectedValueOnce(new Error("no space"));
+    await expect(device().sync()).rejects.toThrow("no space");
+    expect([...disk.files.keys()]).toEqual(["p.md"]);
+    await device().sync();
+    expect([...disk.files.keys()]).toEqual(["moved.md"]);
+  });
+
   it("asks before adopting or refilling an unexpectedly empty remote", async () => {
     await paired();
     const previous = server.head;
