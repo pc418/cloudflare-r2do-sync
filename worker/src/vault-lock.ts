@@ -572,6 +572,13 @@ export class VaultLock extends DurableObject<Env> {
     return this.#meta("gc_index_backfilled") === "1";
   }
 
+  #needsRegistryCheck(): boolean {
+    return this.ctx.storage.sql.exec(
+      `SELECT 1 FROM manifest_index i LEFT JOIN manifest_ids m ON m.id = i.id
+       WHERE m.ref_sum IS NULL LIMIT 1`
+    ).toArray().length > 0;
+  }
+
   /**
    * True between the first bounded migration call and the one that finishes it. From the
    * first call on, `current_blob_refs` holds the start head's set and every later head is a
@@ -870,10 +877,9 @@ export class VaultLock extends DurableObject<Env> {
   async advanceGcIndex(opts: { maxManifests?: number } = {}): Promise<GcIndexProgress> {
     // The completed case must not wait on a commit that is itself waiting for GC.
     const needsBoundary = this.#storedHead() !== null && this.#meta("gc_tail") === null;
-    if (this.#gcIndexReady() && !needsBoundary && !this.ctx.storage.sql.exec(
-      `SELECT 1 FROM manifest_index i LEFT JOIN manifest_ids m ON m.id = i.id
-       WHERE m.ref_sum IS NULL LIMIT 1`
-    ).toArray().length) return { done: true, indexed: 0, cursor: null };
+    if (this.#gcIndexReady() && !needsBoundary && !this.#needsRegistryCheck()) {
+      return { done: true, indexed: 0, cursor: null };
+    }
     const max = Math.max(1, opts.maxManifests ?? DEFAULT_GC_INDEX_CHUNK);
     const run = this.#commitChain.then(async (): Promise<GcIndexProgress> => {
       if (this.#gcLeaseUntil() > Date.now()) throw new Error("cannot rebuild under a GC lease");
@@ -1041,6 +1047,11 @@ export class VaultLock extends DurableObject<Env> {
           this.#writeBlobDeltas(older.id, [...older.hashes], []);
           this.#finishGcIndex();
         });
+        // An older Worker may have checkpointed the prefix without receipts.
+        // Leave its validation to the next bounded registry walk from the head.
+        if (this.#needsRegistryCheck()) {
+          return { done: false, indexed: indexed + 1, cursor: this.#storedHead() };
+        }
         return { done: true, indexed: indexed + 1, cursor: null };
       }
       this.ctx.storage.transactionSync(() => {

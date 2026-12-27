@@ -419,6 +419,37 @@ describe("runGc", () => {
     expect((await lock.listHistory(10)).complete).toBe(false);
   });
 
+  it.each(["index", "sweep"])("validates an old Worker's unfinished migration before completion (%s)", async (route) => {
+    const h = await seedBlob("kept by the old root");
+    const root = makeManifest({ files: { note: { h } } });
+    const head = makeManifest({ parent: root.id, files: {} });
+    for (const m of [root, head]) await env.VAULT.put(`manifests/${m.id}.json`, JSON.stringify(m));
+    const lock = env.VAULT_LOCK.getByName("default");
+    await runInDurableObject(lock, (_instance, state) => {
+      state.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('head', ?)", head.id);
+    });
+    expect(await lock.advanceGcIndex({ maxManifests: 1 })).toMatchObject({ done: false, cursor: root.id });
+    // The older Worker checkpointed the delta and cursor, but wrote no receipts.
+    await runInDurableObject(lock, (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM manifest_ids");
+      state.storage.sql.exec("INSERT INTO manifest_ids (id, first_seen) SELECT id, created_at FROM manifest_index");
+    });
+    const orphan = await seedBlob("not retained");
+    const opts = { now: Date.now() + 2 * DAY, indexChunk: 1 };
+    if (route === "index") {
+      const step = await SELF.fetch(`${BASE}/api/gc/index?manifests=1`, authed(ADMIN, { method: "POST" }));
+      expect(step.status).toBe(200);
+      expect(await step.json()).toMatchObject({ done: false });
+    } else {
+      expect((await runGc(env, opts)).skipped).toBe("index_backfilling");
+    }
+    expect((await runGc(env, opts)).skipped).toBe("index_backfilling");
+    expect(await env.VAULT.head(`blobs/${orphan}`)).not.toBeNull();
+    expect((await runGc(env, opts)).deletedBlobs).toBe(1);
+    expect(await env.VAULT.head(`blobs/${h}`)).not.toBeNull();
+    expect(await env.VAULT.head(`blobs/${orphan}`)).toBeNull();
+  });
+
   it.each([false, true])("refuses a legacy broken ordinary link beside a harmless extra (already indexed: %s)", async (ready) => {
     const h = await seedBlob("only older history names me");
     const a = makeManifest({ files: { note: { h } } });
