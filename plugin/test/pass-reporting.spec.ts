@@ -308,3 +308,33 @@ describe("a file that changes while the pass is publishing it", () => {
     expect(res.status).toBe("committed");
   });
 });
+
+it("measures a clean merge against the published parent, including an alternate disk spelling", async () => {
+  const peer = new FakeVault();
+  const other = makeEngine({ vault: peer, store: new FakeStore(), deviceName: "peer" });
+  peer.set("Note.md", "base\n");
+  vault.set("note.md", "base\n");
+  await other.sync();
+  await engine.sync();
+  peer.set("Note.md", "first\nbase\n");
+  await other.sync();
+  vault.set("note.md", "base\nlast\n");
+  const pass = await engine.sync();
+  expect(vault.text("note.md")).toBe("first\nbase\nlast\n");
+  expect(pass.pushedChanges).toEqual([{ path: "Note.md", action: "update", lines: 1 }]);
+  expect(pass.pulledChanges).toEqual([{ path: "note.md", action: "merge", lines: 1 }]);
+});
+
+it("leaves both directions unattributed across binary/text changes", async () => {
+  const peer = new FakeVault();
+  const other = makeEngine({ vault: peer, store: new FakeStore(), deviceName: "peer" });
+  vault.set("note", "one");
+  await engine.sync();
+  await other.sync();
+  for (const text of ["\0binary", "one\ntwo"]) {
+    vault.set("note", text);
+    expect((await engine.sync()).pushedChanges[0].lines).toBeNull();
+    expect((await other.sync()).pulledChanges[0].lines).toBeNull();
+    if (text.startsWith("\0")) expect(store.state?.lines?.note).toBeUndefined();
+  }
+});

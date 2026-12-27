@@ -12,11 +12,8 @@ import {
   type FilePlan,
 } from "./merge";
 import {
-  applyLineDeltas,
   carryLineCounts,
   countLines,
-  lineDelta,
-  netLines,
   type LineCounts,
 } from "./lines";
 import {
@@ -502,32 +499,13 @@ export function diffSnapshots(
   let linesRemoved = 0;
   let linesUnknown = 0;
 
-  /**
-   * The line delta for one change, or null when it cannot be attributed.
-   *
-   * Attribution follows the *kind* of change, not `netLines`, whose `undefined` means "absent
-   * on this side". In a `modified` change both entries exist, so a missing `lines` means binary
-   * content or a snapshot written before the field existed — not a file that had zero lines.
-   * Reading it as zero would report the first edit of an old seven-line note as `+10`.
-   */
-  const lineDelta = (
-    kind: SnapshotChange["kind"],
-    before: FileEntry | undefined,
-    after: FileEntry | undefined
-  ): number | null => {
-    if (kind === "added") return after?.lines ?? null;
-    if (kind === "removed") return before?.lines === undefined ? null : -before.lines;
-    if (before?.lines === undefined || after?.lines === undefined) return null;
-    return after.lines - before.lines;
-  };
-
   const record = (
     path: string,
     kind: SnapshotChange["kind"],
     before: FileEntry | undefined,
     after: FileEntry | undefined
   ): void => {
-    const delta = lineDelta(kind, before, after);
+    const delta = changeLines(before, after);
     const change: SnapshotChange = {
       path,
       kind,
@@ -1102,7 +1080,7 @@ export class SyncEngine {
     let baseHead = state.lastSyncedHead;
     /** Where this pass started, so an early return knows whether it absorbed anything. */
     const originalHead = state.lastSyncedHead;
-    /** Line counts for the snapshot this pass starts from; the baseline for every net figure. */
+    // The starting cache seeds the incremental disk scan, not a later CAS parent.
     const baseLines = state.lines;
     const diskLines = toDisk(baseLines ?? {}, state.aliases);
     let incrementalScan =
@@ -1262,6 +1240,7 @@ export class SyncEngine {
         const collisionResolution = this.#resolveRemoteCaseCollisions(
           remoteFiles, remote.device, local, paths
         );
+        const planCounts = pathMap<number>();
         parked = forceKeepLocal ? pathMap<FileEntry>() : collisionResolution.snapshotOnly;
         if (forceKeepLocal) {
           // Forced push. The remote head is absorbed as the CAS parent and as the source of
@@ -1336,7 +1315,7 @@ export class SyncEngine {
                 reserveConflict(occupied, action.diskPath, device, this.#now());
             }
             try {
-              await this.#executePlan(plan, reconcile, local, deleted, outcome);
+              await this.#executePlan(plan, reconcile, local, deleted, outcome, planCounts);
             } catch (error) {
               if (!(error instanceof FileChangedError) || rescans >= MAX_RESCAN_ATTEMPTS) throw error;
               rescans++;
@@ -1365,7 +1344,7 @@ export class SyncEngine {
           );
           await this.#saveSnapshot({
             lastSyncedHead: baseHead, files: baseFiles, aliases: baseAliases, remoteOnly, keyId,
-            lines: carryLineCounts(baseFiles, toRemote(applyLineDeltas(diskLines, outcome.pulledChanges), baseAliases), {}),
+            lines: snapshotCounts(baseFiles, ours, planCounts),
           });
           await this.#pruneEmptied(deleted);
         }
@@ -1465,7 +1444,7 @@ export class SyncEngine {
           remoteOnly,
           aliases,
           keyId,
-          lines: carryLineCounts(baseFiles, baseLines, freshLines),
+          lines: carryLineCounts(baseFiles, snapshotCounts(baseFiles), freshLines),
           inventory,
         });
         this.status = { phase: "idle", lastSyncAt: this.#now() };
@@ -1554,7 +1533,7 @@ export class SyncEngine {
         remoteOnly,
         aliases,
         keyId,
-        lines: carryLineCounts(finalFiles, baseLines, freshLines),
+        lines: carryLineCounts(finalFiles, snapshotCounts(finalFiles), freshLines),
         inventory,
       });
       this.status = { phase: "idle", lastSyncAt: this.#now() };
@@ -1563,7 +1542,7 @@ export class SyncEngine {
         head,
         uploaded,
         skipped,
-        pushedChanges: pushedChangesOf(baseFiles, finalFiles, baseLines, freshLines),
+        pushedChanges: pushedChangesOf(reroot === null ? baseFiles : pathMap<FileEntry>(), finalFiles),
         ...mergeOutcomes(outcome, pushAttemptOutcome),
       });
     }
@@ -1698,7 +1677,7 @@ export class SyncEngine {
       remoteOnly: paths.filter(path => !Object.hasOwn(local.files, diskPath(path, aliases))),
       aliases,
       keyId: targetKeyId,
-      lines: carryLineCounts(targetFiles, this.#state?.lines, {}),
+      lines: snapshotCounts(targetFiles),
     };
     await this.#store.save(this.#state);
     return { head, uploaded, files: paths.length };
@@ -2167,7 +2146,7 @@ export class SyncEngine {
    * finish in. Conflict-copy destinations are reserved in plan order before starting the lanes.
    */
   async #executePlan(
-    plan: PlannedAction[], state: TrackedState, local: Snapshot, deleted: string[], total: MergeOutcome
+    plan: PlannedAction[], state: TrackedState, local: Snapshot, deleted: string[], total: MergeOutcome, counts: LineCounts
   ): Promise<void> {
     const todo = plan.filter((a) => a.plan !== "keep-ours");
     let done = 0;
@@ -2190,6 +2169,8 @@ export class SyncEngine {
           break;
         case "take-theirs": {
           const bytes = await this.#fetch(action.theirs!);
+          const count = countLines(bytes);
+          if (count !== null) counts[action.path] = count;
           await this.#writePlanned(action, bytes);
           out.pulled++;
           out.pulledChanges.push(
@@ -2632,9 +2613,8 @@ export class SyncEngine {
    * Null when the server cannot vouch for a chain at all, which sends the caller to the walk.
    *
    * Paging exists because `historyLimit` counts *rows*, and a grouped row can hold a whole
-   * day's commits — forty days on a busy vault is well past the server's 500-row page. Only a
-   * grouped or ranged listing pages; a flat one asks for its limit and is done, exactly as it
-   * was before.
+   * day's commits — forty days on a busy vault is well past the server's 500-row page. A flat
+   * listing needs at most one continuation to check a non-null tail link.
    */
   async #collectChain(
     limit: number,
@@ -3610,12 +3590,9 @@ export class SyncEngine {
     bytes: Uint8Array | null
   ): PassChange {
     const path = typeof target === "string" ? target : target.diskPath;
-    const before = this.#state?.lines?.[typeof target === "string" ? target : target.path];
-    if (bytes === null) {
-      return { path, action, lines: before === undefined ? null : -before };
-    }
-    const after = countLines(bytes);
-    return { path, action, lines: after === null ? null : netLines(before, after) };
+    const before = typeof target === "string" ? undefined : target.ours;
+    const after = bytes === null ? undefined : { lines: countLines(bytes) ?? undefined };
+    return { path, action, lines: changeLines(before, after) };
   }
 
   /**
@@ -4117,11 +4094,28 @@ function mergeOutcomes(a: MergeOutcome, b: MergeOutcome): MergeOutcome {
  * snapshot diff the preview uses, so what a pass reports and what a preview promised cannot
  * drift apart.
  */
+// Absence contributes zero. An existing entry without a count (binary or
+// written before counts were recorded) makes the entire delta unknown.
+function changeLines(before?: { lines?: number }, after?: { lines?: number }): number | null {
+  const old = before ? before.lines : 0;
+  const now = after ? after.lines : 0;
+  return old === undefined || now === undefined ? null : now - old;
+}
+
+function snapshotCounts(
+  files: Record<string, FileEntry>, local?: Record<string, FileEntry>, fetched?: LineCounts
+): LineCounts {
+  const counts = pathMap<number>();
+  for (const [path, entry] of Object.entries(files)) {
+    const count = entry.lines ?? fetched?.[path] ?? (local?.[path]?.h === entry.h ? local[path].lines : undefined);
+    if (count !== undefined) counts[path] = count;
+  }
+  return counts;
+}
+
 function pushedChangesOf(
   before: Record<string, FileEntry>,
-  after: Record<string, FileEntry>,
-  beforeLines: LineCounts | undefined,
-  afterLines: LineCounts
+  after: Record<string, FileEntry>
 ): PassChange[] {
   return diffSnapshot(before, after).map((action) => ({
     path: action.path,
@@ -4129,7 +4123,7 @@ function pushedChangesOf(
       action.action === "add" || action.action === "delete" || action.action === "merge"
         ? action.action
         : "update",
-    lines: lineDelta(action.path, beforeLines, afterLines),
+    lines: changeLines(before[action.path], after[action.path]),
   }));
 }
 

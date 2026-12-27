@@ -73,33 +73,6 @@ export function netLines(old: number | undefined, now: number | undefined): numb
 }
 
 /**
- * The cache a pass that never commits leaves behind: `delta = new - old`, so replaying the
- * deltas onto the old counts reconstructs the new ones without re-reading the vault. Used by
- * pull-only mode, which returns before the snapshot that would otherwise supply fresh counts.
- */
-export function applyLineDeltas(
-  cached: LineCounts | undefined,
-  changes: ReadonlyArray<{ path: string; action: string; lines: number | null }>
-): LineCounts {
-  const out: LineCounts = Object.create(null) as LineCounts;
-  for (const [path, value] of Object.entries(cached ?? {})) out[path] = value;
-  for (const change of changes) {
-    if (change.action === "delete") {
-      delete out[change.path];
-      continue;
-    }
-    // A null delta means the count is unknowable (binary, or no baseline). Dropping the entry
-    // keeps "absent means unknown" true instead of freezing a stale number in place.
-    if (change.lines === null) {
-      delete out[change.path];
-      continue;
-    }
-    out[change.path] = (out[change.path] ?? 0) + change.lines;
-  }
-  return out;
-}
-
-/**
  * The counts to persist for a committed snapshot: fresh counts win, cached ones survive for
  * carried paths this device never scanned, and nothing outside the snapshot is kept.
  */
