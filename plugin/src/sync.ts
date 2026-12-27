@@ -1099,7 +1099,12 @@ export class SyncEngine {
       !requestedScan.fullScan &&
       requestedScan.dirtyPaths.length > 0 &&
       state.inventory !== undefined &&
-      !ambiguousJournal(requestedScan.dirtyPaths, state.inventory);
+      !ambiguousJournal(requestedScan.dirtyPaths, state.inventory) &&
+      // A rebuilt engine can inherit inventory from a wider scan policy.
+      // Do not seed its disk map with a spelling it can no longer pair.
+      Object.entries(baseAliases).every(([path, disk]) =>
+        !this.#notScanned(path) && !this.#notScanned(disk)
+      );
     const buildSnapshot = (): Promise<Snapshot> =>
       this.#buildSnapshot(
         incrementalScan

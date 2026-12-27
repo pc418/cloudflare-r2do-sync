@@ -393,4 +393,18 @@ describe("case aliases", () => {
     expect(server.blobs.get(headFiles()[remote].h)).toEqual(new TextEncoder().encode("new local bytes"));
     expect(store.state?.aliases).toEqual({ [remote]: local });
   });
+
+  it("does not publish a cached disk spelling after narrowing scope", async () => {
+    await pair();
+    const original = headFiles()[remote];
+    // Rebuild from a cache that includes the original disk inventory.
+    store.state!.inventory = Object.fromEntries((await disk.list()).map((file) => [file.path, file]));
+    const limited = device({ excludes: ["Images/**", "images/**"] });
+    disk.set("other.md", "unrelated");
+    limited.markDirty(["other.md"]);
+    await limited.sync();
+    expect(Object.keys(headFiles()).sort()).toEqual([remote, "other.md"]);
+    expect(headFiles()[remote]).toEqual(original);
+    expect(store.state?.aliases).toEqual({});
+  });
 });
