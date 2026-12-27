@@ -536,3 +536,21 @@ describe("stale planned inputs", () => {
     expect(disk.text("p.md")).toBe("base");
   });
 });
+
+it.each(["ordinary", "force", "push", "case"])("reserves empty directory names for %s conflicts", async kind => {
+  await paired();
+  disk.set("p.md", "local");
+  if (kind === "case") disk.rename("p.md", "P.md");
+  peer.set("p.md", "peer");
+  await other.sync();
+  const name = kind === "force" ? "phone" : "peer";
+  const folder = conflictPath("p.md", name, now);
+  disk.folders.add(folder);
+  const engine = device({ mode: kind === "push" ? "push-only" : "two-way" });
+  const [copy] = kind === "force" ? (await engine.forcePull()).parked : (await engine.sync()).conflicts;
+  expect(copy).toBe(conflictPath("p.md", name, now, 2));
+  expect(disk.folders.has(folder)).toBe(true);
+  expect(disk.files.has(folder)).toBe(false);
+  if (kind === "push") expect(head()[copy]).toBeDefined();
+  else expect(disk.text(copy)).toBe(kind === "force" ? "local" : "peer");
+});

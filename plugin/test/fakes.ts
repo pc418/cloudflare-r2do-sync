@@ -86,8 +86,9 @@ export class FakeVault implements VaultAdapter {
     this.files.set(to, f);
   }
 
-  async list(): Promise<VaultFile[]> {
+  async list(foldersSeen?: string[]): Promise<VaultFile[]> {
     this.listCalls++;
+    if (foldersSeen) for (const path of this.folders) foldersSeen.push(path);
     return [...this.files.entries()].map(([path, f]) => ({
       path,
       size: f.data.byteLength,

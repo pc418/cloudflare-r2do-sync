@@ -196,7 +196,8 @@ export class FileChangedError extends Error {
 
 /** Report a known missing or retyped input with FileChangedError, not an I/O error. */
 export interface VaultAdapter {
-  list(): Promise<VaultFile[]>;
+  /** Collect folder names during the same walk when reserving conflict destinations. */
+  list(foldersSeen?: string[]): Promise<VaultFile[]>;
   /** Metadata for one journaled path, or null when it no longer exists. */
   stat(path: string): Promise<VaultFile | null>;
   read(path: string): Promise<Uint8Array>;
@@ -212,7 +213,7 @@ export interface VaultAdapter {
   /**
    * Every folder whose **entire subtree** holds no file, deepest first.
    *
-   * Sync is file-only, so these are invisible to `list()` — the standalone cleanup command is
+   * Sync is file-only, so these are absent from the file inventory — the standalone cleanup command is
    * the only caller, and it needs the whole chain rather than the leaves: `removeFolderIfEmpty`
    * is leaf-only, so a sixteen-deep skeleton is removed by naming every level of it and
    * working upward. A snapshot of a moving filesystem, deliberately: emptiness is re-checked

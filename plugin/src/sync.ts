@@ -665,6 +665,8 @@ interface Snapshot {
   lines: LineCounts;
   /** Every on-disk path, including excluded/skipped ones, for collision-safe planning. */
   occupiedPaths: string[];
+  /** Also reserve empty directories, which have no file to imply their existence. */
+  folders: string[];
   /** All discovered files, including excluded/skipped paths. Device-local, never on the wire. */
   inventory: Record<string, VaultFile>;
 }
@@ -1270,7 +1272,7 @@ export class SyncEngine {
             collisionResolution.files,
             remote.device,
             paths.skippedPaths,
-            local.occupiedPaths
+            local
           );
           pushOnlyConflictFiles = planned.files;
           pushAttemptOutcome.conflicts.push(
@@ -2065,7 +2067,7 @@ export class SyncEngine {
     theirs: Record<string, FileEntry>,
     remoteDevice: string,
     untouchablePaths: Set<string>,
-    occupiedPaths: string[]
+    local: Snapshot
   ): { files: Record<string, FileEntry>; outcome: MergeOutcome } {
     const files = pathMap<FileEntry>();
     const outcome: MergeOutcome = {
@@ -2076,7 +2078,7 @@ export class SyncEngine {
       conflictDetails: [],
     };
     const paths = new Set([...Object.keys(base), ...Object.keys(ours), ...Object.keys(theirs)]);
-    const occupied = reservations({ occupiedPaths }, base, theirs);
+    const occupied = reservations(local, base, theirs);
 
     for (const path of [...paths].sort()) {
       if (this.#notScanned(path) || untouchablePaths.has(path)) continue;
@@ -2276,7 +2278,7 @@ export class SyncEngine {
     if (this.#mode === "push-only") {
       if (remoteFiles !== null && remoteDevice !== null) {
         const planned = this.#planPushOnly(
-          mergeBase, ours, remoteFiles, remoteDevice, paths.skippedPaths, local.occupiedPaths
+          mergeBase, ours, remoteFiles, remoteDevice, paths.skippedPaths, local
         );
         Object.assign(finalFiles, planned.files);
       }
@@ -3703,9 +3705,10 @@ export class SyncEngine {
       options === undefined ? pathMap<VaultFile>() : copyPathMap(options.baseInventory);
     const skipped: SkippedFile[] = [];
     const scan: VaultFileToRead[] = [];
+    const folders: string[] = [];
     let listed: VaultFile[];
     if (options === undefined) {
-      listed = await this.#vault.list();
+      listed = await this.#vault.list(folders);
       for (const file of listed) inventory[file.path] = file;
     } else {
       const stats = await mapPool(options.dirtyPaths, this.#lanes, (path) =>
@@ -3811,7 +3814,7 @@ export class SyncEngine {
       files[item.path] = item.entry;
       if (item.lines !== null) lines[item.path] = item.lines;
     }
-    return { files, skipped, lines, occupiedPaths, inventory };
+    return { files, skipped, lines, occupiedPaths, folders, inventory };
   }
 }
 
@@ -3956,8 +3959,8 @@ function priorBackups(
   return copies;
 }
 
-function reservations(local: Pick<Snapshot, "occupiedPaths">, ...maps: Record<string, FileEntry>[]): Set<string> {
-  const occupied = new Set<string>();
+function reservations(local: Snapshot, ...maps: Record<string, FileEntry>[]): Set<string> {
+  const occupied = new Set(local.folders.map(foldPath));
   for (const path of [...local.occupiedPaths, ...maps.flatMap(map => Object.keys(map))]) {
     occupied.add(foldPath(path));
     for (const dir of ancestorDirs(path)) occupied.add(foldPath(dir));

@@ -17,7 +17,7 @@ export class ObsidianVault implements VaultAdapter {
     this.#lanes = clampLanes(lanes);
   }
 
-  async list(): Promise<VaultFile[]> {
+  async list(foldersSeen?: string[]): Promise<VaultFile[]> {
     const files: VaultFile[] = [];
     let folders = [""];
     while (folders.length > 0) {
@@ -35,6 +35,7 @@ export class ObsidianVault implements VaultAdapter {
       // list() already classifies these as folders. Their own list() call is the fail-loud
       // validation and avoids a redundant stat per directory.
       folders = listings.flatMap((listed) => listed.folders);
+      if (foldersSeen) for (const path of folders) foldersSeen.push(path);
     }
     return files.sort((a, b) => a.path.localeCompare(b.path));
   }
