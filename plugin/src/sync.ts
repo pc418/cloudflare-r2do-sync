@@ -623,9 +623,10 @@ const MAX_COMMIT_ATTEMPTS = 3;
  * re-encrypts every file, so this is deliberately small: a file being written continuously
  * would otherwise loop forever at full cost.
  */
+const MAX_RESCAN_ATTEMPTS = 3;
+
 const MIGRATION_REQUIRED =
   "the configured encryption mode or master key differs from the last synced snapshot; use the explicit migration action";
-const MAX_RESCAN_ATTEMPTS = 3;
 
 /**
  * How far back a pass will walk the remote chain to find the snapshot it last absorbed.
@@ -2094,12 +2095,18 @@ export class SyncEngine {
       });
     }
 
+    // A completed sibling can remove the *other* candidate for a hash.
+    // Don't reinterpret an outstanding ordinary download as a unique move
+    // merely because the first half of the plan has already landed.
+    const outstanding = new Map(pending.filter(intent => !intent.applied).map(intent => [intent.path, intent]));
     const here = movePairs(base, ours);
     const there = movePairs(base, theirs);
     for (const [dest, from] of here) {
       const target = actions.get(dest);
       const source = actions.get(from);
       if (!source || !target || !source.theirs || target.theirs || sameEntry(source.theirs, source.base)) continue;
+      const prior = outstanding.get(from);
+      if (prior?.disk === source.diskPath && prior.remote?.h === source.theirs.h) continue;
       // Our old name stays absent; the remote version of that name is
       // absorbed only when the replacement at our new name lands.
       source.plan = "none";
@@ -2112,6 +2119,8 @@ export class SyncEngine {
       const source = actions.get(from);
       if (!source || !target || !source.ours || target.ours) continue;
       if (!sameEntry(source.ours, source.base)) {
+        const prior = outstanding.get(dest);
+        if (prior && !prior.movedFrom && prior.remote?.h === target.theirs?.h) continue;
         target.source = { path: from, disk: source.diskPath, entry: source.ours };
       }
       source.plan = "delete-local";
@@ -2210,8 +2219,6 @@ export class SyncEngine {
     return { files, outcome };
   }
 
-  /** Save the entire plan before the first mutation. Carry proven prior
-   * results into this plan before recycling their progress log. */
   #reserveCopies(
     plan: PlannedAction[], state: SyncState, local: Snapshot, remoteDevice: string,
     ...incoming: Record<string, FileEntry>[]
@@ -2232,6 +2239,21 @@ export class SyncEngine {
     }
   }
 
+  #shapeChanges(todo: PlannedAction[], local: Snapshot) {
+    for (const { stage } of todo) if (stage && this.#notScanned(stage)) throw changed(stage);
+    const blockers = shapeChanges(todo, local);
+    for (const group of blockers.values()) {
+      for (const folder of group.folders) {
+        if (alwaysSkip(folder, this.#configDir) || this.#isExcluded(`${folder}/`)) {
+          throw new Error(`not a file: ${folder}`);
+        }
+      }
+    }
+    return blockers;
+  }
+
+  /** Save the entire plan before the first mutation. Carry proven prior
+   * results into this plan before recycling their progress log. */
   async #beginPull(state: TrackedState, local: Snapshot, intents: PullIntent[]): Promise<RecordPull> {
     const log = this.#vault.pullLog;
     const pullId = log ? ulid() : undefined;
@@ -2273,8 +2295,7 @@ export class SyncEngine {
     let done = 0;
 
     if (!todo.length) return;
-    const blockers = shapeChanges(todo, local);
-    for (const { stage } of todo) if (stage && this.#notScanned(stage)) throw changed(stage);
+    const blockers = this.#shapeChanges(todo, local);
     const record = await this.#beginPull(state, local, todo.map(action => ({
       path: action.remoteFrom ?? action.path, disk: action.diskPath, remote: action.theirs ?? null,
       movedFrom: action.source?.path, output: action.source?.entry.h, stage: action.stage,
@@ -2462,6 +2483,7 @@ export class SyncEngine {
     );
     if (remoteDevice !== null && remoteFiles !== null) {
       this.#reserveCopies(plan, state, local, remoteDevice, parent, remoteFiles);
+      this.#shapeChanges(plan, local);
     }
     const pull: PreviewAction[] = [];
     for (const a of plan) {
@@ -2472,6 +2494,7 @@ export class SyncEngine {
           break;
         case "take-theirs":
           pull.push({ path: a.diskPath, action: "write" });
+          if (a.stage) delete finalFiles[a.stage];
           finalFiles[a.path] = a.source?.entry ?? a.theirs!;
           break;
         case "merge": {
@@ -3917,6 +3940,7 @@ export class SyncEngine {
     const scan: VaultFileToRead[] = [];
     const folders: string[] = [];
     let listed: VaultFile[];
+    const removed = new Set<string>();
     if (options === undefined) {
       listed = await this.#vault.list(folders);
       for (const file of listed) inventory[file.path] = file;
@@ -3927,6 +3951,7 @@ export class SyncEngine {
       listed = [];
       for (let i = 0; i < options.dirtyPaths.length; i++) {
         const path = options.dirtyPaths[i];
+        if (files[path] && !stats[i]) removed.add(files[path].h);
         delete inventory[path];
         delete files[path];
         delete lines[path];
@@ -4029,8 +4054,12 @@ export class SyncEngine {
     // in the listing. Check the namespace, not the contents, before treating
     // a one-sided journal or a missing tracked file as a real addition/loss.
     const before = this.#state;
+    // A balanced count alone isn't a rename: the journal can contain one
+    // endpoint each from two unrelated moves. Only skip the listing when
+    // every new name has an exact removed counterpart, or nothing moved.
     const verifyNames = options
-      ? Object.keys(options.baseInventory).length !== occupiedPaths.length
+      ? Object.keys(options.baseInventory).length !== occupiedPaths.length ||
+        listed.some(({ path }) => !options.baseInventory[path] && !removed.delete(files[path]?.h))
       : before && Object.keys(before.files).some(path =>
           !this.#notScanned(path) && !inventory[diskPath(path, before.aliases)]);
     if (verifyNames) {
@@ -4340,11 +4369,6 @@ function mergeOutcomes(a: MergeOutcome, b: MergeOutcome): MergeOutcome {
   };
 }
 
-/**
- * What a commit changed on the remote, with net line counts. The action names come from the same
- * snapshot diff the preview uses, so what a pass reports and what a preview promised cannot
- * drift apart.
- */
 // Absence contributes zero. An existing entry without a count (binary or
 // written before counts were recorded) makes the entire delta unknown.
 function changeLines(before?: { lines?: number }, after?: { lines?: number }): number | null {
@@ -4364,6 +4388,11 @@ function snapshotCounts(
   return counts;
 }
 
+/**
+ * What a commit changed on the remote, with net line counts. The action names come from the same
+ * snapshot diff the preview uses, so what a pass reports and what a preview promised cannot
+ * drift apart.
+ */
 function pushedChangesOf(
   before: Record<string, FileEntry>,
   after: Record<string, FileEntry>

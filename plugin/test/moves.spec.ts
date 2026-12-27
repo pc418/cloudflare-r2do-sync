@@ -154,3 +154,64 @@ it.each([true, false])("keeps one spelling when an edit follows a case change (r
     expect(v.text([...v.files.keys()][0])).toBe("edited");
   }
 });
+
+it("does not mistake two unrelated event endpoints for a complete journal", async () => {
+  await seed({ "a.md": "first", "b.md": "second" });
+  disk.rename("a.md", "c.md");
+  disk.rename("b.md", "d.md");
+  const engine = device();
+  engine.markDirty(["a.md", "d.md"]);
+  await engine.sync();
+  expect(names()).toEqual(["c.md", "d.md"]);
+});
+
+it("replans a move after losing the commit race to an edit", async () => {
+  await seed();
+  disk.rename("a.md", "b.md");
+  peer.set("a.md", "edited");
+  let raced = false;
+  const engine = device({ onCheckpoint: async phase => {
+    if (phase === "commit" && !raced) {
+      raced = true;
+      await other.sync();
+    }
+  } });
+  await engine.sync();
+  expect(names()).toEqual(["b.md"]);
+  expect(disk.text("b.md")).toBe("edited");
+});
+
+it("rechecks the new copy before trashing the only local edit", async () => {
+  await seed();
+  peer.rename("a.md", "b.md");
+  disk.set("a.md", "edited");
+  await other.sync();
+  const remove = disk.remove.bind(disk);
+  disk.remove = async (path, check) => {
+    disk.set("b.md", "different");
+    await remove(path, check);
+  };
+  await device().sync();
+  expect(disk.text("a.md")).toBe("edited");
+  expect(disk.text("b.md")).toBe("different");
+});
+
+it.each([true, false])("a partial pull does not turn an ambiguous move into a unique one (remote: %s)", async remoteMove => {
+  await seed({ "a.md": "base", "b.md": "base" });
+  const [mover, editor] = remoteMove ? [peer, disk] : [disk, peer];
+  mover.delete("a.md");
+  mover.rename("b.md", "z.md");
+  if (!remoteMove) editor.set("a.md", "other edit");
+  editor.set("b.md", "edited");
+  await other.sync();
+  const write = disk.write.bind(disk);
+  disk.write = async (path, bytes, check) => {
+    if (path === (remoteMove ? "z.md" : "b.md")) throw new Error("interrupted");
+    await write(path, bytes, check);
+  };
+  await expect(device({ lanes: 1 }).sync()).rejects.toThrow("interrupted");
+  disk.write = write;
+  await device().sync();
+  expect(disk.text("b.md")).toBe("edited");
+  expect(disk.text("z.md")).toBe("base");
+});

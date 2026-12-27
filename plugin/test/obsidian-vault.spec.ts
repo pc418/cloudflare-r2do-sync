@@ -499,6 +499,7 @@ it.each(["D", "D/k"])("recovers a transported edit when %s conflicts with its ol
   };
   await expect(device().sync()).rejects.toThrow("interrupted");
   adapter.writeBinary = write;
+  expect((await device().preview()).push).toEqual([{ path: destination, action: "update" }]);
   await device().sync();
   expect(new TextDecoder().decode(await adapter.readBinary(destination))).toBe("edited");
   expect((await vault(adapter).list()).map(item => item.path)).toEqual([destination]);
