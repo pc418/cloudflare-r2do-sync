@@ -214,6 +214,8 @@ export interface PullIntent {
   remote: FileEntry | null;
   /** For a keep-both merge the remote bytes can land here instead. */
   copy?: string;
+  /** A local backup can land before its canonical replacement. */
+  backup?: { path: string; hash: string };
   /** A settled lane in a partially failed pool. */
   applied?: boolean;
 }

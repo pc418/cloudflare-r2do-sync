@@ -857,7 +857,7 @@ interface ForcePullPlan extends ForcePullSummary {
   local: Snapshot;
   base: SyncState;
   target: SyncState;
-  occupied: Set<string>;
+  backups: Map<string, string>;
   files: Record<string, FileEntry>;
 }
 
@@ -1317,10 +1317,12 @@ export class SyncEngine {
           if (!keepLocal) {
             if (checkpoint) await checkpoint("merge");
             const occupied = reservations(local, remoteFiles, collisionResolution.files);
+            const backups = priorBackups(reconcile, local, remoteFiles, collisionResolution.files);
             for (const action of plan) {
               if (action.plan !== "merge" || this.#conflictMode !== "keep-both") continue;
               const device = parkOurs(action) ? this.#deviceName : remote.device;
-              action.copy = reserveConflict(occupied, action.diskPath, device, this.#now());
+              action.copy = (parkOurs(action) ? backups.get(action.diskPath) : undefined) ??
+                reserveConflict(occupied, action.diskPath, device, this.#now());
             }
             try {
               await this.#executePlan(plan, reconcile, local, deleted, outcome);
@@ -2124,6 +2126,7 @@ export class SyncEngine {
     await this.#beginPull(state, local, todo.map(action => ({
       path: action.path, disk: action.diskPath, remote: action.theirs ?? null,
       copy: action.copy && !parkOurs(action) ? action.copy : undefined,
+      backup: action.copy && parkOurs(action) ? { path: action.copy, hash: action.ours!.h } : undefined,
     })));
     const each: MergeOutcome[] = [];
     const run = mapPool(todo, this.#lanes, async (action, index) => {
@@ -2145,7 +2148,7 @@ export class SyncEngine {
           break;
         }
         case "merge":
-          await this.#mergeOne(action, out);
+          await this.#mergeOne(action, local, out);
           break;
       }
       each[index] = out;
@@ -2325,8 +2328,11 @@ export class SyncEngine {
   // A newly eligible path is a remote addition even on an unchanged head.
   // Push-only has not absorbed a competing parent until its CAS succeeds.
   #needsPlan(state: SyncState, head: string): boolean {
-    return state.lastSyncedHead !== head || state.pendingPull !== undefined || state.remoteOnly === undefined ||
-      state.remoteOnly.some(path => !this.#notScanned(path));
+    if (state.lastSyncedHead !== head || state.pendingPull) return true;
+    if (state.remoteOnly) return state.remoteOnly.some(path => !this.#notScanned(path));
+    // Old states without a complete inventory cannot prove that a missing
+    // file was ever here. An empty parent has nothing to reconcile.
+    return Object.keys(state.files).some(path => !Object.hasOwn(state.inventory ?? {}, diskPath(path, state.aliases)));
   }
 
   /**
@@ -3186,6 +3192,16 @@ export class SyncEngine {
     }
     const before = toDisk(tracked, base.aliases);
     const protectedPaths = new Set(resolved.protectedLocalPaths);
+    const backups = priorBackups(base, local, remote, files);
+    for (const copy of backups.values()) protectedPaths.add(copy);
+    const park = Object.keys(local.files).filter(path =>
+      !protectedPaths.has(path) && !sameEntry(local.files[path], files[path]) &&
+      !sameEntry(local.files[path], before[path])
+    ).sort();
+    const occupied = reservations(local, remote, files);
+    for (const path of park) {
+      if (!backups.has(path)) backups.set(path, reserveConflict(occupied, path, this.#deviceName, this.#now()));
+    }
     return {
       head: manifest.id,
       files,
@@ -3198,15 +3214,12 @@ export class SyncEngine {
           !Object.hasOwn(files, diskPath(path, paths.aliases))
         ),
       },
-      occupied: reservations(local, remote, files),
+      backups,
       write: Object.keys(files).length,
       remove: Object.keys(local.files).filter((path) =>
         !protectedPaths.has(path) && !Object.hasOwn(files, path)
       ).sort(),
-      park: Object.keys(local.files).filter((path) =>
-        !protectedPaths.has(path) && !sameEntry(local.files[path], files[path]) &&
-        !sameEntry(local.files[path], before[path])
-      ).sort(),
+      park,
     };
   }
 
@@ -3231,10 +3244,14 @@ export class SyncEngine {
         if (files[disk]) intents.push({ path, disk, remote });
       }
       for (const path of remove) intents.push({ path, disk: path, remote: null });
+      for (const intent of intents) {
+        const copy = plan.backups.get(intent.disk);
+        if (copy) intent.backup = { path: copy, hash: local.files[intent.disk].h };
+      }
       await this.#beginPull(plan.base, local, intents);
       for (const path of plan.park) {
-        const copy = reserveConflict(plan.occupied, path, this.#deviceName, this.#now());
-        await this.#park(copy, await this.#readExpected(path, local.files[path]));
+        const copy = plan.backups.get(path)!;
+        await this.#park(copy, await this.#readExpected(path, local.files[path]), local);
         parked.push(copy);
       }
     }
@@ -3401,7 +3418,14 @@ export class SyncEngine {
     return bytes;
   }
 
-  async #park(copy: string, bytes: Uint8Array): Promise<void> {
+  async #park(copy: string, bytes: Uint8Array, local: Snapshot): Promise<void> {
+    // The only occupied destination a reservation can return is this pull's
+    // verified backup. Recheck it rather than overwriting it on replay.
+    if (local.files[copy]) {
+      if (await sha256Hex(bytes) !== local.files[copy].h) throw changed(copy);
+      await this.#expect(copy, local.files[copy])();
+      return;
+    }
     await this.#vault.write(copy, bytes, this.#expect(copy));
   }
 
@@ -3409,7 +3433,7 @@ export class SyncEngine {
     await this.#vault.write(diskPath, bytes, this.#expect(diskPath, ours));
   }
 
-  async #mergeOne(action: PlannedAction, out: MergeOutcome): Promise<void> {
+  async #mergeOne(action: PlannedAction, local: Snapshot, out: MergeOutcome): Promise<void> {
     const { diskPath: path, base } = action;
     const ours = action.ours!;
     const theirs = action.theirs!;
@@ -3457,7 +3481,7 @@ export class SyncEngine {
       // Attachments get last-writer-wins, with the loser parked beside it.
       const loser = action.copy!;
       const oursBytes = await this.#readExpected(path, ours);
-      await this.#park(loser, oursBytes);
+      await this.#park(loser, oursBytes, local);
       await this.#writePlanned(action, theirsBytes);
       out.conflicts.push(loser);
       out.conflictDetails.push({ path, copy: loser, kept: "theirs", ...sides });
@@ -3468,7 +3492,7 @@ export class SyncEngine {
     } else {
       const copy = action.copy!;
       await this.#expect(path, ours)();
-      await this.#park(copy, theirsBytes);
+      await this.#park(copy, theirsBytes, local);
       out.conflicts.push(copy);
       out.conflictDetails.push({ path, copy, kept: "ours", ...sides });
       // The copy is a file that appeared here because of the remote, so it belongs on the
@@ -3883,6 +3907,21 @@ function changed(path: string): FileChangedError {
 
 function parkOurs(action: PlannedAction): boolean {
   return !isMergeableText(action.diskPath) && action.theirs!.mtime > action.ours!.mtime;
+}
+
+function priorBackups(
+  state: SyncState, local: Snapshot, ...incoming: Record<string, FileEntry>[]
+): Map<string, string> {
+  const copies = new Map<string, string>();
+  if (!state.pendingPull) return copies;
+  const reserved = new Set(incoming.flatMap(map => Object.keys(map)).map(foldPath));
+  for (const { disk, backup } of state.pendingPull) {
+    if (backup && local.files[disk]?.h === backup.hash &&
+      local.files[backup.path]?.h === backup.hash && !reserved.has(foldPath(backup.path))) {
+      copies.set(disk, backup.path);
+    }
+  }
+  return copies;
 }
 
 function reservations(local: Snapshot, ...maps: Record<string, FileEntry>[]): Set<string> {

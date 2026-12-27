@@ -299,6 +299,37 @@ describe("absorption", () => {
     expect([...disk.files.keys()]).toEqual(["moved.md"]);
   });
 
+  it.each(["force", "ordinary"])("reuses a verified local backup after an interrupted %s pull", async mode => {
+    peer.set("p.bin", "base");
+    await other.sync();
+    await device().sync();
+    disk.set("p.bin", "ours");
+    peer.set("p.bin", "theirs", now + 100);
+    await other.sync();
+    const write = disk.write.bind(disk);
+    const spy = vi.spyOn(disk, "write").mockImplementation(async (path, bytes, check) => {
+      if (path === "p.bin") throw new Error("interrupted");
+      await write(path, bytes, check);
+    });
+    const run = () => mode === "force" ? device().forcePull() : device().sync();
+    await expect(run()).rejects.toThrow("interrupted");
+    spy.mockRestore();
+    const names = [...disk.files.keys()];
+    expect(names).toHaveLength(2);
+    await run();
+    expect([...disk.files.keys()]).toEqual(names);
+    expect(disk.text(names[1])).toBe("ours");
+    expect(disk.text("p.bin")).toBe("theirs");
+  });
+
+  it("keeps single-file restores out of an in-flight pass", async () => {
+    await paired();
+    const engine = device();
+    const pass = engine.sync();
+    await expect(engine.restoreFile(server.head!, "p.md")).rejects.toThrow(/already running/);
+    await pass;
+  });
+
   it("asks before adopting or refilling an unexpectedly empty remote", async () => {
     await paired();
     const previous = server.head;
