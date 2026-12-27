@@ -15,8 +15,8 @@
  */
 import { globToRegExp } from "../../plugin/src/paths";
 import type { FileEntry } from "../../plugin/src/types";
-import type { SearchIndex } from "./index-store";
-import { BLOB_BUDGET, CONTEXT_DEFAULT, CONTEXT_MAX, search } from "./search";
+import { optionalIndex, type SearchIndex } from "./index-store";
+import { BLOB_BUDGET, CONTEXT_DEFAULT, CONTEXT_MAX, isProbablyText, MAX_FILE_BYTES, prepareSearch, search } from "./search";
 import { daysBefore, formatDay, formatMinute, civilIn, localMidnight, instantOf, UTC, weekdayOf } from "./tz";
 import { VaultError, type VaultView } from "./vault";
 import type { WriteOp } from "./write";
@@ -33,6 +33,7 @@ export interface ToolContext {
    * copy of anything.
    */
   index?: SearchIndex;
+  generation?: string;
   /**
    * The vault's timezone, an IANA name. Every rendered date and every day boundary uses it.
    *
@@ -458,7 +459,7 @@ export async function callTool(
     // plaintext, so once the policy has moved they are dropped now — not whenever a search
     // next happens to catch up past them.
     const policy = ctx.view.policyFingerprint;
-    if (ctx.index !== undefined && policy !== null) ctx.index.retainPolicy(policy);
+    if (policy !== null) optionalIndex(() => ctx.index?.retainPolicy(policy));
   }
 }
 
@@ -469,44 +470,47 @@ async function runTool(
 ): Promise<string> {
   switch (name) {
     case "search": {
+      const index = ctx.index;
+      const generation = ctx.generation ?? optionalIndex(() => index?.beginSearch());
       const { files, head, policy } = await ctx.view.snapshot();
       const query = asString(args, "query");
-      const folder = optional(args, "folder");
       const glob = optional(args, "glob");
-      const maxResults = asInt(args, "max_results", 20);
-      // DO SQLite has `LIKE` and no regular expressions, so the index cannot answer this mode
-      // at all — it is the scan or nothing. Stated in the field description rather than left
-      // for the caller to infer from a slow call.
       const regex = asBool(args, "regex");
-      // Clamped rather than refused: an out-of-range number is a preference, not a mistake
-      // worth failing a search over.
-      const context = asInt(args, "context", CONTEXT_DEFAULT);
+      const plan = prepareSearch(query, {
+        folder: optional(args, "folder"),
+        glob: glob === undefined ? null : globToRegExp(glob),
+        maxResults: asInt(args, "max_results", 20),
+        context: asInt(args, "context", CONTEXT_DEFAULT),
+        regex,
+      });
 
-      // The index answers the whole vault with no network; the scan sees only a budget's
-      // worth. Prefer the index, but only while it describes exactly this head — a stale one
-      // would answer confidently about notes that have since changed.
-      // Head AND policy: `files` is a function of both, so the index must be keyed on both.
+      // Only a current index under this exact policy can answer. Regex is always
+      // scanned. Keep argument validation and authoritative reads outside cache guards.
       const key = { head, policy };
-      let result;
-      if (!regex && ctx.index !== undefined && ctx.index.isCurrent(key)) {
-        result = ctx.index.query(query, {
-          folder,
-          glob: glob === undefined ? null : globToRegExp(glob),
-          maxResults,
-          context,
-        });
-      } else {
-        result = await search(ctx.view, files, query, { folder, glob, maxResults, regex, context });
-        // Advance the index on the way out, so repeated questions converge on the complete
-        // answer instead of paying for the scan forever — but out of what the scan LEFT.
-        // Two separately-reasonable budgets in one invocation is how the limit gets blown.
-        if (ctx.index !== undefined) {
-          await ctx.index.catchUp(ctx.view, key, files, { budget: BLOB_BUDGET - result.spent });
+      let result = optionalIndex(() =>
+        !regex && index?.isCurrent(key) ? index.query(plan) : undefined
+      );
+      if (result === undefined) {
+        result = await search(ctx.view, files, plan);
+        if (index !== undefined && generation !== undefined) {
+          try {
+            await index.catchUp(ctx.view, key, files, { budget: BLOB_BUDGET - result.spent, generation });
+          } catch {
+            console.warn("Search index catch-up failed");
+          }
         }
+      } else {
+        // Oversized text notes are absent even from a fully built index.
+        const skipped = Object.keys(files).filter((path) =>
+          files[path].size > MAX_FILE_BYTES && isProbablyText(path) && plan.includes(path)
+        ).length;
+        result.candidates += skipped;
+        result.more ||= skipped > 0;
       }
+      const completeIndex = result.source === "index" && result.scanned === result.candidates;
       if (result.hits.length === 0) {
         const where =
-          result.source === "index"
+          completeIndex
             ? `No match in all ${result.scanned} searched.`
             : `No match in ${result.scanned}/${result.candidates} searched${
                 result.more ? ", budget hit — no answer, not no match" : ""
@@ -517,7 +521,7 @@ async function runTool(
         .map((hit) => `${hit.path}:${hit.line}\n${hit.context.map((l) => `    ${l}`).join("\n")}`)
         .join("\n\n");
       const note =
-        result.source === "index"
+        completeIndex
           ? `\n\n(all ${result.scanned} searched${result.more ? "; more matches than returned — raise max_results" : ""})`
           : result.more
             ? `\n\n(${result.scanned}/${result.candidates} searched, budget hit)`

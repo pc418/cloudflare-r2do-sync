@@ -7,7 +7,6 @@
  * silently truncates reads as "there is nothing else", which is the one answer a search must
  * never give by accident.
  */
-import { globToRegExp } from "../../plugin/src/paths";
 import type { FileEntry } from "../../plugin/src/types";
 import type { VaultView } from "./vault";
 
@@ -108,23 +107,36 @@ export function isProbablyText(path: string): boolean {
   return TEXT_RE.test(path);
 }
 
-export function candidatePaths(
-  files: Record<string, FileEntry>,
-  opts: { folder?: string; glob?: string } = {}
-): string[] {
+/** One interpretation of the request, before choosing SQLite or the network. */
+export function prepareSearch(query: string, opts: {
+  folder?: string;
+  glob?: RegExp | null;
+  maxResults: number;
+  regex?: boolean;
+  context?: number;
+}) {
   const folder = opts.folder?.replace(/\/+$/, "");
-  const glob = opts.glob === undefined ? null : globToRegExp(opts.glob);
-  return Object.keys(files)
-    .filter((path) => {
-      if (!isProbablyText(path)) return false;
-      if (files[path].size > MAX_FILE_BYTES) return false;
-      if (folder !== undefined && folder !== "" && !path.startsWith(`${folder}/`)) return false;
-      if (glob !== null && !glob.test(path)) return false;
-      return true;
-    })
-    // Newest first: with a budget that can bind, the order decides which half of the vault
-    // gets looked at, and recent notes are what a question is usually about.
-    .sort((a, b) => files[b].mtime - files[a].mtime || a.localeCompare(b));
+  return {
+    query,
+    matches: matcherFor(query, opts.regex === true),
+    includes: (path: string) =>
+      (!folder || path.startsWith(`${folder}/`)) && (opts.glob == null || opts.glob.test(path)),
+    maxResults: Math.max(1, Math.min(opts.maxResults, 100)),
+    context: opts.context ?? CONTEXT_DEFAULT,
+  };
+}
+
+export type SearchPlan = ReturnType<typeof prepareSearch>;
+
+/** True only on an actual extra hit, including one in the last file. */
+export function collectLines(plan: SearchPlan, hits: SearchHit[], path: string, text: string): boolean {
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    if (!plan.matches(lines[i])) continue;
+    if (hits.length >= plan.maxResults) return true;
+    hits.push({ path, line: i + 1, text: lines[i], context: contextLines(lines, i, plan.context) });
+  }
+  return false;
 }
 
 /**
@@ -157,23 +169,11 @@ function matcherFor(query: string, regex: boolean): (line: string) => boolean {
 export async function search(
   view: VaultView,
   files: Record<string, FileEntry>,
-  query: string,
-  opts: {
-    folder?: string;
-    glob?: string;
-    maxResults?: number;
-    budget?: number;
-    /** Compile the query as a regular expression instead of matching it as a substring. */
-    regex?: boolean;
-    /** Lines of context either side of each match (default 0: the matched line alone). */
-    context?: number;
-  } = {}
+  plan: SearchPlan
 ): Promise<SearchResult> {
-  const maxResults = Math.max(1, Math.min(opts.maxResults ?? 20, 100));
-  const fileBudget = Math.min(opts.budget ?? MAX_SCAN_FILES, MAX_SCAN_FILES);
-  const matches = matcherFor(query, opts.regex === true);
-
-  const candidates = candidatePaths(files, opts);
+  const candidates = Object.keys(files)
+    .filter((path) => isProbablyText(path) && plan.includes(path))
+    .sort((a, b) => files[b].mtime - files[a].mtime || a.localeCompare(b));
   const hits: SearchHit[] = [];
   let scanned = 0;
   let spent = 0;
@@ -182,15 +182,15 @@ export async function search(
 
   for (const path of candidates) {
     // `spent`, not `scanned`: the budget is subrequests, and a failed one is still gone.
-    if (spent >= fileBudget || bytes >= MAX_SCAN_BYTES) {
-      more = true;
-      break;
-    }
-    if (hits.length >= maxResults) {
+    if (spent >= MAX_SCAN_FILES || bytes >= MAX_SCAN_BYTES) {
       more = true;
       break;
     }
     const entry = files[path];
+    if (entry.size > MAX_FILE_BYTES) {
+      more = true;
+      continue;
+    }
     let text: string;
     spent++;
     try {
@@ -204,15 +204,9 @@ export async function search(
     scanned++;
     bytes += entry.size;
 
-    const lines = text.split("\n");
-    for (let i = 0; i < lines.length && hits.length < maxResults; i++) {
-      if (!matches(lines[i])) continue;
-      hits.push({
-        path,
-        line: i + 1,
-        text: lines[i],
-        context: contextLines(lines, i, opts.context ?? CONTEXT_DEFAULT),
-      });
+    if (collectLines(plan, hits, path, text)) {
+      more = true;
+      break;
     }
   }
 

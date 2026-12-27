@@ -21,8 +21,8 @@
  */
 import type { FileEntry } from "../../plugin/src/types";
 import {
-  contextLines,
-  CONTEXT_DEFAULT,
+  collectLines,
+  type SearchPlan,
   isProbablyText,
   MAX_FILE_BYTES,
   type SearchHit,
@@ -59,19 +59,37 @@ export interface IndexStatus {
   pending: number;
 }
 
+/** Only cache operations belong here. Policy reads and admin operations must fail loudly. */
+export function optionalIndex<T>(operation: () => T): T | undefined {
+  try {
+    return operation();
+  } catch {
+    console.warn("Search index unavailable");
+    return undefined;
+  }
+}
+
 export class SearchIndex {
   readonly #sql: SqlStorage;
 
   constructor(sql: SqlStorage) {
     this.#sql = sql;
-    this.#sql.exec(`
-      CREATE TABLE IF NOT EXISTS notes (
-        path TEXT PRIMARY KEY,
-        hash TEXT NOT NULL,
-        content TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS index_meta (k TEXT PRIMARY KEY, v TEXT);
-    `);
+    this.#sql.exec("CREATE TABLE IF NOT EXISTS index_meta (k TEXT PRIMARY KEY, v TEXT)");
+    // Old rows may represent a failed read as empty content with a valid hash.
+    // They cannot be migrated by merely adding the folded text column.
+    if (this.#meta("format") !== "2") {
+      this.#sql.exec(`
+        DELETE FROM index_meta;
+        DROP TABLE IF EXISTS notes;
+        CREATE TABLE notes (
+          path TEXT PRIMARY KEY,
+          hash TEXT NOT NULL,
+          content TEXT NOT NULL,
+          folded TEXT NOT NULL
+        );
+      `);
+      this.#setMeta("format", "2");
+    }
   }
 
   #meta(key: string): string | null {
@@ -86,16 +104,15 @@ export class SearchIndex {
 
   /** Forgets everything. The next search rebuilds; nothing is lost because nothing is only here. */
   drop(): void {
+    // Fence in-flight scans and invalidate the stamp before touching plaintext.
+    this.beginSearch();
+    this.#sql.exec("DELETE FROM index_meta WHERE k NOT IN ('generation', 'format')");
     this.#sql.exec("DELETE FROM notes");
-    // Everything but the build generation, which keeps counting up across a drop — and moves on
-    // here too, so a build in flight when the index was dropped (by a policy change seen from
-    // any tool) cannot write its now-excluded rows back afterwards.
-    this.#sql.exec("DELETE FROM index_meta WHERE k <> 'generation'");
-    this.#claimGeneration();
   }
 
   /**
-   * Claims the index for one build, superseding every build still in flight.
+   * Claim before fetching the snapshot, not just before building: a drop or a newer
+   * search during the scan must supersede the old search too.
    *
    * A catch-up awaits blob fetches, and a Durable Object's input gate opens across them, so a
    * second search can run its own catch-up meanwhile — under a policy that has since narrowed.
@@ -103,7 +120,7 @@ export class SearchIndex {
    * an older build resuming after the newer one recorded its policy can neither insert a row the
    * new policy excludes nor stamp the head.
    */
-  #claimGeneration(): string {
+  beginSearch(): string {
     const next = String(Number(this.#meta("generation") ?? "0") + 1);
     this.#setMeta("generation", next);
     return next;
@@ -124,8 +141,8 @@ export class SearchIndex {
   retainPolicy(policy: string): void {
     const stored = this.#meta("policy");
     if (stored === policy) return;
-    if (stored === null && this.#rowCount() === 0) return;
     this.drop();
+    this.#setMeta("policy", policy);
   }
 
   #rowCount(): number {
@@ -134,7 +151,7 @@ export class SearchIndex {
 
   status(files?: Record<string, FileEntry>): IndexStatus {
     const rows = this.#rowCount();
-    const pending = files === undefined ? 0 : this.#outstanding(files).length;
+    const pending = files === undefined ? Number(this.#meta("pending") ?? 0) : this.#outstanding(files).length;
     return { head: this.#meta("head"), rows, pending };
   }
 
@@ -160,45 +177,40 @@ export class SearchIndex {
     view: BlobReader,
     key: IndexKey,
     files: Record<string, FileEntry>,
-    opts: { budget?: number } = {}
+    opts: { budget?: number; generation?: string } = {}
   ): Promise<boolean> {
-    // Before anything is read or written: rows from another policy are not reused, and the
-    // policy is recorded before the first row so no row ever exists without one.
+    if (opts.generation !== undefined && !this.#holds(opts.generation)) return false;
     this.retainPolicy(key.policy);
-    this.#setMeta("policy", key.policy);
-    const generation = this.#claimGeneration();
+    const generation = this.beginSearch();
+    this.#setMeta("head", null);
     const budget = Math.max(0, Math.min(opts.budget ?? INDEX_CHUNK, INDEX_CHUNK));
-    // Paths that left the vault, or stopped being indexable, go first: it is cheap and keeps a
-    // deleted note from answering a later search.
     const live = new Set(Object.keys(files).filter((p) => indexable(p, files[p])));
     for (const row of this.#sql.exec<{ path: string }>("SELECT path FROM notes").toArray()) {
       if (!live.has(row.path)) this.#sql.exec("DELETE FROM notes WHERE path = ?", row.path);
     }
 
     const outstanding = this.#outstanding(files);
-    for (const path of outstanding.slice(0, budget)) {
-      let text: string;
-      try {
-        text = new TextDecoder().decode(await view.read(files[path]));
-      } catch {
-        // One unreadable blob must not stall the whole build forever. Record the hash with
-        // empty content so the path stops being outstanding; a later edit re-reads it.
-        text = "";
-      }
-      // The only await is above: from here to the next one nothing can interleave, so this
-      // check covers the insert, and the last one covers the head stamp below.
+    let pending = outstanding.length;
+    this.#setMeta("pending", String(pending));
+    // Rotate past failures, even a whole chunk of them. No placeholder row:
+    // a failed read must still be outstanding on the next lap, even at the same head.
+    const start = Math.max(0, outstanding.indexOf(this.#meta("next") ?? ""));
+    const count = Math.min(pending, budget);
+    for (let i = 0; i < count; i++) {
+      const path = outstanding[(start + i) % outstanding.length];
+      const bytes = await view.read(files[path]).catch(() => null);
       if (!this.#holds(generation)) return false;
+      if (bytes === null) continue;
+      const text = new TextDecoder().decode(bytes);
       this.#sql.exec(
-        "INSERT OR REPLACE INTO notes (path, hash, content) VALUES (?, ?, ?)",
-        path,
-        files[path].h,
-        text
+        "INSERT OR REPLACE INTO notes (path, hash, content, folded) VALUES (?, ?, ?, ?)",
+        path, files[path].h, text, fold(text)
       );
+      this.#setMeta("pending", String(--pending));
     }
-
-    const complete = outstanding.length <= budget;
-    this.#setMeta("head", complete ? key.head : null);
-    return complete;
+    this.#setMeta("next", count < outstanding.length ? outstanding[(start + count) % outstanding.length] : null);
+    if (pending === 0) this.#setMeta("head", key.head);
+    return pending === 0;
   }
 
   /**
@@ -219,47 +231,29 @@ export class SearchIndex {
    * what a token-based index would quietly change. The scan is in-process over content already
    * in memory-mapped storage, so it costs a fraction of one blob fetch.
    */
-  query(
-    query: string,
-    opts: { folder?: string; glob?: RegExp | null; maxResults: number; context?: number }
-  ): SearchResult {
-    const rows = this.#sql
-      .exec<{ path: string; content: string }>(
-        "SELECT path, content FROM notes WHERE content LIKE ? ESCAPE '\\' ORDER BY path",
-        `%${escapeLike(query)}%`
-      )
-      .toArray();
-
-    const folder = opts.folder?.replace(/\/+$/, "");
-    const needle = query.toLowerCase();
+  query(plan: SearchPlan): SearchResult {
+    // SQLite LIKE folds ASCII only. Fold both sides in JavaScript and recheck each
+    // line with the scan predicate. Stream the cursor instead of buffering the vault.
+    const rows = this.#sql.exec<{ path: string; content: string }>(
+      "SELECT path, content FROM notes WHERE folded LIKE ? ESCAPE '\\' ORDER BY path",
+      `%${escapeLike(fold(plan.query))}%`
+    );
     const hits: SearchHit[] = [];
-    let matchedFiles = 0;
     let more = false;
-
     for (const row of rows) {
-      if (folder !== undefined && folder !== "" && !row.path.startsWith(`${folder}/`)) continue;
-      if (opts.glob != null && !opts.glob.test(row.path)) continue;
-      matchedFiles++;
-      if (hits.length >= opts.maxResults) {
+      if (!plan.includes(row.path)) continue;
+      if (collectLines(plan, hits, row.path, row.content)) {
         more = true;
-        continue;
-      }
-      const lines = row.content.split("\n");
-      for (let i = 0; i < lines.length && hits.length < opts.maxResults; i++) {
-        if (!lines[i].toLowerCase().includes(needle)) continue;
-        hits.push({
-          path: row.path,
-          line: i + 1,
-          text: lines[i],
-          context: contextLines(lines, i, opts.context ?? CONTEXT_DEFAULT),
-        });
+        break;
       }
     }
-
     const total = this.#rowCount();
-    return { hits, scanned: total, spent: 0, candidates: matchedFiles, more, source: "index" };
+    return { hits, scanned: total, spent: 0, candidates: total, more, source: "index" };
   }
 }
+
+// LIKE stops at NUL. A collision here is harmless: collectLines checks the original.
+const fold = (text: string) => text.toLowerCase().replaceAll("\0", "\uFFFD");
 
 /** Text, and small enough to be worth holding. Mirrors what the bounded scan would look at. */
 function indexable(path: string, entry: FileEntry): boolean {

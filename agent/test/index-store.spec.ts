@@ -2,6 +2,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
 import type { FileEntry } from "../../plugin/src/types";
 import { SearchIndex, INDEX_CHUNK, type BlobReader } from "../src/index-store";
+import { prepareSearch } from "../src/search";
 import type { AgentState } from "../src/agent-state";
 
 /** Runs `body` against a real Durable Object's SQLite, which is the point of these tests. */
@@ -47,7 +48,7 @@ describe("search index", () => {
       expect(index.isCurrent(k("HEAD1"))).toBe(true);
       expect(blobs.reads.length).toBe(2);
 
-      const result = index.query("gamma", { maxResults: 10 });
+      const result = index.query(prepareSearch("gamma", { maxResults: 10 }));
       expect(result.hits.map((h) => `${h.path}:${h.line}`).sort()).toEqual(["Projects/b.md:3", "a.md:2"]);
       // Answering came out of SQLite; nothing else was fetched.
       expect(blobs.reads.length).toBe(2);
@@ -63,8 +64,8 @@ describe("search index", () => {
       // Only b.md changed.
       expect(await index.catchUp(blobs, k("HEAD2"), { "a.md": entry("h1"), "b.md": entry("h2b") })).toBe(true);
       expect(blobs.reads).toEqual(["h2b"]);
-      expect(index.query("revised", { maxResults: 10 }).hits[0].path).toBe("b.md");
-      expect(index.query("two\n", { maxResults: 10 }).hits.length).toBe(0);
+      expect(index.query(prepareSearch("revised", { maxResults: 10 })).hits[0].path).toBe("b.md");
+      expect(index.query(prepareSearch("two\n", { maxResults: 10 })).hits.length).toBe(0);
     });
   });
 
@@ -72,10 +73,10 @@ describe("search index", () => {
     await withIndex(async (index) => {
       const blobs = reader({ h1: "keep me\n", h2: "delete me\n" });
       await index.catchUp(blobs, k("HEAD1"), { "a.md": entry("h1"), "gone.md": entry("h2") });
-      expect(index.query("delete me", { maxResults: 10 }).hits.length).toBe(1);
+      expect(index.query(prepareSearch("delete me", { maxResults: 10 })).hits.length).toBe(1);
 
       await index.catchUp(blobs, k("HEAD2"), { "a.md": entry("h1") });
-      expect(index.query("delete me", { maxResults: 10 }).hits.length).toBe(0);
+      expect(index.query(prepareSearch("delete me", { maxResults: 10 })).hits.length).toBe(0);
       expect(index.status().rows).toBe(1);
     });
   });
@@ -107,9 +108,18 @@ describe("search index", () => {
   it("survives an unreadable blob instead of stalling on it forever", async () => {
     await withIndex(async (index) => {
       const blobs = reader({ h1: "fine\n" });
-      expect(await index.catchUp(blobs, k("HEAD1"), { "a.md": entry("h1"), "broken.md": entry("missing") })).toBe(true);
-      expect(index.isCurrent(k("HEAD1"))).toBe(true);
-      expect(index.query("fine", { maxResults: 10 }).hits.length).toBe(1);
+      const files = { "broken.md": entry("missing", { mtime: 2e12 }), "a.md": entry("h1") };
+      for (let i = 0; i < 2; i++) {
+        expect(await index.catchUp(blobs, k("HEAD1"), files, { budget: 1 })).toBe(false);
+        expect(index.isCurrent(k("HEAD1"))).toBe(false);
+      }
+      expect(blobs.reads).toEqual(["missing", "h1"]);
+      expect(index.status().pending).toBe(1);
+      expect(index.query(prepareSearch("fine", { maxResults: 10 })).hits.length).toBe(1);
+      const retry = reader({ missing: "recovered" });
+      expect(await index.catchUp(retry, k("HEAD1"), files)).toBe(true);
+      expect(retry.reads).toEqual(["missing"]);
+      expect(index.query(prepareSearch("recovered", { maxResults: 10 })).hits[0].path).toBe("broken.md");
     });
   });
 
@@ -118,8 +128,8 @@ describe("search index", () => {
       const blobs = reader({ h1: "100% sure\n", h2: "nothing special\n" });
       await index.catchUp(blobs, k("HEAD1"), { "a.md": entry("h1"), "b.md": entry("h2") });
       // Unescaped, `%` in a LIKE pattern matches everything and both notes would come back.
-      expect(index.query("100%", { maxResults: 10 }).hits.map((h) => h.path)).toEqual(["a.md"]);
-      expect(index.query("_", { maxResults: 10 }).hits.length).toBe(0);
+      expect(index.query(prepareSearch("100%", { maxResults: 10 })).hits.map((h) => h.path)).toEqual(["a.md"]);
+      expect(index.query(prepareSearch("_", { maxResults: 10 })).hits.length).toBe(0);
     });
   });
 
@@ -127,8 +137,8 @@ describe("search index", () => {
     await withIndex(async (index) => {
       const blobs = reader({ h1: "shared word\n", h2: "shared word\n" });
       await index.catchUp(blobs, k("HEAD1"), { "Daily/a.md": entry("h1"), "Projects/b.md": entry("h2") });
-      expect(index.query("shared", { folder: "Daily", maxResults: 10 }).hits.map((h) => h.path)).toEqual(["Daily/a.md"]);
-      expect(index.query("shared", { glob: /^Projects\/.*$/, maxResults: 10 }).hits.map((h) => h.path)).toEqual([
+      expect(index.query(prepareSearch("shared", { folder: "Daily", maxResults: 10 })).hits.map((h) => h.path)).toEqual(["Daily/a.md"]);
+      expect(index.query(prepareSearch("shared", { glob: /^Projects\/.*$/, maxResults: 10 })).hits.map((h) => h.path)).toEqual([
         "Projects/b.md",
       ]);
     });
@@ -160,7 +170,7 @@ describe("search index", () => {
 
       // Nothing was lost: everything it held is still in the vault.
       await index.catchUp(blobs, k("HEAD1"), files);
-      expect(index.query("recoverable", { maxResults: 10 }).hits.length).toBe(1);
+      expect(index.query(prepareSearch("recoverable", { maxResults: 10 })).hits.length).toBe(1);
     });
   });
 
@@ -189,7 +199,8 @@ describe("search index", () => {
 
       // Rows left by an index that recorded no policy (the joined-key format) are of unknown
       // policy, so they go too.
-      sql.exec("INSERT INTO notes (path, hash, content) VALUES ('old.md', 'h9', 'legacy')");
+      sql.exec("DELETE FROM index_meta WHERE k = 'policy'");
+      sql.exec("INSERT INTO notes (path, hash, content, folded) VALUES ('old.md', 'h9', 'legacy', 'legacy')");
       sql.exec("INSERT INTO index_meta (k, v) VALUES ('head', 'HEAD1|P2')");
       index.retainPolicy("P2");
       expect(index.status().rows).toBe(0);
@@ -233,14 +244,14 @@ describe("search index", () => {
       old.release();
 
       const finished = await superseded;
-      expect(index.query("informant", { maxResults: 10 }).hits).toEqual([]);
+      expect(index.query(prepareSearch("informant", { maxResults: 10 })).hits).toEqual([]);
       expect(finished).toBe(false);
       expect(index.status().rows).toBe(1);
       expect(index.isCurrent(k("H", "P2"))).toBe(true);
       expect(index.isCurrent(k("H", "P1"))).toBe(false);
       // The sweep that runs after every tool keeps the P2 rows, and still nothing excluded.
       index.retainPolicy("P2");
-      expect(index.query("informant", { maxResults: 10 }).hits).toEqual([]);
+      expect(index.query(prepareSearch("informant", { maxResults: 10 })).hits).toEqual([]);
     });
   });
 
@@ -257,6 +268,38 @@ describe("search index", () => {
       const finished = await inFlight;
       expect(index.status()).toEqual({ head: null, rows: 0, pending: 0 });
       expect(finished).toBe(false);
+    });
+  });
+
+  it("withdraws the previous stamp before changing the first row", async () => {
+    await withIndex(async (index) => {
+      const files = { "a.md": entry("old") };
+      await index.catchUp(reader({ old: "old" }), k("old"), files);
+      const held = heldReader({ newer: "new" }, "newer");
+      const building = index.catchUp(held.reader, k("new"), { "b.md": entry("newer") });
+      await held.reached;
+      const current = index.isCurrent(k("old"));
+      held.release();
+      await building;
+      expect(current).toBe(false);
+      expect(index.isCurrent(k("new"))).toBe(true);
+    });
+  });
+
+  it("discards legacy rows and remembers pending work across a restart", async () => {
+    await withIndex(async (_, sql) => {
+      sql.exec(`
+        DROP TABLE notes;
+        CREATE TABLE notes (path TEXT PRIMARY KEY, hash TEXT NOT NULL, content TEXT NOT NULL);
+        INSERT INTO notes VALUES ('a.md', 'h1', '');
+        DELETE FROM index_meta;
+        INSERT INTO index_meta VALUES ('head', 'old'), ('policy', 'P1');
+      `);
+      const fresh = new SearchIndex(sql);
+      expect(fresh.isCurrent(k("old"))).toBe(false);
+      const files = { "a.md": entry("h1"), "b.md": entry("h2") };
+      await fresh.catchUp(reader({ h1: "one" }), k("old"), files, { budget: 1 });
+      expect(new SearchIndex(sql).status()).toEqual({ head: null, rows: 1, pending: 1 });
     });
   });
 

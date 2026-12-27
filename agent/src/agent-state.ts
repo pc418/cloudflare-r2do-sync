@@ -11,7 +11,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { SyncApi } from "../../plugin/src/api";
 import { VaultCrypto } from "../../plugin/src/crypto";
-import { SearchIndex, type IndexStatus } from "./index-store";
+import { optionalIndex, SearchIndex, type IndexStatus } from "./index-store";
 import { callTool, type ToolContext } from "./tools";
 import { resolveZone } from "./tz";
 import { fetchHttp, StoredVaultMarks, VaultView } from "./vault";
@@ -88,12 +88,17 @@ export class AgentState extends DurableObject<AgentEnv> {
 
   /** Runs one tool call. Called over RPC from the Worker's MCP layer. */
   async call(name: string, args: Record<string, unknown>): Promise<string> {
+    // Fence even a cold start: an admin drop can run while the key is derived.
+    const cache = optionalIndex(() => {
+      const index = this.#searchIndex();
+      return { index, generation: name === "search" ? index.beginSearch() : undefined };
+    });
     const { view, writer } = await this.#ready();
     const ctx: ToolContext = {
       view,
       writable: view.writable,
       enqueue: (op) => this.#enqueue(writer, op),
-      index: this.#searchIndex(),
+      ...cache,
       tz: resolveZone(this.env.AGENT_TZ),
     };
     return callTool(name, args, ctx);
