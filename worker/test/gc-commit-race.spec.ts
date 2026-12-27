@@ -1,5 +1,5 @@
 import { env, runInDurableObject } from "cloudflare:test";
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { runGc } from "../src/gc";
 import { commit, makeManifest, mintToken, sha256hex, ulid } from "./helpers";
 import type { VaultLock } from "../src/vault-lock";
@@ -13,6 +13,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await runInDurableObject(lock(), (instance: VaultLock) => {
     instance.testHookAfterVerify = undefined;
   });
@@ -68,7 +69,7 @@ describe("gc / commit exclusion", () => {
   it("refuses a commit while GC holds the lease, as a retryable 503", async () => {
     const hash = await sha256hex("content");
     await env.VAULT.put(`blobs/${hash}`, "content");
-    const lease = await lock().acquireGcLease({ nowMs: Date.now(), ttlMs: 60_000 });
+    const lease = await lock().acquireGcLease({ ttlMs: 60_000 });
     expect(lease.ok).toBe(true);
 
     const m = makeManifest({ files: { "a.md": { h: hash } } });
@@ -116,8 +117,9 @@ describe("gc / commit exclusion", () => {
     const hash = await sha256hex("content");
     await env.VAULT.put(`blobs/${hash}`, "content");
     // A run that acquired the lease and then died: nothing ever released it.
-    const lease = await lock().acquireGcLease({ nowMs: Date.now() - 10_000, ttlMs: 1 });
-    expect(lease.ok).toBe(true);
+    const lease = await lock().acquireGcLease({ ttlMs: 60_000 });
+    if (!lease.ok) throw new Error(lease.reason);
+    vi.spyOn(Date, "now").mockReturnValue(lease.expiresAt);
 
     const res = await commit(token, makeManifest({ files: { "a.md": { h: hash } } }), null);
     expect(res.status).toBe(200);
@@ -142,28 +144,53 @@ describe("gc / commit exclusion", () => {
     const orphan = await sha256hex("orphan");
     await env.VAULT.put(`blobs/${orphan}`, "orphan");
 
-    // ttl 1ms: the lease is already gone by the time the first delete phase is reached.
-    await expect(runGc(env, { now: Date.now(), minAgeMs: 0, leaseTtlMs: 1 })).rejects.toThrow(
-      /lost the deletion lease/
-    );
+    // Reach the deadline between acquisition and the first delete phase.
+    const delayed = new Proxy(lock(), {
+      get(target, prop): unknown {
+        if (prop === "acquireGcLease") return async (opts: Parameters<VaultLock["acquireGcLease"]>[0]) => {
+          const lease = await target.acquireGcLease(opts);
+          if (lease.ok) vi.spyOn(Date, "now").mockReturnValue(lease.expiresAt);
+          return lease;
+        };
+        return Reflect.get(target, prop);
+      },
+    });
+    const namespace = new Proxy(env.VAULT_LOCK, { get: () => () => delayed });
+    await expect(runGc({ ...env, VAULT_LOCK: namespace }, { now: Date.now() + 2 * 86_400_000 }))
+      .rejects.toThrow(/lost the deletion lease/);
     expect(await env.VAULT.head(`blobs/${orphan}`)).not.toBeNull();
   });
 
-  it("does not spend a delayed renewal response on a blob that a commit reclaimed", async () => {
+  it.each(["request", "response"])("does not spend a delayed renewal %s on a blob that a commit reclaimed", async (delay) => {
     const h = await sha256hex("reclaimed");
     await env.VAULT.put(`blobs/${h}`, "reclaimed");
     const root = makeManifest({ files: {} });
     expect((await commit(token, root, null)).status).toBe(200);
     const child = makeManifest({ parent: root.id, files: { note: { h } } });
     const real = lock();
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
     let renewals = 0;
+    let renewed: boolean | undefined;
     const delayed = new Proxy(real, {
       get(target, prop): unknown {
-        if (prop === "renewGcLease") return async (id: string, opts: { nowMs: number; ttlMs: number }) => {
-          const renewed = await target.renewGcLease(id, opts);
-          // The second renewal is for the first blob batch. Lapse before the
-          // caller receives the successful response and let another write land.
-          if (++renewals === 2) {
+        if (prop === "renewGcLease") return async (id: string, opts: { ttlMs: number }) => {
+          if (++renewals === 1) {
+            const ok = await target.renewGcLease(id, opts);
+            clock.mockReturnValue(start + opts.ttlMs / 2);
+            return ok;
+          }
+          if (renewals !== 2) return target.renewGcLease(id, opts);
+          // The first blob batch was planned while h was an orphan.
+          if (delay === "request") {
+            // An old caller sampled time halfway through the lease. Deliver
+            // its request at expiry, without releasing or changing the ID.
+            const sent = { ...opts, nowMs: Date.now() };
+            clock.mockReturnValue(start + opts.ttlMs);
+            expect((await commit(token, child, root.id)).status).toBe(200);
+            renewed = await target.renewGcLease(id, sent);
+          } else {
+            renewed = await target.renewGcLease(id, opts);
             await target.releaseGcLease(id);
             expect((await commit(token, child, root.id)).status).toBe(200);
           }
@@ -173,24 +200,39 @@ describe("gc / commit exclusion", () => {
       },
     });
     const namespace = new Proxy(env.VAULT_LOCK, { get: () => () => delayed });
-    await expect(runGc({ ...env, VAULT_LOCK: namespace }, { now: Date.now() + 2 * 86_400_000 }))
+    await expect.soft(runGc({ ...env, VAULT_LOCK: namespace }, { now: start + 2 * 86_400_000 }))
       .rejects.toThrow(/lost the deletion lease/);
+    expect.soft(renewed).toBe(delay === "response");
     expect(await real.getHead()).toBe(child.id);
     expect(await env.VAULT.head(`blobs/${h}`)).not.toBeNull();
   });
 
+  it("rejects a blob batch for an obsolete head even with a live lease", async () => {
+    const h = await sha256hex("retained");
+    await env.VAULT.put(`blobs/${h}`, "retained");
+    const root = makeManifest({ files: {} });
+    expect((await commit(token, root, null)).status).toBe(200);
+    const child = makeManifest({ parent: root.id, files: { note: { h } } });
+    expect((await commit(token, child, root.id)).status).toBe(200);
+    const lease = await lock().acquireGcLease({ ttlMs: 60_000 });
+    if (!lease.ok) throw new Error(lease.reason);
+    expect.soft(await lock().deleteGcBlobs(lease.leaseId, [h], root.id)).toBe(false);
+    expect(await env.VAULT.head(`blobs/${h}`)).not.toBeNull();
+  });
+
   it("a lapsed sweep cannot renew, nor release the lease a later sweep now holds", async () => {
-    const stale = await lock().acquireGcLease({ nowMs: Date.now() - 10_000, ttlMs: 1 });
-    expect(stale.ok).toBe(true);
-    if (!stale.ok) throw new Error("unreachable");
+    const stale = await lock().acquireGcLease({ ttlMs: 60_000 });
+    if (!stale.ok) throw new Error(stale.reason);
+    vi.spyOn(Date, "now").mockReturnValue(stale.expiresAt);
 
     // Expired: renewal is refused rather than silently resurrecting the exclusion.
-    expect(await lock().renewGcLease(stale.leaseId, { nowMs: Date.now(), ttlMs: 60_000 })).toBe(false);
+    expect(await lock().renewGcLease(stale.leaseId, { ttlMs: 60_000 })).toBe(false);
 
-    const fresh = await lock().acquireGcLease({ nowMs: Date.now(), ttlMs: 60_000 });
+    const fresh = await lock().acquireGcLease({ ttlMs: 60_000 });
     expect(fresh.ok).toBe(true);
     if (!fresh.ok) throw new Error("unreachable");
     expect(fresh.leaseId).not.toBe(stale.leaseId);
+    expect(fresh.expiresAt).toBe(stale.expiresAt + 60_000);
 
     // The lapsed run's `finally` must not free the new run's exclusion.
     await lock().releaseGcLease(stale.leaseId);
@@ -209,7 +251,7 @@ describe("gc / commit exclusion", () => {
     // has to be taken before that listing, which on a fresh vault is what this proves.
     const hash = await sha256hex("content");
     await env.VAULT.put(`blobs/${hash}`, "content");
-    await lock().acquireGcLease({ nowMs: Date.now(), ttlMs: 60_000 });
+    await lock().acquireGcLease({ ttlMs: 60_000 });
 
     const res = await commit(token, makeManifest({ files: { "a.md": { h: hash } } }), null);
     expect(res.status).toBe(503);
@@ -225,7 +267,7 @@ describe("gc / commit exclusion", () => {
     const orphan = await sha256hex("orphan");
     await env.VAULT.put(`blobs/${orphan}`, "orphan");
 
-    await lock().acquireGcLease({ nowMs: Date.now(), ttlMs: 60_000 });
+    await lock().acquireGcLease({ ttlMs: 60_000 });
     const report = await runGc(env, { now: Date.now(), minAgeMs: 0 });
 
     expect(report.skipped).toBe("already_leased");

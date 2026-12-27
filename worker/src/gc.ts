@@ -199,7 +199,6 @@ export async function runGc(env: Env, opts: GcOptions = {}): Promise<GcReport> {
     await opts.testHookBeforeLease?.();
     const lease = await lock.acquireGcLease({
       generation: plan.generation,
-      nowMs: Date.now(),
       ttlMs: opts.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS,
     });
     if (!lease.ok) {
@@ -237,7 +236,7 @@ export async function runGc(env: Env, opts: GcOptions = {}): Promise<GcReport> {
   await opts.testHookBeforeLease?.();
 
   const ttlMs = opts.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
-  const lease = await lock.acquireGcLease({ nowMs: Date.now(), ttlMs, generation: plan.generation });
+  const lease = await lock.acquireGcLease({ ttlMs, generation: plan.generation });
   if (!lease.ok) {
     console.log(`gc: declined the lease (${lease.reason}); skipping this run`);
     report.skipped = lease.reason;
@@ -249,7 +248,7 @@ export async function runGc(env: Env, opts: GcOptions = {}): Promise<GcReport> {
       return report;
     }
     const holdLease = async (): Promise<void> => {
-      if (!(await lock.renewGcLease(lease.leaseId, { nowMs: Date.now(), ttlMs }))) {
+      if (!(await lock.renewGcLease(lease.leaseId, { ttlMs }))) {
         throw new Error(
           "gc: lost the deletion lease mid-sweep (it expired, or another run took it); " +
             "aborting rather than deleting against a live set that may be stale"
@@ -287,8 +286,8 @@ export async function runGc(env: Env, opts: GcOptions = {}): Promise<GcReport> {
     for (let i = 0; i < deadBlobs.length; i += 100) {
       await holdLease();
       const hashes = deadBlobs.slice(i, i + 100).map((object) => object.id);
-      if (!(await lock.deleteGcBlobs(lease.leaseId, hashes))) {
-        throw new Error("gc: lost the deletion lease before removing blobs");
+      if (!(await lock.deleteGcBlobs(lease.leaseId, hashes, plan.head))) {
+        throw new Error("gc: lost the deletion lease or the head moved before removing blobs");
       }
     }
     report.deletedBlobs = deadBlobs.length;

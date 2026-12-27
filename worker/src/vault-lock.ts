@@ -1404,16 +1404,17 @@ export class VaultLock extends DurableObject<Env> {
    * The lease is durable and expires on its own: a scheduled run killed mid-sweep must not
    * be able to block every commit until someone notices.
    */
-  async acquireGcLease(opts: { nowMs: number; ttlMs: number; generation?: string | null }): Promise<GcLeaseResult> {
+  async acquireGcLease(opts: { ttlMs: number; generation?: string | null }): Promise<GcLeaseResult> {
     if (this.#commitInFlight > 0) return { ok: false, reason: "commit_in_flight" };
-    if (this.#gcLeaseUntil() > opts.nowMs) return { ok: false, reason: "already_leased" };
+    const now = Date.now();
+    if (this.#gcLeaseUntil() > now) return { ok: false, reason: "already_leased" };
     // A sweep can change the chain without moving its head. Each editing RPC
     // invalidates even plans made *during* its lease, before that edit.
     if (opts.generation !== undefined && opts.generation !== this.#meta("gc_generation")) {
       return { ok: false, reason: "index_changed" };
     }
     const leaseId = crypto.randomUUID();
-    const expiresAt = opts.nowMs + opts.ttlMs;
+    const expiresAt = now + opts.ttlMs;
     this.#setMeta("gc_lease_id", leaseId);
     this.#setMeta("gc_lease_until", String(expiresAt));
     return { ok: true, head: this.#storedHead(), leaseId, expiresAt };
@@ -1428,19 +1429,22 @@ export class VaultLock extends DurableObject<Env> {
    * another sweep has since taken the lease, the id no longer matches, so the lapsed sweep
    * cannot renew (or release) what is now someone else's.
    */
-  async renewGcLease(leaseId: string, opts: { nowMs: number; ttlMs: number }): Promise<boolean> {
+  async renewGcLease(leaseId: string, opts: { ttlMs: number }): Promise<boolean> {
     if (this.#meta("gc_lease_id") !== leaseId) return false;
-    if (this.#gcLeaseUntil() <= opts.nowMs) return false;
-    this.#setMeta("gc_lease_until", String(opts.nowMs + opts.ttlMs));
+    // The request may have been sent before expiry but arrived after a commit.
+    const now = Date.now();
+    if (this.#gcLeaseUntil() <= now) return false;
+    this.#setMeta("gc_lease_until", String(now + opts.ttlMs));
     return true;
   }
 
   /** A renewal response can arrive after its lease expired. Unlike manifest IDs,
    * an orphan hash can become live again. Check ownership where the delete starts
    * and serialize it with commits until R2 settles, even if the lease lapses. */
-  async deleteGcBlobs(leaseId: string, hashes: readonly string[]): Promise<boolean> {
+  async deleteGcBlobs(leaseId: string, hashes: readonly string[], expectedHead: string): Promise<boolean> {
     const run = this.#commitChain.then(async () => {
       if (this.#meta("gc_lease_id") !== leaseId || this.#gcLeaseUntil() <= Date.now()) return false;
+      if (this.#storedHead() !== expectedHead) return false;
       await this.env.VAULT.delete(hashes.map((hash) => `blobs/${hash}`));
       return true;
     });
