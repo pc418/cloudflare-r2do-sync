@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { SyncEngine } from "../src/sync";
+import { FileChangedError, SyncEngine } from "../src/sync";
 import { VaultCrypto } from "../src/crypto";
 import { describePass, entryFromResult } from "../src/log";
 import { FakeServer, FakeStore, FakeVault } from "./fakes";
@@ -321,5 +321,61 @@ describe("case aliases", () => {
     expect((await device().sync()).conflicts).toEqual([]);
     expect(server.head).toBe(head);
     expect(disk.text(local)).toBe(large);
+  });
+
+  it("preserves an edit to a paired path during a remote download", async () => {
+    await pair();
+    const head = await server.seedRemoteCommit({ [remote]: "peer" });
+    const fetch = server.getBlob.bind(server);
+    vi.spyOn(server, "getBlob").mockImplementationOnce(async (hash) => {
+      disk.set(local, "edited during download");
+      return fetch(hash);
+    });
+    const result = await engine.sync().catch((error: unknown) => error);
+    expect(disk.text(local)).toBe("edited during download");
+    expect(result).toBeInstanceOf(FileChangedError);
+    expect(server.head).toBe(head);
+    const retry = await engine.sync();
+    expect(retry.conflicts).toHaveLength(1);
+    expect([disk.text(local), disk.text(retry.conflicts[0])].sort()).toEqual([
+      "edited during download", "peer",
+    ]);
+  });
+
+  it("preserves an edit to a paired path during deletion approval", async () => {
+    await pair();
+    await server.seedRemoteCommit({});
+    const guarded = device({
+      protectPercent: 1,
+      decideMassChange: async () => {
+        disk.set(local, "edited during approval");
+        return "apply-remote";
+      },
+    });
+    const result = await guarded.sync().catch((error: unknown) => error);
+    expect(disk.text(local)).toBe("edited during approval");
+    expect(result).toBeInstanceOf(FileChangedError);
+    await guarded.sync();
+    expect(Object.keys(headFiles())).toEqual([local]);
+    expect(disk.text(local)).toBe("edited during approval");
+  });
+
+  it("does not write a stale clean merge over a newer edit to a paired note", async () => {
+    disk.set("note.md", "first\nmiddle\nlast\n");
+    await server.seedRemoteCommit({ "Note.md": "first\nmiddle\nlast\n" });
+    await engine.sync();
+    disk.set("note.md", "first\nmiddle\nLAST\n");
+    await server.seedRemoteCommit({ "Note.md": "FIRST\nmiddle\nlast\n" });
+    const fetch = server.getBlob.bind(server);
+    vi.spyOn(server, "getBlob").mockImplementation(async (hash) => {
+      // The ancestor download follows the read of our input to diff3.
+      if (hash === store.state?.files["Note.md"].h) disk.set("note.md", "first\nmiddle\nNEW\n");
+      return fetch(hash);
+    });
+    const result = await engine.sync().catch((error: unknown) => error);
+    expect(disk.text("note.md")).toBe("first\nmiddle\nNEW\n");
+    expect(result).toBeInstanceOf(FileChangedError);
+    await engine.sync();
+    expect(disk.text("note.md")).toBe("FIRST\nmiddle\nNEW\n");
   });
 });

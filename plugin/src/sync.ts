@@ -2044,6 +2044,7 @@ export class SyncEngine {
       const out: MergeOutcome = { pulled: 0, merged: 0, pulledChanges: [], conflicts: [], conflictDetails: [] };
       switch (action.plan) {
         case "delete-local":
+          await this.#checkPairedDestination(action);
           await this.#vault.remove(action.diskPath);
           deleted.push(action.diskPath);
           out.pulled++;
@@ -2051,7 +2052,7 @@ export class SyncEngine {
           break;
         case "take-theirs": {
           const bytes = await this.#fetch(action.theirs!);
-          await this.#vault.write(action.diskPath, bytes);
+          await this.#writePlanned(action, bytes);
           out.pulled++;
           out.pulledChanges.push(
             this.#localChange(action, action.ours === undefined ? "add" : "update", bytes)
@@ -3262,6 +3263,19 @@ export class SyncEngine {
     };
   }
 
+  // An edit can land during the decision, download or merge. Do not overwrite
+  // it via the pair; the next pass must plan against the new bytes.
+  async #checkPairedDestination({ path, diskPath, ours }: PlannedAction): Promise<void> {
+    if (path !== diskPath && await this.#localHash(diskPath) !== ours?.h) {
+      throw new FileChangedError(diskPath, `file "${diskPath}" changed on disk mid-sync`);
+    }
+  }
+
+  async #writePlanned(action: PlannedAction, bytes: Uint8Array): Promise<void> {
+    await this.#checkPairedDestination(action);
+    await this.#vault.write(action.diskPath, bytes);
+  }
+
   async #mergeOne(action: PlannedAction, remoteDevice: string, out: MergeOutcome): Promise<void> {
     const { diskPath: path, base } = action;
     const ours = action.ours!;
@@ -3276,7 +3290,7 @@ export class SyncEngine {
         const merged = mergeText(baseText, oursText, theirsText);
         if (merged.clean) {
           const mergedBytes = new TextEncoder().encode(merged.text);
-          await this.#vault.write(path, mergedBytes);
+          await this.#writePlanned(action, mergedBytes);
           out.merged++;
           out.pulled++;
           out.pulledChanges.push(this.#localChange(action, "merge", mergedBytes));
@@ -3297,7 +3311,7 @@ export class SyncEngine {
       // committed does not — the settings UI says so before this mode can be enabled.
       const kept = conflictWinner(this.#conflictMode, ours, theirs);
       if (kept === "theirs") {
-        await this.#vault.write(path, theirsBytes);
+        await this.#writePlanned(action, theirsBytes);
         out.pulled++;
         out.pulledChanges.push(this.#localChange(action, "update", theirsBytes));
       }
@@ -3311,7 +3325,7 @@ export class SyncEngine {
       const loser = await this.#availableConflictPath(path, this.#deviceName);
       const oursBytes = await this.#vault.read(path);
       await this.#vault.write(loser, oursBytes);
-      await this.#vault.write(path, theirsBytes);
+      await this.#writePlanned(action, theirsBytes);
       out.conflicts.push(loser);
       out.conflictDetails.push({ path, copy: loser, kept: "theirs", ...sides });
       out.pulledChanges.push(
