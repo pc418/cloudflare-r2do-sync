@@ -229,14 +229,17 @@ function isIconMarker(segment: string): boolean {
  * running an older version that uploaded junk does not get it deleted underneath it.
  */
 export function alwaysSkip(path: string, configDir: string = DEFAULT_CONFIG_DIR): boolean {
-  for (const selfDir of selfDirs(configDir)) {
-    if (isUnderDir(path, selfDir)) return true;
+  // A previous config root is no longer available from Vault.configDir. The
+  // plugin ids, not the spelling of that root, identify our credential folders.
+  const segments = path.split("/");
+  if (segments.length >= 3) {
+    const folder = `${segmentKey(segments[1])}/${segmentKey(segments[2])}`;
+    if (folder === SELF_FOLDER || folder === LEGACY_SELF_FOLDER) return true;
   }
   // Third-party code and the files that enable it: see `isConfigCodePath`. Here rather than
   // behind the config toggle, because the toggle is a settings choice and this is not.
   if (isConfigCodePath(path, configDir)) return true;
 
-  const segments = path.split("/");
   if (
     segments.length === 2 &&
     isConfigRoot(segments[0], configDir) &&

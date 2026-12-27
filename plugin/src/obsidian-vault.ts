@@ -127,9 +127,8 @@ export class ObsidianVault implements VaultAdapter {
 
   /**
    * Removes a folder only when a fresh listing shows it truly empty, so nothing is trashed:
-   * an empty folder has no content to lose. The listing is the whole safety property — a
-   * folder still holding an excluded, skipped or unscanned file is not empty to `list()` and
-   * therefore survives, without this needing to know the sync policy.
+   * the listing avoids needless failures, but only empty-only removal protects a file
+   * created between the listing and removal.
    */
   async removeFolderIfEmpty(path: string): Promise<boolean> {
     const stat = await this.app.vault.adapter.stat(path);
@@ -137,8 +136,6 @@ export class ObsidianVault implements VaultAdapter {
     const listed = await this.app.vault.adapter.list(path);
     if (listed.files.length > 0 || listed.folders.length > 0) return false;
     try {
-      // Preferred: anything that appeared since the listing has to fail this call rather than
-      // be deleted by it. Not supported everywhere — see the fallback below.
       await this.app.vault.adapter.rmdir(path, false);
     } catch (error) {
       // Tolerate only the two races, as `#ensureFolder` does: another actor removed the
@@ -148,14 +145,12 @@ export class ObsidianVault implements VaultAdapter {
       if (raced.type !== "folder") throw error;
       const relisted = await this.app.vault.adapter.list(path);
       if (relisted.files.length > 0 || relisted.folders.length > 0) return false;
-      // Still standing, still empty: this is the platform refusing the call, not refusing the
-      // folder. Desktop maps `rmdir` onto `fs.rm`, which rejects EVERY directory unless
-      // `recursive` is true — "rm returned EISDIR" — so the documented "if false the folder
-      // needs to be empty" contract is unreachable there and the non-recursive call can never
-      // succeed. Emptiness has just been re-verified against a *fresh* listing one microtask
-      // ago, so `true` has nothing to recurse into; and if this fails too it throws, which is
-      // what keeps a genuine EPERM/EIO loud rather than stranding the folder silently.
-      await this.app.vault.adapter.rmdir(path, true);
+      // Desktop maps this to fs.rm, which rejects even an empty directory.
+      // No number of fresh listings makes a recursive retry safe.
+      if (error instanceof Error && /\b(EISDIR|ENOTSUP|EOPNOTSUPP|ENOSYS)\b/.test(error.message)) {
+        return false;
+      }
+      throw error;
     }
     return true;
   }

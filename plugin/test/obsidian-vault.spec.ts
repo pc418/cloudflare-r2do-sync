@@ -229,22 +229,14 @@ describe("ObsidianVault.removeFolderIfEmpty", () => {
     expect(adapter.entries.has("a/b")).toBe(false);
   });
 
-  it("falls back to a recursive rmdir when the platform refuses the non-recursive one", async () => {
-    // Desktop Obsidian maps `rmdir` onto `fs.rm`, which rejects EVERY directory unless
-    // `recursive` is true. The reported failure: "for all dir, rm returned EISDIR and couldn't
-    // remove" — so 0.9.1's pruning removed nothing and threw, and this button removed nothing.
+  it("leaves the folder when the platform lacks empty-only removal", async () => {
     const adapter = emptyFolder("a/b");
-    await expect(vault(adapter).removeFolderIfEmpty("a/b")).resolves.toBe(true);
-    expect(adapter.rmdirCalls).toEqual([
-      { path: "a/b", recursive: false },
-      { path: "a/b", recursive: true },
-    ]);
-    expect(adapter.entries.has("a/b")).toBe(false);
+    await expect(vault(adapter).removeFolderIfEmpty("a/b")).resolves.toBe(false);
+    expect(adapter.rmdirCalls).toEqual([{ path: "a/b", recursive: false }]);
+    expect(adapter.entries.has("a/b")).toBe(true);
   });
 
-  it("re-verifies emptiness against a fresh listing before it recurses", async () => {
-    // The fallback is only safe because nothing is under the folder when it runs. If a file
-    // appeared after the first listing, the recursive call must never be reached.
+  it("never recurses after an empty listing", async () => {
     const adapter = emptyFolder("a/b");
     const originalList = adapter.list.bind(adapter);
     let listCount = 0;

@@ -210,10 +210,10 @@ describe("a renamed configuration directory", () => {
     expect(alwaysSkip(`${CUSTOM}/plugins/obsidian-log-sync/data.json`, CUSTOM)).toBe(true);
   });
 
-  it("is what the default argument was silently getting wrong", () => {
-    // The pre-fix behaviour, kept as the regression: with no configDir the custom path is
-    // ordinary vault content, and syncing it publishes the key.
-    expect(alwaysSkip(`${CUSTOM}/plugins/cloudflare-rdo-sync/data.json`)).toBe(false);
+  it("still protects both plugin ids after a switch away from a custom root", () => {
+    expect(alwaysSkip(`${CUSTOM}/plugins/cloudflare-rdo-sync/data.json`)).toBe(true);
+    expect(alwaysSkip(`${CUSTOM}/PLUGINS/Obsidian-Log-Sync/data.json`, ".new")).toBe(true);
+    expect(alwaysSkip(`${CUSTOM}/hotkeys.json`)).toBe(false);
   });
 
   it("still skips the default directory as well, because a rename leaves the old one on disk", () => {
