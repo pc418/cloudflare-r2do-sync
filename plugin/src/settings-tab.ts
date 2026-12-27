@@ -784,7 +784,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
       .setName("Set up another device")
       .setDesc(
         blockedReason ??
-          "Hands the server URL, an access token and the master key to a new device — as a " +
+          `Hands the server URL${this.plugin.encryptionEnabled ? ", an access token and the master key" : " and an access token"} to a new device — as a ` +
             "QR code to scan from a phone, or as a link to paste into one that cannot scan."
       )
       .addButton((b) =>
@@ -874,7 +874,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
         body:
           "Every file in the current remote snapshot will be authenticated, transformed, " +
           "and uploaded under the new key in one explicit migration. Other devices halt " +
-          "until they receive the same key. Local files are not rewritten.",
+          "until they receive the same key. Local files are not rewritten. Older snapshots stay " +
+          (this.plugin.encryptionEnabled
+            ? "under the old key: keep it, because this device can no longer open them afterwards."
+            : "unencrypted on the server, and this device can no longer open them afterwards."),
         phrase: "REKEY",
         onConfirm: run,
       }).open();
@@ -967,7 +970,9 @@ export class LogSyncSettingTab extends PluginSettingTab {
               title: "Turn off encryption?",
               body:
                 "Every file path and content blob will become readable to the storage " +
-                "provider. The complete remote snapshot must be transformed and re-uploaded.",
+                "provider. The complete remote snapshot must be transformed and re-uploaded. Older " +
+                "snapshots stay under the present key: keep it, because this device can no longer " +
+                "open them afterwards.",
               phrase: "REKEY",
               onConfirm: () => {
                 if (held.check()) this.plugin.requestEncryptionTarget("plaintext", "", "");

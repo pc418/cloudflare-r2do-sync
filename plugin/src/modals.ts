@@ -809,7 +809,7 @@ export class HistoryModal extends Modal {
       .setDesc(
         snap.readable
           ? `${summary ?? `${snap.fileCount} file(s)`} · ${snap.fileCount} file(s) total · ${shortSnapshot(snap.id)}`
-          : `unreadable with this device's key · ${shortSnapshot(snap.id)}`
+          : `written under another key or encryption mode, so it cannot be opened here · ${shortSnapshot(snap.id)}`
       );
     if (!snap.readable) return;
     setting.addButton((b) => {
@@ -1638,7 +1638,7 @@ export class BackupKeyModal extends Modal {
     contentEl.createEl("h2", { text: "Back up the vault master key" });
     contentEl.createEl("p", {
       text:
-        "This key is the only way to recover encrypted snapshots. Save it in a password " +
+        `This key is the only way to recover ${this.opts.change ? "snapshots encrypted with it" : "encrypted snapshots"}. Save it in a password ` +
         "manager now. " +
         (this.opts.change
           ? "Nothing changes until you confirm the backup. If you close this window, the " +
