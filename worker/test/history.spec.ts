@@ -7,7 +7,8 @@
 // the manifest envelope, so the saving is round trips and bytes, never confidentiality.
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, it, expect, beforeEach } from "vitest";
-import { ADMIN, BASE, authed, commit, makeManifest, makeManifestV2, mintToken, sha256hex, ulid } from "./helpers";
+import { ADMIN, BASE, authed, commit, makeManifest, makeManifestV2, mintToken, setUploads, sha256hex, ulid } from "./helpers";
+import { runGc } from "../src/gc";
 import type { Manifest } from "../src/manifest";
 import type { VaultLock } from "../src/vault-lock";
 
@@ -232,16 +233,11 @@ describe("GET /api/history", () => {
     const a = await publish(makeManifest({ files: { "a.md": { h } } }), null);
     const b = await publish(makeManifest({ parent: a, files: { "a.md": { h } } }), a);
 
-    // What every mature vault looks like: a sweep collected `a`, so the oldest snapshot the
-    // vault still keeps names a parent that is gone from the index. There is nothing older to
-    // splice onto, so the link is left dangling — `applyGcSplices` drops an open run at the
-    // chain's end rather than splicing it onto nothing.
-    await runInDurableObject(lockStub(), (lock: VaultLock) => {
-      (lock as unknown as { ctx: DurableObjectState }).ctx.storage.sql.exec(
-        "DELETE FROM manifest_index WHERE id = ?",
-        a
-      );
-    });
+    await setUploads([a, b]);
+    const now = Date.now() + 10 * 86_400_000;
+    expect((await runGc(env, { now, keepCount: 1, keepDays: 1 })).deletedManifests).toBe(1);
+    expect(await env.VAULT.head(`manifests/${a}.json`)).toBeNull();
+    expect(await page(`before=${b}&splices=1`)).toEqual({ entries: [], complete: true });
 
     // Reporting this as incomplete made every client refuse the page and walk the manifests
     // instead, so the index's fast path never engaged on a vault that had ever been swept.
@@ -250,6 +246,20 @@ describe("GET /api/history", () => {
     expect(body.complete).toBe(true);
     // The link itself is untouched: the client still sees that `b` had a parent.
     expect(body.entries[0].parent).toBe(a);
+  });
+
+  it("does not report a missing ordinary index row as the end on either page", async () => {
+    const a = await publish(makeManifest({ files: {} }), null);
+    const b = await publish(makeManifest({ parent: a, files: {} }), a);
+    const c = await publish(makeManifest({ parent: b, files: {} }), b);
+    await runInDurableObject(lockStub(), (_lock, state) => {
+      state.storage.sql.exec("DELETE FROM manifest_index WHERE id = ?", b);
+    });
+    expect(await env.VAULT.head(`manifests/${b}.json`)).not.toBeNull();
+    const first = await page("limit=500&splices=1");
+    expect(first.entries.map((entry) => entry.id)).toEqual([c]);
+    expect(first.complete).toBe(false);
+    expect(await page(`before=${c}&splices=1`)).toEqual({ entries: [], complete: false });
   });
 
   it("does not call a vault with an unindexed head empty", async () => {
@@ -382,14 +392,13 @@ describe("POST /api/history/index", () => {
     await blankDetail();
     await env.VAULT.delete(`manifests/${head}.json`);
 
-    // An ancestor can vanish legitimately — a sweep collects trimmed history. The head cannot:
-    // it is what the authority points at. Answering `done: true` would record a finished
+    // Answering `done: true` would record a finished
     // migration over a row that was never resolved, and nothing would ever come back to it.
     const res = await SELF.fetch(`${BASE}/api/history/index`, authed(ADMIN, { method: "POST" }));
     expect(res.status).toBe(500);
   });
 
-  it("stops quietly when an older ancestor was collected", async () => {
+  it("does not report completed detail when an indexed ancestor vanished", async () => {
     const h = await seedBlob("one");
     const a = await publish(makeManifest({ files: { "a.md": { h } } }), null);
     const b = await publish(makeManifest({ parent: a, files: { "a.md": { h } } }), a);
@@ -397,9 +406,7 @@ describe("POST /api/history/index", () => {
     await env.VAULT.delete(`manifests/${a}.json`);
 
     const res = await SELF.fetch(`${BASE}/api/history/index`, authed(ADMIN, { method: "POST" }));
-    expect(res.status).toBe(200);
-    // The head was still described; the walk simply ended where retention did.
-    expect(await res.json()).toEqual({ done: true, indexed: 1, cursor: null });
+    expect(res.status).toBe(500);
     const body = (await (await history()).json()) as { entries: Array<{ id: string; device: string | null }> };
     expect(body.entries[0]).toEqual(expect.objectContaining({ id: b, device: "test-token" }));
   });

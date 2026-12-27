@@ -599,6 +599,39 @@ describe("pruning the oldest retained snapshot", () => {
     return ids;
   }
 
+  it.each(["before", "after"])("recovers a sweep interrupted %s deleting the tail in R2", async (when) => {
+    const now = Date.now() + MINUTE;
+    const ids = await chain([
+      { blobs: [], uploadedAt: inWeek(now, 2, 1, 1) },
+      { blobs: [], uploadedAt: inWeek(now, 2, 5, 1) },
+      { blobs: [], uploadedAt: inWeek(now, 2, 5, 2) },
+    ]);
+    const opts = { now, minAgeMs: 0, keepCount: 1, keepDays: 1, dailyDays: 1 };
+    await runGc(env, { ...opts, dailyDays: 30 });
+    expect(await splices()).toHaveLength(1);
+    const real = env.VAULT;
+    const failing = new Proxy(real, {
+      get(bucket, prop) {
+        if (prop === "delete") return async (keys: string[]) => {
+          if (when === "after") await bucket.delete(keys);
+          throw new Error("interrupted");
+        };
+        const method: unknown = Reflect.get(bucket, prop);
+        return typeof method === "function" ? method.bind(bucket) : method;
+      },
+    });
+    await expect(runGc({ ...env, VAULT: failing }, opts)).rejects.toThrow("interrupted");
+    expect(await stored(ids[0])).toBe(when === "before");
+    expect(await splices()).toEqual([]);
+    expect((await indexRows()).map((r) => r.id)).toEqual([ids[2]]);
+    await runInDurableObject(env.VAULT_LOCK.getByName("default"), (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_index_backfilled'");
+    });
+    expect((await runGc(env, opts)).skipped).toBeNull();
+    expect(await stored(ids[0])).toBe(false);
+    expect(await stored(ids[2])).toBe(true);
+  });
+
   it("does not leave a splice naming the snapshot it just collected", async () => {
     const now = Date.now() + MINUTE;
     await danglingSetup(now);

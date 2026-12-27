@@ -25,7 +25,7 @@ export interface GcPlan {
   head: string | null;
   retainedIds: string[];
   liveHashes: string[];
-  retainedEtags: Array<{ id: string; etag: string }>;
+  chainEtags: Array<{ id: string; etag: string }>;
   /** Retained snapshots whose parent link this run redirects across pruned history. */
   splices: GcSplice[];
   /** Snapshots the generational rule dropped this run; they become deletion candidates. */
@@ -118,11 +118,23 @@ type ChainRow = {
   id: string;
   parent: string | null;
   uploaded_at: number;
+  etag: string;
   device: string | null;
   created_at: string | null;
   splice_parent: string | null;
   spliced: number | null;
 };
+
+/** The boundary records both ends of the exact ordinary link retired by GC. The
+ * manifest itself keeps its original parent, including across an index rebuild. */
+function boundary(id: string, parent: string | null): string {
+  return `${id}:${parent ?? ""}`;
+}
+
+function previous(row: ChainRow, tail: string | null): string | null {
+  if (row.splice_parent !== null) return row.splice_parent;
+  return tail === boundary(row.id, row.parent) ? null : row.parent;
+}
 
 /** Manifests one `advanceHistoryDetail` call reads before handing control back. */
 const DEFAULT_HISTORY_DETAIL_CHUNK = 25;
@@ -644,18 +656,6 @@ export class VaultLock extends DurableObject<Env> {
   }
 
   /**
-   * Advances the one-time migration for vaults deployed before commit-side reference
-   * indexing by at most `maxManifests` links, and says whether it is finished.
-   *
-   * Bounded and resumable on purpose. The walk costs one R2 `GET` and one JSON parse per
-   * manifest — 104 manifests and 35.6 MB on the vault this was written for — while a request
-   * on the free plan gets 10 ms of CPU and Cron Triggers are documented only as 15 minutes of
-   * *wall* time, which is not a promise about CPU. So no invocation is assumed to finish it.
-   * Each step commits its rows and its cursor in one transaction, which makes an invocation
-   * killed mid-walk indistinguishable from one that stopped at its bound: the next call
-   * resumes from the last committed link instead of starting over.
-   */
-  /**
    * The snapshot chain from the head back, answered from SQLite alone.
    *
    * This exists because the client's own walk is a linked list over the network: a manifest's
@@ -680,16 +680,7 @@ export class VaultLock extends DurableObject<Env> {
     const seen = new Set<string>();
     let id = this.#storedHead();
 
-    // Whether the link just followed was a splice. A splice is written by a sweep and always
-    // names a survivor, so a splice leading nowhere is corruption. A plain `parent` leading
-    // nowhere is the ordinary end of retained history — see `#reachedRetainedEnd`.
-    let viaSplice = false;
-    // Whether anything vouches for the id being looked up. A cursor was itself found in the
-    // index before its link was followed, and every id past the first was read off a row. The
-    // *head* is vouched for by nothing: it comes from the head pointer, so a head that is not
-    // indexed is index/R2 divergence — never a vault that has run out of history.
-    const anchored = opts.before !== undefined;
-
+    const tail = this.#meta("gc_tail");
     if (opts.before !== undefined) {
       const from = this.#chainRow(opts.before);
       if (from === undefined) return { entries, complete: false };
@@ -697,8 +688,7 @@ export class VaultLock extends DurableObject<Env> {
       // reads `parent` as "the next row", so it must not be stepped over a collected stretch.
       if (from.splice_parent !== null && opts.splices !== true) return { entries, complete: false };
       seen.add(opts.before);
-      viaSplice = from.splice_parent !== null;
-      id = from.splice_parent ?? from.parent;
+      id = previous(from, tail);
     }
 
     while (id !== null && entries.length < max) {
@@ -707,9 +697,7 @@ export class VaultLock extends DurableObject<Env> {
       if (seen.has(id)) return { entries, complete: false };
       seen.add(id);
       const row = this.#chainRow(id);
-      if (row === undefined) {
-        return { entries, complete: this.#reachedRetainedEnd(viaSplice, anchored || entries.length > 0) };
-      }
+      if (row === undefined) return { entries, complete: false };
       entries.push({
         id: row.id,
         parent: row.parent,
@@ -724,43 +712,16 @@ export class VaultLock extends DurableObject<Env> {
       // up to the gap and says the listing is short — which is exactly what it is, and what
       // sends such a client to walk the manifests itself rather than believe history ends.
       if (row.splice_parent !== null && opts.splices !== true) return { entries, complete: false };
-      viaSplice = row.splice_parent !== null;
-      id = row.splice_parent ?? row.parent;
+      id = previous(row, tail);
     }
     return { entries, complete: true };
-  }
-
-  /**
-   * Whether a link into nothing is the end of retained history rather than a hole in the index.
-   *
-   * The oldest snapshot the vault still keeps names a `parent` a sweep collected long ago, and
-   * that parent is gone from `manifest_index` — so the walk always runs off the end of a thinned
-   * chain. Calling that "incomplete" made every client refuse the whole page and walk the
-   * manifests instead, which is the opposite of what the index exists for: on a mature vault the
-   * fast path never engaged at all.
-   *
-   * Two conditions make the distinction safe. The backfill must be finished — while it is still
-   * running, a missing row means the index has not reached that far, which genuinely is a gap.
-   * And the link followed must be a plain `parent`: a sweep re-splices survivors over every
-   * stretch it collects *mid-chain*, so only an open run at the chain's end is left dangling
-   * (`applyGcSplices` drops it rather than splicing it onto nothing). A `splice_parent` naming a
-   * snapshot that is not indexed is therefore corruption, and must keep failing closed.
-   *
-   * `anchored` is the third: something has to vouch for the id that came up missing. A cursor
-   * was found in the index before its link was followed, and every id past the first was read
-   * off a row that exists. The *head* is vouched for by nothing — so an unindexed head is
-   * index/R2 divergence, and calling it "the end of retained history" would hand the client an
-   * empty, complete page, which `#collectChain` reads as a vault with no snapshots at all.
-   */
-  #reachedRetainedEnd(viaSplice: boolean, anchored: boolean): boolean {
-    return anchored && !viaSplice && this.#gcIndexReady();
   }
 
   /** One indexed snapshot with the link it is actually followed by. Undefined when unindexed. */
   #chainRow(id: string): ChainRow | undefined {
     return this.ctx.storage.sql
       .exec<ChainRow>(
-        `SELECT i.id, i.parent, i.uploaded_at, i.device, i.created_at, s.splice_parent, s.spliced
+        `SELECT i.id, i.parent, i.uploaded_at, i.etag, i.device, i.created_at, s.splice_parent, s.spliced
            FROM manifest_index i
            LEFT JOIN manifest_splices s ON s.survivor_id = i.id
           WHERE i.id = ?`,
@@ -778,9 +739,8 @@ export class VaultLock extends DurableObject<Env> {
    * same reason — it reads manifests from R2, which is cheap only because it happens inside
    * Cloudflare rather than over the client's connection.
    *
-   * Reads R2 but writes only these two columns, so it is safe beside a sweep: it cannot change
-   * what is retained, and an *ancestor* deleted underneath it simply ends the walk. A missing
-   * head is the one case that throws — see below.
+   * Only a recorded boundary or a real root ends the walk. If GC moves a link during
+   * a read, retry rather than declaring a missing or unresolved row complete.
    */
   async advanceHistoryDetail(opts: { maxManifests?: number } = {}): Promise<GcIndexProgress> {
     const max = Math.max(1, opts.maxManifests ?? DEFAULT_HISTORY_DETAIL_CHUNK);
@@ -788,38 +748,20 @@ export class VaultLock extends DurableObject<Env> {
       let indexed = 0;
       const seen = new Set<string>();
       const head = this.#storedHead();
+      const tail = this.#meta("gc_tail");
       let id = head;
       while (id !== null) {
         if (seen.has(id)) throw new Error(`manifest chain cycles at ${id}`);
         seen.add(id);
-        const row = this.ctx.storage.sql
-          .exec<{ parent: string | null; created_at: string | null; splice_parent: string | null }>(
-            `SELECT i.parent, i.created_at, s.splice_parent
-               FROM manifest_index i
-               LEFT JOIN manifest_splices s ON s.survivor_id = i.id
-              WHERE i.id = ?`,
-            id
-          )
-          .toArray()[0];
-        // Nothing indexed this far back; `advanceGcIndex` owns that, not this.
-        if (row === undefined) return { done: true, indexed, cursor: null };
-        // Retained history continues past collected commits, so this walks the same links the
-        // listing does. Stopping at a gap would leave every older row without the device and
-        // date it exists to fill in, permanently.
-        const next = row.splice_parent ?? row.parent;
+        const row = this.#chainRow(id);
+        if (row === undefined) throw new Error(`missing history index row ${id}`);
+        const next = previous(row, tail);
         if (row.created_at !== null) {
           id = next;
           continue;
         }
         const link = await this.#readChainLink(id);
-        if (link === null) {
-          // An older ancestor can go missing legitimately — a sweep collects trimmed history,
-          // and that ends this walk. The HEAD cannot: it is the snapshot the authority itself
-          // points at, so its absence is index/R2 divergence. Returning `done` there would
-          // report a finished migration over a row that was never resolved.
-          if (id === head) throw new Error(`head manifest ${id} is missing from storage`);
-          return { done: true, indexed, cursor: null };
-        }
+        if (link === null || link.etag !== row.etag) throw new Error(`missing or changed manifest ${id}`);
         this.ctx.storage.sql.exec(
           "UPDATE manifest_index SET device = ?, created_at = ? WHERE id = ?",
           link.device,
@@ -835,11 +777,24 @@ export class VaultLock extends DurableObject<Env> {
     return run;
   }
 
+  /**
+   * Advances the one-time migration for vaults deployed before commit-side reference
+   * indexing by at most `maxManifests` links, and says whether it is finished.
+   *
+   * Bounded and resumable on purpose. The walk costs one R2 `GET` and one JSON parse per
+   * manifest — 104 manifests and 35.6 MB on the vault this was written for — while a request
+   * on the free plan gets 10 ms of CPU and Cron Triggers are documented only as 15 minutes of
+   * *wall* time, which is not a promise about CPU. So no invocation is assumed to finish it.
+   * Each step commits its rows and its cursor in one transaction, which makes an invocation
+   * killed mid-walk indistinguishable from one that stopped at its bound: the next call
+   * resumes from the last committed link instead of starting over.
+   */
   async advanceGcIndex(opts: { maxManifests?: number } = {}): Promise<GcIndexProgress> {
     if (this.#gcIndexReady()) return { done: true, indexed: 0, cursor: null };
     const max = Math.max(1, opts.maxManifests ?? DEFAULT_GC_INDEX_CHUNK);
     const run = this.#commitChain.then(async (): Promise<GcIndexProgress> => {
       if (this.#gcIndexReady()) return { done: true, indexed: 0, cursor: null };
+      if (this.#gcLeaseUntil() > Date.now()) throw new Error("cannot rebuild under a GC lease");
       // The same fence a commit takes: GC cannot acquire a deletion lease, and no commit can
       // advance the head, while the authoritative chain is being translated into SQLite.
       this.#commitInFlight++;
@@ -853,12 +808,40 @@ export class VaultLock extends DurableObject<Env> {
     return run;
   }
 
+  /** Flat retention used to leave no receipt. Only adopt a missing ordinary parent
+   * when the walk accounts for every remaining manifest. An extra object might be
+   * an orphan, but it could just as well be history on the far side of a break.
+   * Never infer this a second time for a chain whose end we already know. */
+  async #adoptLegacyTail(id: string, parent: string, chain: ReadonlySet<string>): Promise<void> {
+    const generation = this.#meta("gc_generation");
+    const head = this.#storedHead();
+    if (this.#meta("gc_tail") !== null) throw new Error(`unexpected missing parent ${parent} of ${id}`);
+    let cursor: string | undefined;
+    do {
+      const page = await this.env.VAULT.list({ prefix: "manifests/", cursor });
+      for (const obj of page.objects) {
+        const key = obj.key.slice("manifests/".length, -".json".length);
+        if (!obj.key.endsWith(".json") || !chain.has(key)) {
+          throw new Error(`missing parent ${parent} leaves unexplained manifests in R2; refusing GC`);
+        }
+      }
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor !== undefined);
+    if (generation !== this.#meta("gc_generation") || head !== this.#storedHead() ||
+        this.#gcLeaseUntil() > Date.now()) throw new Error("chain moved during legacy reconciliation");
+    this.ctx.storage.transactionSync(() => {
+      this.#registerId(parent);
+      this.#setMeta("gc_tail", boundary(id, parent));
+    });
+  }
+
   async #advanceGcIndex(maxManifests: number): Promise<GcIndexProgress> {
     const start = await this.#startOrResumeGcIndex();
     if (start === null) return { done: true, indexed: 0, cursor: null };
     // Annotated because the loop reassigns it from a value derived from itself, which TS
     // otherwise refuses to infer.
     let child: ChainLink = start;
+    const tail = this.#meta("gc_tail");
 
     for (let indexed = 0; ; ) {
       const older = child;
@@ -867,7 +850,8 @@ export class VaultLock extends DurableObject<Env> {
       // Consulted ahead of the true parent because between a splice and its deletes both
       // exist for a moment, and the spliced link is the one the plan already walks.
       const splice = older.parent === null ? null : this.#spliceOf(older.id);
-      const parentId = splice?.spliceParent ?? older.parent;
+      const terminal = tail === boundary(older.id, older.parent);
+      const parentId = splice?.spliceParent ?? (terminal ? null : older.parent);
       const parent = parentId === null ? null : await this.#readParentLink(parentId);
       if (parent === null) {
         // A splice names a snapshot this vault decided to keep. If that snapshot is not in
@@ -880,9 +864,13 @@ export class VaultLock extends DurableObject<Env> {
               `an index that would drop retained history`
           );
         }
-        // Otherwise the real root, or the point an earlier GC trimmed. Both mean this link
-        // has no indexed parent, so everything it names counts as an addition.
+        if (parentId !== null) {
+          // A fresh migration has only indexed descendants of the authoritative head.
+          const rows = this.ctx.storage.sql.exec<{ id: string }>("SELECT id FROM manifest_index");
+          await this.#adoptLegacyTail(older.id, parentId, new Set(rows.toArray().map((r) => r.id)));
+        }
         this.ctx.storage.transactionSync(() => {
+          if (older.parent === null) this.#setMeta("gc_tail", boundary(older.id, null));
           this.#writeBlobDeltas(older.id, [...older.hashes], []);
           this.#finishGcIndex();
         });
@@ -946,44 +934,6 @@ export class VaultLock extends DurableObject<Env> {
     }
   }
 
-  /** One index row plus the splice, if any, that redirects its parent link. */
-  #indexRow(id: string):
-    | {
-        id: string;
-        parent: string | null;
-        uploadedAt: number;
-        etag: string;
-        spliceParent: string | null;
-        spliced: number;
-      }
-    | undefined {
-    const row = this.ctx.storage.sql
-      .exec<{
-        id: string;
-        parent: string | null;
-        uploaded_at: number;
-        etag: string;
-        splice_parent: string | null;
-        spliced: number | null;
-      }>(
-        `SELECT i.id, i.parent, i.uploaded_at, i.etag, s.splice_parent, s.spliced
-           FROM manifest_index i
-           LEFT JOIN manifest_splices s ON s.survivor_id = i.id
-          WHERE i.id = ?`,
-        id
-      )
-      .toArray()[0];
-    if (row === undefined) return undefined;
-    return {
-      id: row.id,
-      parent: row.parent,
-      uploadedAt: row.uploaded_at,
-      etag: row.etag,
-      spliceParent: row.splice_parent,
-      spliced: row.spliced ?? 0,
-    };
-  }
-
   #spliceOf(id: string): { spliceParent: string; spliced: number } | null {
     const row = this.ctx.storage.sql
       .exec<{ splice_parent: string; spliced: number }>(
@@ -991,7 +941,7 @@ export class VaultLock extends DurableObject<Env> {
         id
       )
       .toArray()[0];
-    return row === undefined ? null : { spliceParent: row.splice_parent, spliced: row.spliced };
+    return row === undefined ? null : { spliceParent: row.splice_parent, spliced: row.spliced ?? 0 };
   }
 
   /**
@@ -1055,11 +1005,11 @@ export class VaultLock extends DurableObject<Env> {
     const generation = this.#meta("gc_generation");
     const head = this.#storedHead();
     if (head === null) {
-      return { generation, head: null, retainedIds: [], liveHashes: [], retainedEtags: [], splices: [], thinned: 0 };
+      return { generation, head: null, retainedIds: [], liveHashes: [], chainEtags: [], splices: [], thinned: 0 };
     }
 
     const retainedIds: string[] = [];
-    const retainedEtags: Array<{ id: string; etag: string }> = [];
+    const chainEtags: Array<{ id: string; etag: string }> = [];
     const splices: GcSplice[] = [];
     const liveHashes = new Set(
       this.ctx.storage.sql.exec<{ hash: string }>("SELECT hash FROM current_blob_refs").toArray().map((r) => r.hash)
@@ -1069,7 +1019,8 @@ export class VaultLock extends DurableObject<Env> {
     let thinned = 0;
     let cursor: string | null = head;
     let depth = 0;
-    let viaSplice = false;
+    const tail = this.#meta("gc_tail");
+    let child: ChainRow | undefined;
     // The newest retained snapshot so far, and the run of pruned ones found since. An empty
     // run is the ordinary parent-to-parent step; a non-empty one is a splice.
     let survivor: { id: string; spliced: number } | null = null;
@@ -1077,8 +1028,7 @@ export class VaultLock extends DurableObject<Env> {
 
     while (cursor !== null) {
       if (visited.has(cursor)) throw new Error(`manifest index cycles at ${cursor}`);
-      visited.add(cursor);
-      const row = this.#indexRow(cursor);
+      const row = this.#chainRow(cursor);
       if (row === undefined) {
         // An ancestor the index lacks is the end of retained history only if a sweep
         // collected it. One R2 still holds is a hole — a snapshot the index never learned
@@ -1088,20 +1038,23 @@ export class VaultLock extends DurableObject<Env> {
         if ((await this.env.VAULT.head(`manifests/${cursor}.json`)) !== null) {
           const reason = `manifest ${cursor} is in R2 but missing from the GC index`;
           await this.#invalidateGcIndex(reason);
-          return { generation, head, retainedIds: [], liveHashes: [], retainedEtags: [], splices: [], thinned: 0, incomplete: reason };
+          return { generation, head, retainedIds: [], liveHashes: [], chainEtags: [], splices: [], thinned: 0, incomplete: reason };
         }
-        if (depth === 0) throw new Error(`head manifest ${cursor} is missing from R2 and the GC index`);
+        if (child === undefined) throw new Error(`head manifest ${cursor} is missing from R2 and the GC index`);
         // A splice promises its parent was kept; finding it collected is corruption.
-        if (viaSplice) throw new Error(`splice parent ${cursor} is missing from R2 and the GC index`);
+        if (child.splice_parent !== null) throw new Error(`splice parent ${cursor} is missing from R2 and the GC index`);
+        await this.#adoptLegacyTail(child.id, cursor, visited);
         break;
       }
-      const dense = depth < opts.keepCount || row.uploadedAt >= opts.ageCutoff;
+      visited.add(row.id);
+      chainEtags.push({ id: row.id, etag: row.etag });
+      const dense = depth < opts.keepCount || row.uploaded_at >= opts.ageCutoff;
       // Marked by every snapshot, dense ones included. The generation a snapshot belongs to
       // is a fact about when it was uploaded, not about whether this run happens to keep it
       // for another reason — so a day whose newest snapshots are still inside the dense
       // window is already represented, and its older ones thin out now rather than lingering
       // until the window slides past them.
-      const bucket = generationBucket(row.uploadedAt, opts.dailyCutoff);
+      const bucket = generationBucket(row.uploaded_at, opts.dailyCutoff);
       const first = !buckets.has(bucket);
       buckets.add(bucket);
       // Opening a run of pruned snapshots is what costs a splice; extending one is free, so
@@ -1124,22 +1077,19 @@ export class VaultLock extends DurableObject<Env> {
           }
         }
         retainedIds.push(row.id);
-        retainedEtags.push({ id: row.id, etag: row.etag });
-        survivor = { id: row.id, spliced: row.spliced };
+        survivor = { id: row.id, spliced: row.spliced ?? 0 };
         pruned = [];
       } else {
-        pruned.push({ id: row.id, spliced: row.spliced });
+        pruned.push({ id: row.id, spliced: row.spliced ?? 0 });
         thinned++;
       }
-      viaSplice = row.spliceParent !== null && row.spliceParent !== undefined;
-      cursor = row.spliceParent ?? row.parent;
+      child = row;
+      cursor = previous(row, tail);
       depth++;
     }
-    // A run of pruned snapshots still open when the chain ends has no retained ancestor to
-    // splice onto, so it is simply dropped: the oldest survivor keeps a link to collected
-    // history, exactly as the oldest snapshot has always done, and nothing inverts a delta
-    // past the end of the walk.
-    return { generation, head, retainedIds, liveHashes: [...liveHashes], retainedEtags, splices, thinned };
+    // Pruning records the last survivor as the new boundary even when an open run
+    // has no older survivor to splice onto.
+    return { generation, head, retainedIds, liveHashes: [...liveHashes], chainEtags, splices, thinned };
   }
 
   /**
@@ -1157,6 +1107,7 @@ export class VaultLock extends DurableObject<Env> {
   ): Promise<boolean> {
     if (this.#meta("gc_lease_id") !== leaseId || this.#gcLeaseUntil() <= Date.now()) return false;
     if (this.#storedHead() !== expectedHead) return false;
+    this.#setMeta("gc_generation", crypto.randomUUID());
     for (const splice of splices) {
       this.ctx.storage.transactionSync(() => {
         this.ctx.storage.sql.exec(
@@ -1179,17 +1130,29 @@ export class VaultLock extends DurableObject<Env> {
 
   /**
    * Prunes only the disposable GC index, plus every splice row that mentions a snapshot being
-   * removed — at either end of the link. The permanent manifest ID registry is untouched, and
+   * removed — at either end of the link. No permanent manifest ID is ever freed, and
    * so is every splice between two snapshots that survive; those are the chain.
    */
   async pruneGcIndex(
     leaseId: string,
     expectedHead: string,
-    manifestIds: readonly string[]
+    manifestIds: readonly string[],
+    oldest: string
   ): Promise<boolean> {
     if (this.#meta("gc_lease_id") !== leaseId || this.#gcLeaseUntil() <= Date.now()) return false;
     if (this.#storedHead() !== expectedHead) return false;
+    const last = this.#chainRow(oldest);
+    if (last === undefined) throw new Error("oldest survivor vanished from the index");
+    // Even an object outside the chain may predate the first registry backfill. Burn
+    // its ID before deletion; a crash here reserves IDs but cannot lose an object.
+    const now = new Date().toISOString();
+    this.#insertBatched(
+      (values) => `INSERT OR IGNORE INTO manifest_ids (id, first_seen) VALUES ${values}`,
+      manifestIds.map((id) => [id, now])
+    );
     this.ctx.storage.transactionSync(() => {
+      this.#setMeta("gc_generation", crypto.randomUUID());
+      this.#setMeta("gc_tail", boundary(last.id, last.parent));
       for (const id of manifestIds) {
         this.ctx.storage.sql.exec("DELETE FROM manifest_blob_deltas WHERE manifest_id = ?", id);
         this.ctx.storage.sql.exec("DELETE FROM manifest_index WHERE id = ?", id);
@@ -1259,13 +1222,12 @@ export class VaultLock extends DurableObject<Env> {
   async acquireGcLease(opts: { nowMs: number; ttlMs: number; generation?: string | null }): Promise<GcLeaseResult> {
     if (this.#commitInFlight > 0) return { ok: false, reason: "commit_in_flight" };
     if (this.#gcLeaseUntil() > opts.nowMs) return { ok: false, reason: "already_leased" };
-    // A sweep can change the chain without moving its head. Invalidate outstanding
-    // plans before the first possible edit, even if the lease later expires mid-run.
+    // A sweep can change the chain without moving its head. Each editing RPC
+    // invalidates even plans made *during* its lease, before that edit.
     if (opts.generation !== undefined && opts.generation !== this.#meta("gc_generation")) {
       return { ok: false, reason: "index_changed" };
     }
     const leaseId = crypto.randomUUID();
-    this.#setMeta("gc_generation", leaseId);
     const expiresAt = opts.nowMs + opts.ttlMs;
     this.#setMeta("gc_lease_id", leaseId);
     this.#setMeta("gc_lease_until", String(expiresAt));
@@ -1411,7 +1373,7 @@ export class VaultLock extends DurableObject<Env> {
   /** An indexed parent is evidence for both the existence shortcut and the reference
    *  delta. A missing row in an active index is not a pre-index vault. */
   #checkIndexedManifest(id: string, etag: string): boolean {
-    const row = this.#indexRow(id);
+    const row = this.#chainRow(id);
     if (row === undefined) {
       if (this.#gcIndexReady() || this.#gcIndexMigrating()) {
         throw new Error(`manifest ${id} is missing from the GC index`);
@@ -1450,6 +1412,11 @@ export class VaultLock extends DurableObject<Env> {
     });
     this.ctx.storage.transactionSync(() => {
       this.#recordGcIndex(manifest, parentHashes, stored.uploaded.getTime(), stored.etag);
+      if (manifest.parent === null) {
+        this.#setMeta("gc_tail", boundary(manifest.id, null));
+        // A reroot during migration retires the cursor along with the old chain.
+        if (this.#gcIndexMigrating()) this.#finishGcIndex();
+      }
       this.#registerId(manifest.id);
       this.#setMeta("head", manifest.id);
     });

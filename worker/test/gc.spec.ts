@@ -396,6 +396,60 @@ describe("runGc", () => {
    * on the free plan, and a chain is one R2 GET and one JSON parse per link. Driven one link
    * at a time it must reach exactly the index a single pass would have built.
    */
+  it.each([false, true])("refuses a legacy broken ordinary link (already indexed: %s)", async (ready) => {
+    const h = await seedBlob("only older history names me");
+    const a = makeManifest({ files: { note: { h } } });
+    const b = makeManifest({ parent: a.id, files: {} });
+    const c = makeManifest({ parent: b.id, files: {} });
+    for (const m of [a, b, c]) await publish(m, m.parent);
+    await env.VAULT.delete(`manifests/${b.id}.json`);
+    await runInDurableObject(env.VAULT_LOCK.getByName("default"), (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_tail'");
+      state.storage.sql.exec("DELETE FROM manifest_index WHERE id = ?", b.id);
+      if (!ready) state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_index_backfilled'");
+    });
+    await expect(runGc(env, { now: Date.now() + 2 * DAY })).rejects.toThrow(/missing parent/);
+    expect(await env.VAULT.head(`manifests/${a.id}.json`)).not.toBeNull();
+    expect(await env.VAULT.head(`blobs/${h}`)).not.toBeNull();
+  });
+
+  it.each([false, true])("automatically reconciles a legacy flat cut (already indexed: %s)", async (ready) => {
+    const a = makeManifest({ files: {} });
+    const b = makeManifest({ parent: a.id, files: {} });
+    await publish(a, null);
+    await publish(b, a.id);
+    await env.VAULT.delete(`manifests/${a.id}.json`);
+    const lock = env.VAULT_LOCK.getByName("default");
+    await runInDurableObject(lock, (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_tail'");
+      state.storage.sql.exec("DELETE FROM manifest_index WHERE id = ?", a.id);
+      if (!ready) state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_index_backfilled'");
+    });
+    await seedBlob("garbage");
+    const opts = { now: Date.now() + 2 * DAY };
+    expect((await runGc(env, opts)).deletedBlobs).toBe(1);
+    expect(await lock.listHistory(10, { before: b.id })).toEqual({ entries: [], complete: true });
+    await runInDurableObject(lock, (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_index_backfilled'");
+    });
+    expect((await runGc(env, opts)).skipped).toBeNull();
+    expect((await lock.listHistory(10)).complete).toBe(true);
+  });
+
+  it("reserves legacy IDs before a sweep preceding the first commit, even off-chain", async () => {
+    const orphan = makeManifest({ files: {} });
+    const head = makeManifest({ files: {} });
+    for (const m of [orphan, head]) await env.VAULT.put(`manifests/${m.id}.json`, JSON.stringify(m));
+    await runInDurableObject(env.VAULT_LOCK.getByName("default"), (_instance, state) => {
+      state.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('head', ?)", head.id);
+    });
+    expect((await runGc(env, { now: Date.now() + 2 * DAY })).deletedManifests).toBe(1);
+    expect(await env.VAULT.head(`manifests/${orphan.id}.json`)).toBeNull();
+    const reuse = await commit(token, { ...orphan, parent: head.id }, head.id);
+    expect(reuse.status).toBe(409);
+    expect(await reuse.json()).toMatchObject({ error: { code: "duplicate_manifest_id" } });
+  });
+
   it("builds the same reference index one bounded step at a time", async () => {
     const now = Date.now() + 10 * DAY;
     const kept = await seedBlob("kept across the chain");

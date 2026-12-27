@@ -108,6 +108,9 @@ async function collectDead(
     const page = await env.VAULT.list({ prefix, cursor });
     for (const object of page.objects) {
       const id = object.key.slice(prefix.length).replace(prefix === "manifests/" ? /\.json$/ : /$^/, "");
+      if (expectedEtags !== undefined && object.key !== `manifests/${id}.json`) {
+        throw new Error("unexpected manifest key; refusing GC");
+      }
       const expectedEtag = expectedEtags?.get(id);
       if (expectedEtag !== undefined) {
         seenExpected.add(id);
@@ -117,7 +120,9 @@ async function collectDead(
           );
         }
       }
-      if (!live.has(id) && uploadedBefore(object)) dead.push({ key: object.key, id });
+      if (live.has(id)) continue;
+      if (uploadedBefore(object)) dead.push({ key: object.key, id });
+      else if (expectedEtag !== undefined) throw new Error(`manifest ${id} is too young to thin`);
     }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor !== undefined);
@@ -157,7 +162,7 @@ export async function runGc(env: Env, opts: GcOptions = {}): Promise<GcReport> {
   const keepDays = opts.keepDays ?? configured.keepDays;
   const dailyDays = opts.dailyDays ?? configured.dailyDays;
   const minAgeMs = opts.minAgeMs ?? DAY;
-  const ageCutoff = now - keepDays * DAY;
+  const ageCutoff = now - Math.max(keepDays * DAY, minAgeMs);
   const dailyCutoff = now - dailyDays * DAY;
 
   const report: GcReport = {
@@ -233,7 +238,7 @@ export async function runGc(env: Env, opts: GcOptions = {}): Promise<GcReport> {
     "manifests/",
     retainedIds,
     uploadedBefore,
-    new Map(plan.retainedEtags.map(({ id, etag }) => [id, etag]))
+    new Map(plan.chainEtags.map(({ id, etag }) => [id, etag]))
   );
   const deadBlobs = await collectDead(env, "blobs/", liveHashes, uploadedBefore);
   await opts.testHookBeforeLease?.();
@@ -273,6 +278,14 @@ export async function runGc(env: Env, opts: GcOptions = {}): Promise<GcReport> {
       }
       report.splicesApplied = plan.splices.length;
     }
+    // Retire links and rows BEFORE deleting objects. If interrupted, the bucket
+    // itself is the retry list: every leftover is still visible to collectDead.
+    if (deadManifests.length > 0 && !(await lock.pruneGcIndex(
+      lease.leaseId, plan.head, deadManifests.map((object) => object.id),
+      plan.retainedIds[plan.retainedIds.length - 1]
+    ))) {
+      throw new Error("gc: lost the deletion lease before pruning its reference index");
+    }
     for (let i = 0; i < deadManifests.length; i += 100) {
       await holdLease();
       await env.VAULT.delete(deadManifests.slice(i, i + 100).map((object) => object.key));
@@ -284,15 +297,6 @@ export async function runGc(env: Env, opts: GcOptions = {}): Promise<GcReport> {
     }
     report.deletedBlobs = deadBlobs.length;
     await holdLease();
-    if (
-      !(await lock.pruneGcIndex(
-        lease.leaseId,
-        plan.head,
-        deadManifests.map((object) => object.id)
-      ))
-    ) {
-      throw new Error("gc: lost the deletion lease before pruning its reference index");
-    }
     logPhase("gc_delete", deleteStartedAt, {
       deletedManifests: report.deletedManifests,
       deletedBlobs: report.deletedBlobs,
