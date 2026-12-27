@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { devNull, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { teardown } from "./sandbox.mjs";
@@ -61,10 +61,12 @@ function sandboxFixture(t) {
   writeFileSync(path.join(bin, "wrangler.js"), `
     const fs = require("node:fs");
     const [cmd, sub, action, name] = process.argv.slice(2);
+    const stage = fs.readFileSync("stage", "utf8");
+    fs.appendFileSync("calls", JSON.stringify({ args: process.argv.slice(2), env: process.env }) + "\\n");
     const fail = (msg) => { console.error(msg); process.exit(1); };
     if (cmd === "whoami") console.log(JSON.stringify({loggedIn:true, accounts:[{id:"a".repeat(32)}]}));
     else if (cmd === "secret" && sub === "list") {
-      if (!fs.existsSync("uploaded")) fail('Worker "' + name + '" not found.');
+      if (!fs.existsSync("uploaded") || name.startsWith("sandbox-purge-")) fail('Worker "' + name + '" not found.');
       console.log("[]");
     } else if (cmd === "r2" && sub === "bucket") {
       if (action === "create") {
@@ -72,11 +74,11 @@ function sandboxFixture(t) {
         fs.writeFileSync("bucket", name);
       } else if (action === "delete") fs.unlinkSync("bucket");
     } else if (cmd === "deploy") {
-      if (process.env.STAGE === "build") {
+      if (stage === "build") {
         console.log("Uploaded unrelated (0.12 sec)");
         fail("build failed");
       }
-      if (process.env.STAGE === "retry") fail("retry reached upload");
+      if (stage === "retry") fail("retry reached upload");
       const config = JSON.parse(fs.readFileSync(action));
       fs.writeFileSync("uploaded", config.name);
       console.log("Uploaded " + config.name + " (0.12 sec)");
@@ -84,11 +86,20 @@ function sandboxFixture(t) {
     } else fail("unexpected call: " + cmd);
   `);
   return {
+    root,
+    calls: () => readFileSync(path.join(root, "worker/calls"), "utf8").trim().split("\n").map(JSON.parse),
     worker: (name) => path.join(root, "worker", name),
     run(stage, ...args) {
+      writeFileSync(path.join(root, "worker/stage"), stage);
       const res = spawnSync(process.execPath, ["scripts/sandbox.mjs", ...args], {
         cwd: root, encoding: "utf8", timeout: 10000,
-        env: { HOME: root, PATH: process.env.PATH, STAGE: stage },
+        env: {
+          HOME: root, PATH: process.env.PATH, HTTPS_PROXY: "http://proxy.example:8888", no_proxy: "localhost",
+          CLOUDFLARE_ACCOUNT_ID: "e".repeat(32), CF_ACCOUNT_ID: "c".repeat(32),
+          WRANGLER_CI_OVERRIDE_NAME: "unrelated", CLOUDFLARE_ENV: "staging", WRANGLER_LOG_SANITIZE: "false",
+          CLOUDFLARE_API_BASE_URL: "https://other.example", WRANGLER_WRITE_LOGS: "true",
+          WRANGLER_LOG_PATH: "public.log", CLOUDFLARE_API_TOKEN: "ambient", NODE_OPTIONS: "--no-warnings",
+        },
       });
       assert.ifError(res.error);
       return res;
@@ -116,4 +127,26 @@ test("confirmed sandbox upload followed by trigger failure can be retried", (t) 
   assert.match(run("trigger").stderr, /trigger failed/);
   assert.ok(existsSync(worker("uploaded")));
   assert.match(run("retry").stderr, /retry reached upload/);
+});
+
+test("Wrangler children receive login and proxy settings but no ambient overrides", (t) => {
+  const { root, run, calls } = sandboxFixture(t);
+  assert.match(run("trigger").stderr, /trigger failed/);
+  assert.match(run("retry", "--destroy").stderr, /retry reached upload/);
+  const children = calls();
+  assert.ok(children.some(({ args }) => args[0] === "whoami"));
+  assert.ok(children.some(({ args }) => args[0] === "deploy" && args[2].includes("purge")));
+  for (const { args, env } of children) {
+    assert.equal(env.HOME, root);
+    assert.equal(env.HTTPS_PROXY, "http://proxy.example:8888");
+    assert.equal(env.no_proxy, "localhost");
+    const overrides = ["WRANGLER_CI_OVERRIDE_NAME", "CLOUDFLARE_API_BASE_URL", "CF_ACCOUNT_ID",
+      "WRANGLER_LOG_PATH", "CLOUDFLARE_API_TOKEN", "NODE_OPTIONS"];
+    assert.deepEqual(overrides.filter((key) => key in env), []);
+    assert.equal(env.CLOUDFLARE_ACCOUNT_ID, args[0] === "whoami" ? undefined : "a".repeat(32));
+    assert.ok(!env.CLOUDFLARE_ENV);
+    assert.equal(env.WRANGLER_LOG_SANITIZE, "true");
+    assert.equal(env.WRANGLER_WRITE_LOGS, "false");
+    assert.equal(args[args.indexOf("--env-file") + 1], devNull);
+  }
 });

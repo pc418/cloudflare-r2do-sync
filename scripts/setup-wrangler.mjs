@@ -4,12 +4,28 @@
 // and `randomHex`, so the branch that decides *what* wrangler is asked to do — and, more
 // importantly, what it is NOT asked to do — is exercised without a Cloudflare account.
 import { spawnSync } from "node:child_process";
+import { devNull } from "node:os";
 import path from "node:path";
 import { assertNoRenameFork, bucketOwnershipClaim, deploymentOwnership } from "./worker-config.mjs";
 import { ROOT, localBin, parseWranglerAccount, WRANGLER_CMD, renderAccountCheck, verifyAdminToken } from "./setup-lib.mjs";
 
 /** Thrown for a condition the user has to resolve; setup.mjs turns it into a clean exit. */
 export class SetupError extends Error {}
+
+// Keep the user's login directory, OS keyring and proxy. Never forward
+// ambient credentials, target overrides, Node preloads or debug settings.
+function wranglerEnv(accountId) {
+  const env = { WRANGLER_LOG_SANITIZE: "true", WRANGLER_WRITE_LOGS: "false" };
+  for (const key of [
+    "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS", "PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+  ]) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  if (accountId) env.CLOUDFLARE_ACCOUNT_ID = accountId;
+  return env;
+}
 
 export function wrangler(args, { accountId, input, check = true, quiet = false } = {}) {
   if (!accountId && args[0] !== "whoami") throw new SetupError("missing Wrangler account");
@@ -18,9 +34,10 @@ export function wrangler(args, { accountId, input, check = true, quiet = false }
   // Validate and deploy the very same config. An ambient environment can
   // otherwise select a different Worker and account_id than its top level.
   const config = args.includes("-c") ? [] : ["-c", "wrangler.jsonc"];
-  const res = spawnSync(process.execPath, [bin, ...args, ...config], {
+  // Otherwise Wrangler merges the project's dotenv files back into the child.
+  const res = spawnSync(process.execPath, [bin, ...args, ...config, "--env-file", devNull], {
     cwd, input, encoding: "utf8",
-    env: { ...process.env, CLOUDFLARE_ENV: "", ...(accountId ? { CLOUDFLARE_ACCOUNT_ID: accountId } : {}) },
+    env: wranglerEnv(accountId),
     stdio: ["pipe", "pipe", "pipe"],
   });
   if (res.error) throw res.error;
