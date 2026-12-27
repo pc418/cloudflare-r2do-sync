@@ -6,7 +6,7 @@
  * never reimplemented, because a second implementation of the HKDF domains or the AAD layout
  * is how compatibility bugs are born.
  */
-import { SyncApi, ApiError, type HttpClient } from "../../plugin/src/api";
+import { SyncApi, ApiError, GcBusyError, StaleHeadError, type HttpClient } from "../../plugin/src/api";
 import { VaultCrypto, manifestAad, settingsAad } from "../../plugin/src/crypto";
 import { sha256Hex } from "../../plugin/src/hash";
 import { makeExcluder, makeScopeFilter, parseGlobs } from "../../plugin/src/paths";
@@ -510,10 +510,47 @@ export class VaultView {
 
   /** Publishes a manifest against the head it was built on. Throws `StaleHeadError` if it moved. */
   async commit(manifest: Manifest, expectedHead: string | null): Promise<string> {
-    const head = await this.#mutator().commit(manifest, expectedHead);
-    // The map just changed, so the cached one describes a snapshot that is no longer current.
+    const api = this.#mutator();
     this.#cached = null;
-    return head;
+    try {
+      if (await api.commit(manifest, expectedHead) === manifest.id) return manifest.id;
+    } catch (error) {
+      // Definite refusals, including the normal stale-head path. Transport failures,
+      // timeouts, malformed success responses and mirror failures are not refusals.
+      if (error instanceof GcBusyError ||
+          (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408)) {
+        throw error;
+      }
+    }
+
+    const outcome = await this.#reconcile(manifest).catch(() => "unknown");
+    if (outcome === "saved") return manifest.id;
+    if (outcome === "lost") throw new StaleHeadError("head moved", null);
+    throw new VaultError(
+      "The server did not confirm this write, so it may or may not be saved. Read the note before trying again."
+    );
+  }
+
+  /**
+   * R2 gets the manifest BEFORE the head transaction, so its mere presence proves nothing.
+   * Follow only authenticated links from the authoritative head. A different child of
+   * our base proves we lost the CAS; an unchanged head could still have a commit in flight.
+   * Bound reads: a gap, a reroot or a long intervening history is not permission to replay.
+   */
+  async #reconcile(attempt: Manifest): Promise<"saved" | "lost" | "unknown"> {
+    let id = await this.#api.getHead();
+    for (let depth = 0; depth < 6 && id !== null && id !== attempt.parent; depth++) {
+      const stored = await this.#api.getManifest(id);
+      await this.#decryptPathMap(stored);
+      if (id === attempt.id) {
+        // The v3 tag binds the entire envelope, not just the ciphertext.
+        return stored.v === 3 && attempt.v === 3 &&
+          stored.enc.iv === attempt.enc.iv && stored.enc.data === attempt.enc.data ? "saved" : "unknown";
+      }
+      if (stored.parent === attempt.parent) return "lost";
+      id = stored.parent;
+    }
+    return "unknown";
   }
 
   /**
