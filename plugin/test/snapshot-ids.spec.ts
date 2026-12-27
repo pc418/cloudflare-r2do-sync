@@ -16,7 +16,12 @@ import { SHORT_SNAPSHOT_LENGTH, shortSnapshot } from "../src/notify";
  * id, so truncating it there would make a bug report's ids unusable for actually fetching
  * anything.
  */
-import SOURCE from "../src/main.ts?raw";
+import MAIN from "../src/main.ts?raw";
+import MODALS from "../src/modals.ts?raw";
+import UI_COMMON from "../src/ui-common.ts?raw";
+
+/** `main.ts` and the files its interface is split into. A new one belongs in this list. */
+const SOURCE = [MAIN, MODALS, UI_COMMON].join("\n");
 
 /** Expressions that hold a full manifest id. A raw one inside a template literal is the bug. */
 const ID_EXPRESSIONS = [
