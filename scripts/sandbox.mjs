@@ -42,6 +42,12 @@ const envFileFor = (suffix) => path.join(VAULT_DIR, suffix === "" ? ".env.sandbo
  * from a suite that force-pushes, reroots and re-keys somebody's real notes.
  */
 const SANDBOX_MARK = "sandbox";
+// The benchmark deploys both of these scripts independently of group records.
+function checkGroup(suffix) {
+  if (suffix === "naive" || suffix === "naive-purge") {
+    throw new Error(`group "${suffix}" is reserved for the benchmark`);
+  }
+}
 const nameFor = (base, suffix) =>
   suffix === "" ? `${base}-${SANDBOX_MARK}` : `${base}-${SANDBOX_MARK}-${suffix}`;
 /** Env var suffix: the group name as an identifier, so one process can hold several. */
@@ -174,7 +180,7 @@ async function deploy(suffix) {
  * abandoning a bucket of test snapshots on an account that has four unrelated ones.
  */
 async function purgeBucket(base, suffix, run) {
-  // A fixed -purge name could be another sandbox with suffix "purge".
+  // Every group contains "-sandbox"; this prefix plus hex never can.
   const name = `sandbox-purge-${randomBytes(10).toString("hex")}`;
   requireAbsentWorker(run, name);
   const bucket = nameFor(base.bucket, suffix);
@@ -263,6 +269,7 @@ export async function teardown(dir, selected, removeDeployment) {
     const suffix = entry.name === prefix ? "" : entry.name.slice(prefix.length + 1);
     if (entry.name !== prefix && !(entry.name.startsWith(`${prefix}.`) && suffixPattern.test(suffix))) continue;
     if (selected !== null && suffix !== selected) continue;
+    checkGroup(suffix);
     await removeDeployment(suffix);
     rmSync(path.join(dir, entry.name));
     count++;
@@ -285,6 +292,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
 
   try {
+    checkGroup(suffixArg);
     if (argv.includes("--all") && (!argv.includes("--destroy") || argv.includes("--suffix"))) {
       throw new Error("use --all only with --destroy and without --suffix");
     }

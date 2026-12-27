@@ -136,6 +136,8 @@ test("Wrangler children receive login and proxy settings but no ambient override
   const children = calls();
   assert.ok(children.some(({ args }) => args[0] === "whoami"));
   assert.ok(children.some(({ args }) => args[0] === "deploy" && args[2].includes("purge")));
+  const purgeProbe = children.find(({ args }) => args[0] === "secret" && args[3].startsWith("sandbox-purge-"));
+  assert.doesNotMatch(purgeProbe.args[3], /-sandbox/);
   for (const { args, env } of children) {
     assert.equal(env.HOME, root);
     assert.equal(env.HTTPS_PROXY, "http://proxy.example:8888");
@@ -148,5 +150,23 @@ test("Wrangler children receive login and proxy settings but no ambient override
     assert.equal(env.WRANGLER_LOG_SANITIZE, "true");
     assert.equal(env.WRANGLER_WRITE_LOGS, "false");
     assert.equal(args[args.indexOf("--env-file") + 1], devNull);
+  }
+});
+
+test("benchmark Worker and purge names are reserved even during bulk teardown", (t) => {
+  for (const suffix of ["naive", "naive-purge"]) {
+    const { root, run, worker } = sandboxFixture(t);
+    const deployed = run("build", "--suffix", suffix);
+    assert.equal(deployed.status, 1);
+    assert.match(deployed.stderr, /reserved.*benchmark/);
+    const dir = path.join(root, "testvault");
+    mkdirSync(dir, { recursive: true });
+    const record = path.join(dir, ".env.sandbox." + suffix);
+    writeFileSync(record, "unrelated");
+    for (const selection of [["--suffix", suffix], ["--all"]]) {
+      assert.match(run("retry", "--destroy", ...selection).stderr, /reserved.*benchmark/);
+      assert.ok(existsSync(record));
+    }
+    assert.equal(existsSync(worker("calls")), false);
   }
 });
