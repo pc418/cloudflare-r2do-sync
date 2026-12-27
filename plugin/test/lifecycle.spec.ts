@@ -2389,11 +2389,11 @@ describe("startup readiness gate", () => {
     countingVault(app);
     steadyServer();
     const respond = requestUrlMock.impl!;
+    // Keep startup open until the test has checked the first request.
+    let release = () => {};
+    const gate = new Promise<void>(resolve => (release = resolve));
     requestUrlMock.impl = async req => {
-      if ((req as { url: string }).url.endsWith("/api/commit")) {
-        // Keep the startup pass open past the old fixed wait, deterministically.
-        await new Promise<void>(resolve => setTimeout(resolve, DEBOUNCE_MS + 50));
-      }
+      if ((req as { url: string }).url.endsWith("/api/head")) await gate;
       return respond(req);
     };
     await plugin.onload();
@@ -2410,8 +2410,9 @@ describe("startup readiness gate", () => {
 
     layoutReady(app);
     await elapse(DEBOUNCE_MS);
-    await awaitRecordedPasses(plugin, 1);
     expect(headCalls()).toBe(1);
+    release();
+    await awaitRecordedPasses(plugin, 1);
 
     // Once ready, the timer is an ordinary trigger again.
     tick!.fn();
