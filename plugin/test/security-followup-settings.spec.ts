@@ -13,6 +13,8 @@ import {
   settingsAad,
 } from "../src/crypto";
 import { sha256Hex } from "../src/hash";
+import { SyncEngine } from "../src/sync";
+import { FakeServer, FakeStore, FakeVault } from "./fakes";
 import { buildManifest, type FileEntry, type Manifest } from "../src/types";
 import type { SettingsDoc } from "../src/settings-doc";
 import { type FakeElement, LifecycleApp, Modal, Notice, TFolder, requestUrlMock } from "./obsidian-fake";
@@ -377,6 +379,28 @@ describe("B1: an interrupted encryption change resumes only on proof", () => {
     expect(saved.pendingEncryptionTransition).toBeNull();
     // The cached state was built under the old key, so the next pass pulls under the new one.
     expect(saved.state).toBeNull();
+  });
+
+  it("recovers a landed plaintext migration after accepting another local case spelling", async () => {
+    const r = await interrupted("plaintext");
+    const vault = new FakeVault();
+    vault.set("Note.md", NOTE_BYTES);
+    const api = new FakeServer();
+    api.manifests = r.server.manifests;
+    api.blobs = r.server.blobs;
+    api.head = SOURCE;
+    const store = new FakeStore();
+    const engine = new SyncEngine({
+      vault, api, store, crypto: r.oldCrypto, deviceName: "phone", excludes: [], maxBlobBytes: 1024,
+    });
+    await engine.sync();
+    // Crash between the successful CAS and the local save: reboot with the source state.
+    r.data.state = store.state;
+    r.server.head = (await engine.migrateEncryption(null)).head;
+    const { plugin } = await boot(r.data);
+    expect(plugin.settings.encryptionMode).toBe("plaintext");
+    expect((await flushToDisk(plugin)).pendingEncryptionTransition).toBeNull();
+    expect(commitsAttempted(r.server)).toBe(0);
   });
 
   it("completes a plaintext change whose child carries exactly the source's content", async () => {
