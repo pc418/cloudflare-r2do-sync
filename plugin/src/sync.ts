@@ -2805,7 +2805,7 @@ export class SyncEngine {
    *
    * Paging exists because `historyLimit` counts *rows*, and a grouped row can hold a whole
    * day's commits — forty days on a busy vault is well past the server's 500-row page. A flat
-   * listing needs at most one continuation to check a non-null tail link.
+   * listing needs one row past its limit to check a non-null tail link.
    */
   async #collectChain(
     limit: number,
@@ -2813,7 +2813,6 @@ export class SyncEngine {
     opts: HistoryOptions
   ): Promise<{ entries: HistoryEntry[]; chainEnds: boolean; fallback?: HistoryFallback } | null> {
     const flat = granularity === "sync" && !isRanged(opts);
-    const pages = flat ? 2 : MAX_HISTORY_PAGES;
     const pageSize = flat ? limit : CHAIN_PAGE;
 
     const first = await this.#api.getHistory(pageSize);
@@ -2832,7 +2831,7 @@ export class SyncEngine {
     // we asked for", which cannot tell the chain running out from the server's own page cap.
     let exhausted = false;
 
-    for (let page = 1; page < pages; page++) {
+    for (let page = 1; page < MAX_HISTORY_PAGES; page++) {
       const tail = entries[entries.length - 1];
       const expected = previousOf(tail);
       if (expected === null) break;
@@ -2842,7 +2841,7 @@ export class SyncEngine {
 
       // A flat listing only needs a single retained row beyond the requested
       // page to distinguish an older snapshot from a dangling parent id.
-      const next = await this.#api.getHistory(flat ? 1 : CHAIN_PAGE, { before: tail.id });
+      const next = await this.#api.getHistory(flat ? limit + 1 - entries.length : CHAIN_PAGE, { before: tail.id });
       if (next === null) break;
       if (next.entries.length === 0) {
         // Complete and empty is the cursor having been the last snapshot: the chain ends here.
