@@ -33,8 +33,11 @@ Log in first, if you have not already, with the wrangler this repo pins —
 `node worker/node_modules/wrangler/bin/wrangler.js login` (same on every OS; setup uses only
 that copy and never logs you in or out). Setup prints **which account** it is about to
 deploy to and waits for you to confirm, then creates everything it needs and issues your
-access token. Every step is idempotent — re-running after a failure resumes. The admin
-credential lives in gitignored `.env`, managed for you.
+access token. For multiple memberships, set `CLOUDFLARE_ACCOUNT_ID` to the intended account.
+The admin credential and account-specific ownership records live in gitignored `.env`.
+If a previous run created resources but did not record them, verify them before retrying:
+`--adopt-bucket` allows GC on existing storage; `--adopt-worker` replaces an existing script.
+Both setup paths require explicit adoption for unclaimed resources.
 
 ```
 ════════════════════════════════════════════════════════════════════
@@ -556,7 +559,8 @@ npm --prefix worker run lint
 npm --prefix agent run lint
 
 # Optional: the same plugin driven against a REAL deployed Worker, with real files on disk.
-# Needs a throwaway sandbox on a Cloudflare account that is not the one holding your vault.
+# Set production CLOUDFLARE_ACCOUNT_ID in .env. Use a different Wrangler account;
+# set SANDBOX_ACCOUNT_ID for a multi-account login. Only recorded sandboxes are torn down.
 node scripts/sandbox.mjs             # deploy one; --suffix <group> for an isolated second
 npm --prefix plugin run test:live    # skips entirely when no sandbox is deployed
 node scripts/sandbox.mjs --destroy --all

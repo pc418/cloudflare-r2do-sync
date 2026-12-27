@@ -14,14 +14,10 @@
 // never involved — it is generated on the device and never touches this machine's disk.
 import { createInterface } from "node:readline";
 import { randomBytes } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import path from "node:path";
 import { loadWorkerDeployConfig, parseDeploymentName } from "./worker-config.mjs";
 import {
   ROOT,
   SETUP_USAGE,
-  localBin,
   mintOrReplaceAccessToken,
   normalizeWorkerUrl,
   parseSetupArgs,
@@ -29,51 +25,16 @@ import {
   resolveDeploymentRequest,
   tokenOutputPlan,
   withTokenOutput,
-  parseWranglerAccount,
   renderSetupSummary,
   resolveAuthPath,
   upsertEnvFile,
   waitForHealth,
 } from "./setup-lib.mjs";
 // A SetupError from here carries a message meant for the user; the catch below prints it.
-import { deployViaWrangler } from "./setup-wrangler.mjs";
-
-const WORKER_DIR = path.join(ROOT, "worker");
+import { deployViaWrangler, wrangler, wranglerAccount } from "./setup-wrangler.mjs";
 
 function die(message) {
   throw new Error(message);
-}
-
-// The pinned devDependency, so setup deploys with the wrangler this repo was tested
-// against instead of whatever `npx` resolves today. Its own entrypoint rather than the
-// `.bin` shim, so it runs unshelled on Windows too — see `localBin`.
-const LOCAL_WRANGLER = localBin(WORKER_DIR, "wrangler/bin/wrangler.js");
-
-/** Runs wrangler and returns its output. `check: false` lets a caller inspect a failure. */
-function wrangler(args, { input, check = true, quiet = false } = {}) {
-  // Fails closed rather than falling back to `npx --yes wrangler@4`. That fallback would
-  // download and execute whatever the registry currently serves for a mutable major-version
-  // range — code handed the user's Cloudflare session, on the machine that deploys this
-  // Worker — and it did it silently, so nobody could tell which wrangler had run.
-  if (!existsSync(LOCAL_WRANGLER)) {
-    die(
-      "wrangler is not installed. Run `npm ci --prefix worker` and try again.\n" +
-        "  Setup deliberately will not fetch it on the fly: the pinned devDependency is the\n" +
-        "  only version this repo has been tested against, and it is the one that gets your\n" +
-        "  Cloudflare credentials."
-    );
-  }
-  const res = spawnSync(process.execPath, [LOCAL_WRANGLER, ...args], {
-    cwd: WORKER_DIR,
-    input,
-    encoding: "utf8",
-    stdio: [input === undefined ? "inherit" : "pipe", "pipe", "pipe"],
-  });
-  if (res.error) die(`could not run wrangler: ${res.error.message}`);
-  const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
-  if (!quiet && out.trim() !== "") console.log(out.trim());
-  if (check && res.status !== 0) die(`wrangler ${args.join(" ")} exited ${res.status}`);
-  return { status: res.status, out };
 }
 
 async function confirm(question) {
@@ -115,7 +76,7 @@ if (vaultRequested !== null) {
   console.log(`\nVault: "${deploymentName}" — a separate Worker, bucket and commit log (from ${vaultSource})`);
 }
 
-const { env: fileEnv, file: envFile } = resolveDeploymentEnv({ root: ROOT, deploymentName });
+const { env: fileEnv, file: envFile, stored } = resolveDeploymentEnv({ root: ROOT, deploymentName });
 const hasToken = Boolean(fileEnv.CLOUDFLARE_TOKEN);
 const hasAccountId = Boolean(fileEnv.CLOUDFLARE_ACCOUNT_ID);
 
@@ -123,7 +84,7 @@ const hasAccountId = Boolean(fileEnv.CLOUDFLARE_ACCOUNT_ID);
 // the REST path, wrangler may be signed in elsewhere and is none of our business.
 let account = null;
 if (opts.requested === "wrangler" || (opts.requested === null && !hasToken)) {
-  account = parseWranglerAccount(wrangler(["whoami"], { check: false, quiet: true }).out);
+  account = wranglerAccount(fileEnv.CLOUDFLARE_ACCOUNT_ID);
 }
 
 let auth;
@@ -187,6 +148,9 @@ try {
       assumeYes: opts.assumeYes,
       conflict: auth.conflict,
       account,
+      stored,
+      adoptBucket: opts.adoptBucket,
+      adoptWorker: opts.adoptWorker,
       storedAdminToken: fileEnv.ADMIN_TOKEN?.trim() || null,
       run: wrangler,
       confirm,

@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import test from "node:test";
-import { ROOT, localBin, parseWranglerAccount } from "./setup-lib.mjs";
+import { ROOT, localBin } from "./setup-lib.mjs";
 import { SetupError, deployViaWrangler } from "./setup-wrangler.mjs";
 
 const CONFIG = { scriptName: "obsidian-log-sync", bucket: "obsidian-log-sync" };
@@ -31,7 +31,8 @@ function fakeWrangler(replies = {}) {
 
 const base = (over = {}) => ({
   config: CONFIG,
-  account: "user@example.com",
+  account: { label: "user@example.com", id: "a".repeat(32) },
+  stored: { VAULT_WORKER_OWNED: `${"a".repeat(32)}:${CONFIG.scriptName}` },
   assumeYes: true,
   randomHex: () => "f".repeat(64),
   log: () => {},
@@ -52,6 +53,8 @@ test("the wrangler path deploys, keeps order, and returns the URL it was told", 
     url: "https://obsidian-log-sync.example-user.workers.dev",
     adminToken: "f".repeat(64),
     adminTokenKept: false,
+    workerClaim: `${"a".repeat(32)}:${CONFIG.scriptName}`,
+    bucketClaim: `${"a".repeat(32)}:${CONFIG.bucket}`,
   });
   assert.deepEqual(w.commands(), [
     "r2 bucket create obsidian-log-sync",
@@ -61,17 +64,24 @@ test("the wrangler path deploys, keeps order, and returns the URL it was told", 
   ]);
   // The generated secret is piped in, never passed as an argument where a process list
   // or shell history would capture it.
+  for (const call of w.calls) assert.equal(call.opts.accountId, "a".repeat(32));
   const put = w.calls.at(-1);
   assert.equal(put.opts.input, `${"f".repeat(64)}\n`);
   assert.ok(!put.args.some((a) => a.includes("f".repeat(64))));
 });
 
-test("an already-existing bucket is not an error, a real bucket failure is", async () => {
+test("existing storage requires a claim or explicit adoption; other failures stop", async () => {
   const existing = fakeWrangler({
     "r2 bucket": { status: 1, out: "A bucket with this name already exists [code: 10004]" },
     deploy: { status: 0, out: DEPLOY_OUT },
   });
-  await assert.doesNotReject(deployViaWrangler({ ...base(), run: existing.run }));
+  await assert.rejects(deployViaWrangler({ ...base(), run: existing.run }), /--adopt-bucket/);
+  assert.equal(existing.commands().includes("deploy"), false);
+  await deployViaWrangler({ ...base(), adoptBucket: true, run: existing.run });
+  const stored = { ...base().stored, VAULT_BUCKET_OWNED: `${"a".repeat(32)}:${CONFIG.bucket}` };
+  await deployViaWrangler({ ...base(), stored, run: existing.run });
+  await assert.rejects(deployViaWrangler({ ...base(), stored, account: { id: "b".repeat(32) }, run: assert.fail }), /different/);
+  await assert.rejects(deployViaWrangler({ ...base(), stored: {}, run: existing.run }), /already exists/);
 
   const denied = fakeWrangler({
     "r2 bucket": { status: 1, out: "Authentication error [code: 10000]" },
@@ -184,24 +194,22 @@ test("no path ever runs wrangler login or logout", async () => {
 
 // --- one real invocation, to prove the spawn wiring matches the fake ---------
 
-test("the real wrangler binary answers whoami through the same call shape", (t) => {
+test("the real wrangler binary reports its version offline through the same call shape", (t) => {
   // Deliberately the entrypoint under `process.execPath`, matching setup.mjs: spawning the
   // `node_modules/.bin` shim is what fails with ENOENT on Windows (issue #9), and this is
   // the only test that exercises the real spawn wiring rather than the fake.
   const bin = localBin(path.join(ROOT, "worker"), "wrangler/bin/wrangler.js");
   if (!existsSync(bin)) return t.skip("wrangler devDependency not installed");
 
-  const res = spawnSync(process.execPath, [bin, "whoami"], {
-    cwd: path.join(ROOT, "worker"),
+  const res = spawnSync(process.execPath, [bin, "--version"], {
+    cwd: path.dirname(bin),
+    env: { PATH: process.env.PATH, WRANGLER_SEND_METRICS: "false" },
     encoding: "utf8",
     stdio: ["inherit", "pipe", "pipe"],
   });
   const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
 
   assert.equal(res.error, undefined);
-  assert.match(out, /wrangler/i);
-  // Whatever the login state, the parser must return either a description or null —
-  // never a half-parsed string that would be shown as the target account.
-  const account = parseWranglerAccount(out);
-  assert.ok(account === null || (typeof account === "string" && account.length > 0));
+  assert.equal(res.status, 0);
+  assert.match(out, /\d+\.\d+\.\d+/);
 });

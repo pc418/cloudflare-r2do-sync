@@ -415,24 +415,16 @@ test("--wrangler alongside a REST token is flagged as a conflict to confirm", ()
   assert.equal(auth.conflict, true);
 });
 
-const WHOAMI = `
- ⛅️ wrangler 4.42.0
--------------------
-Getting User settings...
-👋 You are logged in with an OAuth Token, associated with the email user@example.com.
-┌────────────────────┬──────────────────────────────────┐
-│ Account Name       │ Account ID                       │
-├────────────────────┼──────────────────────────────────┤
-│ User's Account     │ 0123456789abcdef0123456789abcdef │
-└────────────────────┴──────────────────────────────────┘
-`;
-
-test("the wrangler account is named so a wrong login is visible", () => {
-  const account = parseWranglerAccount(WHOAMI);
-  assert.match(account, /user@example\.com/);
-  assert.match(account, /User's Account \(0123456789abcdef0123456789abcdef\)/);
-  assert.equal(parseWranglerAccount("You are not authenticated."), null);
-  assert.equal(parseWranglerAccount(""), null);
+test("a multi-account login requires a unique explicit membership", () => {
+  const id = "a".repeat(32);
+  const other = "b".repeat(32);
+  const info = { loggedIn: true, email: "user@example.com", accounts: [{ name: "First", id }] };
+  assert.deepEqual(parseWranglerAccount(JSON.stringify(info)), { id, label: `user@example.com — First (${id})` });
+  info.accounts.push({ name: "Second", id: other });
+  assert.throws(() => parseWranglerAccount(JSON.stringify(info)), /exactly one/);
+  assert.throws(() => parseWranglerAccount(JSON.stringify(info), "c".repeat(32)), /exactly one/);
+  assert.equal(parseWranglerAccount(JSON.stringify(info), other).id, other);
+  assert.equal(parseWranglerAccount('{"loggedIn":false}'), null);
 });
 
 test("the account check offers the way out of a wrong login", () => {

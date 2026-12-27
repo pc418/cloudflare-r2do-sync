@@ -20,12 +20,12 @@
 // one typo away from pointing at the real vault, and .env is what the production tooling
 // reads. Nothing here writes to .env, and nothing here reads a secret out of it except the
 // account id, for the comparison that refuses to proceed.
-import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { loadEnvFile, localBin, waitForHealth } from "./setup-lib.mjs";
+import { deployedUrl, requireAbsentWorker, wrangler, wranglerAccount } from "./setup-wrangler.mjs";
+import { loadEnvFile, waitForHealth, writeSecretFile } from "./setup-lib.mjs";
 import { loadWorkerDeployConfig } from "./worker-config.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -47,48 +47,33 @@ const nameFor = (base, suffix) =>
 /** Env var suffix: the group name as an identifier, so one process can hold several. */
 const varSuffix = (suffix) => (suffix === "" ? "" : `_${suffix.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`);
 
-// The pinned devDependency under the current Node, not `npx` — `npx` is a `.cmd` on Windows
-// (unspawnable without a shell, see `localBin`) and resolves to whatever the registry serves
-// today, on the path that can `--destroy` a bucket.
-const LOCAL_WRANGLER = localBin(WORKER_DIR, "wrangler/bin/wrangler.js");
-
-function wrangler(args, { input } = {}) {
-  const run = spawnSync(process.execPath, [LOCAL_WRANGLER, ...args], {
-    cwd: WORKER_DIR,
-    input,
-    encoding: "utf8",
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  if (run.error) throw run.error;
-  const output = `${run.stdout ?? ""}${run.stderr ?? ""}`;
-  if (run.status !== 0) throw new Error(`wrangler ${args[0]} failed (exit ${run.status}):\n${output}`);
-  return output;
+export function sandboxRunner(account, production, invoke = wrangler) {
+  const accountId = account?.id;
+  if (!/^[a-f0-9]{32}$/.test(accountId) || !/^[a-f0-9]{32}$/.test(production)) {
+    throw new Error("sandbox requires a Wrangler account and a known production account in .env");
+  }
+  if (production === accountId) throw new Error("refusing to run: the Wrangler login is the PRODUCTION account");
+  return (args, options) => invoke(args, { quiet: true, ...options, accountId });
 }
 
-const workersDevUrl = (out) => /(https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev)/i.exec(out)?.[1] ?? null;
-
-/**
- * Refuses to touch the production account, whichever way round the mistake is made: a
- * wrangler login that turns out to be production, or a `.env` that has been re-pointed at the
- * sandbox. Either would mean `--destroy` could delete a real vault's storage.
- */
-function assertSandboxAccount() {
-  const whoami = execFileSync(process.execPath, [LOCAL_WRANGLER, "whoami"], {
-    cwd: WORKER_DIR,
-    encoding: "utf8",
-  });
-  const id = /\b([0-9a-f]{32})\b/.exec(whoami)?.[1] ?? null;
-  if (id === null) throw new Error(`could not read an account id from wrangler whoami:\n${whoami}`);
-
-  const production = (process.env.CLOUDFLARE_ACCOUNT_ID ?? loadEnvFile(ROOT).CLOUDFLARE_ACCOUNT_ID)?.trim();
-  if (production && production === id) {
-    throw new Error(
-      "refusing to run: the wrangler login is the PRODUCTION account.\n\n" +
-        "This script deploys throwaway Workers and deletes buckets. It is only ever allowed to\n" +
-        "run against the separate sandbox account. Nothing was changed."
-    );
+export function checkSandbox(record, accountId, script, bucket) {
+  if (record.R2DO_SANDBOX_OWNER !== `${accountId}:${script}:${bucket}`) {
+    throw new Error(`no matching sandbox ownership record for ${script} and ${bucket}; refusing to change them`);
   }
-  return id;
+}
+
+export async function requireHealth(url, poll = waitForHealth) {
+  if (!await poll({ workerUrl: url })) throw new Error(`${url}/health not ready; no token minted`);
+}
+
+function target(suffix) {
+  const base = loadWorkerDeployConfig();
+  const account = wranglerAccount(process.env.SANDBOX_ACCOUNT_ID);
+  const run = sandboxRunner(account, loadEnvFile(ROOT).CLOUDFLARE_ACCOUNT_ID);
+  const record = loadEnvFile(VAULT_DIR, path.basename(envFileFor(suffix)));
+  const script = nameFor(base.scriptName, suffix);
+  const bucket = nameFor(base.bucket, suffix);
+  return { base, accountId: account.id, run, record, script, bucket };
 }
 
 /**
@@ -99,7 +84,7 @@ function assertSandboxAccount() {
  */
 function withConfig(fileName, config, run) {
   const full = path.join(WORKER_DIR, fileName);
-  writeFileSync(full, JSON.stringify(config, null, 2));
+  writeFileSync(full, JSON.stringify(config, null, 2), { flag: "wx" });
   try {
     return run(fileName);
   } finally {
@@ -124,28 +109,25 @@ function sandboxConfig(base, suffix) {
 }
 
 async function deploy(suffix) {
-  const base = loadWorkerDeployConfig();
-  const accountId = assertSandboxAccount();
-  const script = nameFor(base.scriptName, suffix);
-  const bucket = nameFor(base.bucket, suffix);
+  const { base, accountId, run, record, script, bucket } = target(suffix);
   console.log(`sandbox account ${accountId.slice(0, 8)}…, Worker "${script}"`);
-
-  // The bucket has to exist before the first upload names it as a binding.
-  const created = wrangler(["r2", "bucket", "create", bucket]);
-  console.log(`bucket ${bucket}: ${/already exists/i.test(created) ? "existing" : "created"}`);
-
+  const known = Object.keys(record).length > 0;
+  if (known) checkSandbox(record, accountId, script, bucket);
+  else requireAbsentWorker(run, script);
+  const created = run(["r2", "bucket", "create", bucket], { check: false });
+  const exists = /already exists|\[code: 10004\]/i.test(created.out);
+  if (exists ? !known : created.status !== 0) throw new Error(`cannot provision sandbox bucket ${bucket}`);
   const out = withConfig(`.sandbox-${suffix || "default"}.jsonc`, sandboxConfig(base, suffix), (file) =>
-    wrangler(["deploy", "-c", file])
+    run(["deploy", "-c", file]).out
   );
-  const url = workersDevUrl(out);
-  if (url === null) throw new Error(`no workers.dev URL in the deploy output:\n${out}`);
+  const url = deployedUrl(out, script);
   console.log(`deployed ${url}`);
 
   // A fresh admin credential every time. The sandbox is disposable; carrying one over would
   // only create something worth protecting.
   const adminToken = randomBytes(32).toString("hex");
-  wrangler(["secret", "put", "ADMIN_TOKEN", "--name", script], { input: `${adminToken}\n` });
-  await waitForHealth(url);
+  run(["secret", "put", "ADMIN_TOKEN", "--name", script], { input: `${adminToken}\n` });
+  await requireHealth(url);
 
   const minted = await fetch(`${url}/api/tokens`, {
     method: "POST",
@@ -158,17 +140,17 @@ async function deploy(suffix) {
 
   const v = varSuffix(suffix);
   mkdirSync(VAULT_DIR, { recursive: true });
-  writeFileSync(
+  writeSecretFile(
     envFileFor(suffix),
     [
       "# Throwaway sandbox credentials for `npm run test:live`. Not production.",
       "# Regenerate with `node scripts/sandbox.mjs`; revoke with `--destroy`.",
+      `R2DO_SANDBOX_OWNER=${accountId}:${script}:${bucket}`,
       `R2DO_LIVE_URL${v}=${url}`,
       `R2DO_LIVE_TOKEN${v}=${accessToken}`,
       `R2DO_SANDBOX_ADMIN${v}=${adminToken}`,
       "",
-    ].join("\n"),
-    { mode: 0o600 }
+    ].join("\n")
   );
   console.log(`wrote ${path.relative(ROOT, envFileFor(suffix))} (mode 600)\n\nSANDBOX READY: ${url}`);
 }
@@ -179,13 +161,15 @@ async function deploy(suffix) {
  * That costs one extra script for a few seconds and leaves nothing behind, which beats
  * abandoning a bucket of test snapshots on an account that has four unrelated ones.
  */
-async function purgeBucket(base, suffix) {
-  const name = `${nameFor(base.scriptName, suffix)}-purge`;
+async function purgeBucket(base, suffix, run) {
+  // A fixed -purge name could be another sandbox with suffix "purge".
+  const name = `sandbox-purge-${randomBytes(10).toString("hex")}`;
+  requireAbsentWorker(run, name);
   const bucket = nameFor(base.bucket, suffix);
   const secret = randomBytes(16).toString("hex");
   const script = `export default {
   async fetch(request, env) {
-    if (new URL(request.url).searchParams.get("k") !== ${JSON.stringify(secret)}) {
+    if (request.headers.get("authorization") !== ${JSON.stringify(secret)}) {
       return new Response("no", { status: 403 });
     }
     let deleted = 0, cursor = undefined;
@@ -201,7 +185,7 @@ async function purgeBucket(base, suffix) {
 };
 `;
   const scriptFile = path.join(WORKER_DIR, `.sandbox-purge-${suffix || "default"}.mjs`);
-  writeFileSync(scriptFile, script);
+  writeFileSync(scriptFile, script, { flag: "wx", mode: 0o600 });
   let url;
   try {
     const out = withConfig(`.sandbox-purge-${suffix || "default"}.jsonc`, {
@@ -209,9 +193,8 @@ async function purgeBucket(base, suffix) {
       main: path.basename(scriptFile),
       compatibility_date: base.compatibilityDate,
       r2_buckets: [{ binding: "VAULT", bucket_name: bucket }],
-    }, (file) => wrangler(["deploy", "-c", file]));
-    url = workersDevUrl(out);
-    if (url === null) throw new Error(`purge worker did not report a URL:\n${out}`);
+    }, (file) => run(["deploy", "-c", file]).out);
+    url = deployedUrl(out, name);
   } finally {
     rmSync(scriptFile, { force: true });
   }
@@ -220,26 +203,25 @@ async function purgeBucket(base, suffix) {
   // than reporting a bucket as empty that was never actually read.
   let report = null;
   for (let attempt = 0; attempt < 25 && report === null; attempt += 1) {
-    const res = await fetch(`${url}/?k=${secret}`);
+    const res = await fetch(url, { headers: { authorization: secret }, redirect: "error" });
     if (res.ok) report = await res.json();
     else await new Promise((r) => setTimeout(r, 1000));
   }
   if (report === null) throw new Error(`purge worker never answered — ${bucket} not emptied, nothing deleted`);
   console.log(`purged ${report.deleted} object(s) from ${bucket}`);
-  wrangler(["delete", "--name", name, "--force"]);
+  run(["delete", "--name", name, "--force"]);
   return bucket;
 }
 
 async function destroy(suffix) {
-  const base = loadWorkerDeployConfig();
-  assertSandboxAccount();
-  const script = nameFor(base.scriptName, suffix);
+  const { base, accountId, run, record, script, bucket } = target(suffix);
+  checkSandbox(record, accountId, script, bucket);
   console.log(`tearing down "${script}"`);
 
-  const bucket = await purgeBucket(base, suffix);
+  await purgeBucket(base, suffix, run);
   // Deleting the script deletes its Durable Object namespace and its cron trigger with it.
-  wrangler(["delete", "--name", script, "--force"]);
-  wrangler(["r2", "bucket", "delete", bucket]);
+  run(["delete", "--name", script, "--force"]);
+  run(["r2", "bucket", "delete", bucket]);
   console.log(`deleted Worker ${script} and bucket ${bucket}`);
 }
 

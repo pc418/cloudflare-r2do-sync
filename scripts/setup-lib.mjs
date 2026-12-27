@@ -301,9 +301,8 @@ export const SETUP_USAGE = `usage: node scripts/setup.mjs [options]
   --name <label>     label for the access token (default: vault)
   --out <file>       write the access token to a 0600 JSON file instead of printing it
   --print-token      print the token even when stdout is not a terminal
-  --adopt-bucket     use an existing R2 bucket of the configured name (REST path)
-  --adopt-worker     upload over an existing Worker of that name (REST path). Only ever
-                     needed for a named vault whose .env.<name> was lost — it REPLACES
+  --adopt-bucket     use an existing R2 bucket of the configured name
+  --adopt-worker     upload over an unclaimed Worker of that name. REPLACES
                      that Worker's code, bindings and cron.
   --yes              do not prompt for confirmation (the target account is still printed)
   --help
@@ -461,15 +460,16 @@ export function renderAccountCheck({ account, scriptName, bucket, conflict = fal
   return lines.join("\n");
 }
 
-/** `wrangler whoami` prints a table; pull out something a human can recognise. */
-export function parseWranglerAccount(stdout) {
-  if (typeof stdout !== "string" || stdout === "") return null;
-  if (/not authenticated|you are not logged in/i.test(stdout)) return null;
-  const email = stdout.match(/associated with the email\s+([^\s.]+@[^\s.]+\.\S+?)[.!]?\s*$/im)?.[1];
-  const row = stdout.match(/^\s*[│|]\s*(.+?)\s*[│|]\s*([0-9a-f]{32})\s*[│|]\s*$/im);
-  const account = row ? `${row[1].trim()} (${row[2]})` : null;
-  if (email && account) return `${email} — ${account}`;
-  return email ?? account;
+/** Never infer the mutation target from the order of account memberships. */
+export function parseWranglerAccount(stdout, selected) {
+  const info = JSON.parse(stdout);
+  if (!info.loggedIn) return null;
+  const matches = info.accounts.filter(({ id }) => !selected || id === selected);
+  if (matches.length !== 1 || !/^[a-f0-9]{32}$/.test(matches[0].id)) {
+    throw new Error("select exactly one Wrangler membership by account ID");
+  }
+  const { name, id } = matches[0];
+  return { id, label: `${info.email ? `${info.email} — ` : ""}${name} (${id})` };
 }
 
 // --- admin API ---------------------------------------------------------------

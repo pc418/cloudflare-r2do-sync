@@ -3,10 +3,49 @@
 // Every effect goes through the injected `run` (one wrangler invocation), `log`, `confirm`
 // and `randomHex`, so the branch that decides *what* wrangler is asked to do — and, more
 // importantly, what it is NOT asked to do — is exercised without a Cloudflare account.
-import { WRANGLER_CMD, renderAccountCheck, verifyAdminToken } from "./setup-lib.mjs";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { assertNoRenameFork, bucketOwnershipClaim, deploymentOwnership } from "./worker-config.mjs";
+import { ROOT, localBin, parseWranglerAccount, WRANGLER_CMD, renderAccountCheck, verifyAdminToken } from "./setup-lib.mjs";
 
 /** Thrown for a condition the user has to resolve; setup.mjs turns it into a clean exit. */
 export class SetupError extends Error {}
+
+export function wrangler(args, { accountId, input, check = true, quiet = false } = {}) {
+  if (!accountId && args[0] !== "whoami") throw new SetupError("missing Wrangler account");
+  const cwd = path.join(ROOT, "worker");
+  const bin = localBin(cwd, "wrangler/bin/wrangler.js");
+  const res = spawnSync(process.execPath, [bin, ...args], {
+    cwd, input, encoding: "utf8",
+    env: accountId ? { ...process.env, CLOUDFLARE_ACCOUNT_ID: accountId } : process.env,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  if (res.error) throw res.error;
+  const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+  if (!quiet && out.trim()) console.log(out.trim());
+  if (check && res.status !== 0) throw new SetupError(`wrangler ${args[0]} exited ${res.status}: ${out}`);
+  return { status: res.status, out, stdout: res.stdout };
+}
+
+export function wranglerAccount(selected) {
+  const res = wrangler(["whoami", "--json"], { check: false, quiet: true });
+  if (res.status !== 0) return null;
+  return parseWranglerAccount(res.stdout, selected);
+}
+
+export function requireAbsentWorker(run, name) {
+  const probe = run(["secret", "list", "--name", name], { check: false, quiet: true });
+  if (probe.status === 0) throw new SetupError(`Worker "${name}" already exists; refusing to replace it`);
+  if (!probe.out.includes(`Worker "${name}" not found.`)) throw new SetupError(`cannot verify Worker "${name}" is absent`);
+}
+
+export function deployedUrl(out, script) {
+  const urls = out.match(/https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev(?=\s|$)/gi) ?? [];
+  if (urls.length !== 1 || !urls[0].startsWith(`https://${script}.`)) {
+    throw new SetupError(`no unique workers.dev URL for "${script}"; setup will not guess the host`);
+  }
+  return urls[0];
+}
 
 /**
  * Deploys with the wrangler CLI and returns `{url, adminToken, adminTokenKept}` —
@@ -21,7 +60,10 @@ export async function deployViaWrangler({
   assumeYes = false,
   conflict = false,
   storedAdminToken = null,
-  run,
+  run: invoke,
+  stored = {},
+  adoptBucket = false,
+  adoptWorker = false,
   log = console.log,
   confirm = async () => false,
   randomHex,
@@ -39,32 +81,39 @@ export async function deployViaWrangler({
 
   // Naming the account before the first write is the whole safety story of this path:
   // `wrangler login` persists, so the CLI is often still pointed at an earlier account.
-  log(renderAccountCheck({ account, scriptName: config.scriptName, bucket: config.bucket, conflict }));
+  const accountId = account.id;
+  const run = (args, opts) => invoke(args, { ...opts, accountId });
+  const worker = deploymentOwnership(stored, accountId, config.scriptName);
+  const bucketClaim = bucketOwnershipClaim(accountId, config.bucket);
+  assertNoRenameFork({ ...config, accountId, workerUrl: stored.WORKER_URL, bucketOwned: stored.VAULT_BUCKET_OWNED });
+  if (stored.VAULT_WORKER_OWNED && !worker.owned) throw new SetupError("Worker ownership mismatch");
+  if (adoptWorker) log("--adopt-worker: REPLACE existing Worker code, bindings and cron");
+  if (adoptBucket) log("--adopt-bucket: use existing storage; GC may delete data in it");
+  log(renderAccountCheck({ account: account.label, scriptName: config.scriptName, bucket: config.bucket, conflict }));
   if (!assumeYes && !(await confirm("Deploy to this account?"))) {
     throw new SetupError(
       `cancelled — switch accounts with \`${WRANGLER_CMD} logout && ${WRANGLER_CMD} login\`, then re-run`
     );
   }
 
+  if (!worker.owned && !adoptWorker) requireAbsentWorker(run, config.scriptName);
+
   // R2 bucket: create-if-missing. wrangler has no "ensure", so an existing bucket comes
   // back as an error that must be told apart from a real failure.
   log(`ensuring R2 bucket "${config.bucket}"...`);
   const bucket = run(["r2", "bucket", "create", config.bucket], { check: false, quiet: true });
-  if (bucket.status !== 0 && !/already exists|10004/i.test(bucket.out)) {
+  const exists = /already exists|\[code: 10004\]/i.test(bucket.out);
+  if (exists && !adoptBucket && stored.VAULT_BUCKET_OWNED !== bucketClaim) {
+    throw new SetupError("unclaimed existing bucket; verify its contents before using --adopt-bucket");
+  }
+  if (bucket.status !== 0 && !exists) {
     throw new SetupError(`could not create R2 bucket "${config.bucket}":\n${bucket.out.trim()}`);
   }
   log(bucket.status === 0 ? "  created" : "  already exists");
 
   log("deploying worker...");
   const deployed = run(["deploy"]);
-  const url = deployed.out.match(/https:\/\/[a-z0-9.-]+\.workers\.dev/i)?.[0] ?? null;
-  if (!url) {
-    throw new SetupError(
-      "wrangler did not print a workers.dev URL. Enable the workers.dev route for this\n" +
-        "worker in the Cloudflare dashboard, then re-run — setup will not guess the host,\n" +
-        "because a wrong one would send your tokens somewhere else."
-    );
-  }
+  const url = deployedUrl(deployed.out, config.scriptName);
 
   // A secret can never be read back, so on a redeploy the stored copy is the only way to
   // keep the existing ADMIN_TOKEN. When it is absent or stale, the secret is rotated:
@@ -72,6 +121,7 @@ export async function deployViaWrangler({
   // so a rotation never breaks a device — but a run that ends without a working admin
   // credential would end without the access token the user came for.
   const listed = run(["secret", "list"], { check: false, quiet: true });
+  if (listed.status !== 0) throw new SetupError("could not list Worker secrets");
   const secretExists = /"?name"?\s*:?\s*"?ADMIN_TOKEN/i.test(listed.out);
   let adminToken = null;
   let adminTokenKept = false;
@@ -93,5 +143,5 @@ export async function deployViaWrangler({
     run(["secret", "put", "ADMIN_TOKEN"], { input: `${adminToken}\n`, quiet: true });
   }
 
-  return { url, adminToken, adminTokenKept };
+  return { url, adminToken, adminTokenKept, workerClaim: worker.claim, bucketClaim };
 }
