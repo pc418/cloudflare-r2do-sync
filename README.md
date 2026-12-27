@@ -132,6 +132,14 @@ reach a Worker by way of a flag on a routine deploy. For that one, `deploy-agent
 the only path, and it **requires `--deny`** (below) — naming what stays out of reach is meant to
 be a decision, not a step you skip.
 
+Sync an encrypted snapshot first. Deployment checks the key against a snapshot from the
+sync Worker's R2 bucket (requires object read access). Supply `VAULT_MASTER_KEY` or store
+the named vault's key in `testvault/keys/<full-vault-name>.txt` with owner-only permissions.
+Older key filenames are tried only if the new file is absent, with the same key check.
+For a renamed configuration folder, set `VAULT_CONFIG_DIR` on first deployment. Redeploys
+keep it unless you set a different folder. An existing agent cannot change accounts or
+script names on redeploy.
+
 Everything a client needs lands in one file at the repository root:
 
 ```

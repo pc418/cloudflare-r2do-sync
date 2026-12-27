@@ -130,7 +130,7 @@ test("the handover section carries everything the connector form needs", async (
   assert.match(text, /MASTER KEY/);
   assert.match(text, /reaches your model provider/);
   assert.match(text, /vault\.example\.workers\.dev/);
-  assert.match(text, /AGENT\.md/);
+  assert.match(text, /AGENTS\.md/);
 });
 
 test("the handover section names the writable deployment's extra ability", async () => {
@@ -702,7 +702,7 @@ test("a Worker lookup reads only 200 as present and 404 as absent; any other ans
 
 test("both lookups that act on absence go through workerLookup", () => {
   const source = readFileSync(new URL("./deploy-agent.mjs", import.meta.url), "utf8");
-  assert.match(source, /workerLookup\("read the Worker's settings", await cf\(`\/workers\/scripts\/\$\{SCRIPT\}\/settings`\)\)/);
+  assert.match(source, /workerLookup\("read the Worker's settings", await settings\(\)\)/);
   assert.match(source, /workerLookup\("list the Worker's secrets", await cf\(`\/workers\/scripts\/\$\{SCRIPT\}\/secrets`\)\)/);
   assert.doesNotMatch(source, /live\.status === 200 \?/);
 });
@@ -718,4 +718,49 @@ test("only definite subdomain absence permits registration", async () => {
   for (const status of [200, 403, 404, 429, 500]) await assert.rejects(lookup(status, {}), /subdomain/);
   assert.equal(await lookup(404, { errors: [{ code: 10007 }] }), null);
   assert.equal(await lookup(200, { result: { subdomain: "team" } }), "team");
+});
+
+test("legacy agent URLs authorize exactly one Worker on the sync account", async () => {
+  const { agentIdentity } = await import("./deploy-agent.mjs");
+  const a = "a".repeat(32);
+  const agentEnv = { AGENT_URL: "https://notes-agent.team.workers.dev", AGENT_SCRIPT: "notes-agent" };
+  const vaultEnv = { WORKER_URL: "https://notes.team.workers.dev/", VAULT_BUCKET_OWNED: `${a}:notes` };
+  const opts = { agentEnv, vaultEnv, vault: "notes", scriptName: "notes-agent", syncScript: "notes", accountId: a, subdomain: "team" };
+  assert.equal(agentIdentity(opts), agentEnv.AGENT_URL);
+  assert.throws(() => agentIdentity({ ...opts, scriptName: "other" }), /another Worker/);
+  assert.throws(() => agentIdentity({ ...opts, accountId: "b".repeat(32) }), /different/);
+  assert.throws(() => agentIdentity({ ...opts, subdomain: "other" }), /subdomain/);
+  assert.throws(() => agentIdentity({ ...opts, vaultEnv: { WORKER_URL: "http://notes.team.workers.dev" } }), /HTTPS/);
+});
+
+test("agent config persists across shells and can be recovered from legacy bindings", async () => {
+  const { agentConfigDir } = await import("./deploy-agent.mjs");
+  const old = [{ name: "VAULT_CONFIG_DIR", text: ".custom" }];
+  assert.equal(agentConfigDir(undefined, undefined, old), ".custom");
+  assert.equal(agentConfigDir(undefined, ".custom", []), ".custom");
+  assert.equal(agentConfigDir(".other", ".custom", old), ".other");
+  assert.throws(() => agentConfigDir("", ".custom", old), /single/);
+});
+
+test("even the longest vault name leaves room for distinct device and token labels", async () => {
+  const { agentLabels, randomAgentScriptName } = await import("./deploy-agent.mjs");
+  const prefix = "v".repeat(63);
+  const name = randomAgentScriptName(prefix);
+  assert.ok(name.length <= 63);
+  const labels = agentLabels(name);
+  for (const label of Object.values(labels)) assert.ok(label.length <= 64);
+  assert.notEqual(labels.read, labels.write);
+  assert.notEqual(labels.device, agentLabels(randomAgentScriptName(prefix)).device);
+});
+
+test("full key names cannot alias; a mismatched legacy candidate cannot pass verification", async (t) => {
+  const { agentKeyFile, verifyAgentKey } = await import("./deploy-agent.mjs");
+  const dir = mkdtempSync(path.join(tmpdir(), "agent-keys-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  assert.notEqual(agentKeyFile(dir, "notes"), agentKeyFile(dir, "obsidian-notes"));
+  const id = "0".repeat(26);
+  const cf = async (key) => ({ status: 200, body: key.endsWith("head.json") ? { head: id } : {
+    v: 3, id, parent: null, device: "a", createdAt: "now", blobs: [], keyId: "other", enc: { iv: "", data: "" },
+  } });
+  await assert.rejects(verifyAgentKey(cf, "notes", Buffer.alloc(32).toString("base64")), /wrong master key/);
 });

@@ -22,13 +22,16 @@ import {
   fingerprint,
   handoffPath,
   loadEnvFile,
+  normalizeWorkerUrl,
   localBin,
   upsertEnvFile,
   waitForHealth,
   withDeployLock,
   writeHandoff,
 } from "./setup-lib.mjs";
-import { loadWorkerDeployConfig, parseDeploymentName } from "./worker-config.mjs";
+import { lookupSubdomain } from "./deploy.mjs";
+import { parseMasterKey, openEncryptedManifest } from "./restore.mjs";
+import { deploymentOwnership, loadWorkerDeployConfig, parseDeploymentName } from "./worker-config.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const AGENT_DIR = path.join(ROOT, "agent");
@@ -76,7 +79,7 @@ export function randomAgentScriptName(vault, randomBytesImpl = randomBytes) {
       bits -= 5;
     }
   }
-  return `${vault}-agent-${out}`;
+  return `${vault.slice(0, 48)}-agent-${out}`;
 }
 
 const USAGE = `usage: node scripts/deploy-agent.mjs --vault <name> [--writable] [--rotate-bearer]
@@ -111,6 +114,7 @@ export function parseArgs(argv) {
       if (!value || value.startsWith("--")) throw new Error(`${arg} needs a value`);
       return value;
     };
+    if ((arg === "--vault" && opts.vault !== null) || (arg === "--name" && opts.name !== null)) throw new Error(`pass ${arg} once`);
     if (arg === "--vault") opts.vault = next();
     else if (arg === "--name") opts.name = next();
     else if (arg === "--writable") opts.writable = true;
@@ -217,7 +221,7 @@ export function mcpHandoffSection({ url, bearer, writable, vaultUrl }) {
     `  reads reaches your model provider as plaintext. The sync Worker at ${vaultUrl}`,
     "  cannot read your notes; this one can. Deleting this script ends that.",
     "",
-    "  Teach it your vault: put a note called AGENT.md at the vault root and it is served as",
+    "  Teach it your vault: put a note called AGENTS.md at the vault root and it is served as",
     "  context at the start of every conversation. It is advice to the model, not configuration.",
     "",
   ].filter((line) => line !== null).join("\n");
@@ -391,6 +395,63 @@ function notLive(normalised, option) {
   return normalised;
 }
 
+// Both token labels and manifest device names are limited to 64 characters.
+export function agentLabels(script) {
+  const label = script.length <= 56 ? script : `${script.slice(0, 47)}-${fingerprint(script)}`;
+  return { device: `agent (${label})`, read: `${label}-read`, write: `${label}-write` };
+}
+
+export function agentKeyFile(root, vault) {
+  const dir = path.join(root, "testvault");
+  const full = path.join(dir, "keys", `${vault}.txt`);
+  if (existsSync(full)) return full;
+  // Legacy names were not unique. This is a candidate, never proof; every key
+  // must authenticate an encrypted snapshot from this vault before upload.
+  const legacy = path.join(dir, `${vault.replace(/^obsidian-/, "")}-master-key.txt`);
+  return existsSync(legacy) ? legacy : full;
+}
+
+// Reusing the deployed tokens means we don't possess a read token. Use the
+// account's R2 read access and the mirror only as a locator for a key check,
+// never to select a commit base or to decide what can be collected.
+export async function verifyAgentKey(cf, bucket, masterKey) {
+  const master = parseMasterKey(masterKey);
+  const get = async (key) => {
+    const res = await cf(`/r2/buckets/${encodeURIComponent(bucket)}/objects/${key}`);
+    if (res.status !== 200) throw new Error(`cannot verify master key against vault snapshot: HTTP ${res.status}`);
+    return res.body;
+  };
+  const head = (await get("head.json"))?.head;
+  if (!/^[0-9A-HJKMNP-TV-Z]{26}$/i.test(head)) throw new Error("need an encrypted vault snapshot before deploying the agent");
+  await openEncryptedManifest(master, await get(`manifests/${head}.json`), head);
+}
+
+export function agentConfigDir(requested, recorded, bindings) {
+  const binding = bindings.find((item) => item.name === "VAULT_CONFIG_DIR");
+  const dir = requested ?? recorded ?? (binding ? binding.text : ".obsidian");
+  if (typeof dir !== "string" || !dir || dir !== dir.trim() || /[\/\\\r\n]/.test(dir) || dir === "." || dir === "..") {
+    throw new Error("VAULT_CONFIG_DIR must name a single non-empty folder");
+  }
+  return dir;
+}
+
+export function agentIdentity({ agentEnv, vaultEnv, vault, scriptName, syncScript, accountId, subdomain }) {
+  if (!subdomain || scriptName === syncScript) throw new Error("expected a separate agent on this account");
+  const workerUrl = normalizeWorkerUrl(vaultEnv.WORKER_URL);
+  const sync = deploymentOwnership(vaultEnv, accountId, syncScript, subdomain);
+  if (!sync.owned || workerUrl !== `https://${syncScript}.${subdomain}.workers.dev`) {
+    throw new Error("sync Worker does not match this vault and account");
+  }
+  const url = `https://${scriptName}.${subdomain}.workers.dev`;
+  if ((agentEnv.AGENT_ACCOUNT_ID && agentEnv.AGENT_ACCOUNT_ID !== accountId) ||
+      (agentEnv.AGENT_SCRIPT && agentEnv.AGENT_SCRIPT !== scriptName) ||
+      (agentEnv.VAULT_NAME && agentEnv.VAULT_NAME !== vault) ||
+      (agentEnv.AGENT_URL && normalizeWorkerUrl(agentEnv.AGENT_URL) !== url)) {
+    throw new Error("agent deployment belongs to another Worker, vault or account; migration is not a redeploy");
+  }
+  return url;
+}
+
 export async function deployAgent(opts) {
   const target = agentTarget(opts);
   const deploymentName = opts.live ? null : target.vault;
@@ -443,7 +504,7 @@ export async function deployAgentLocked(opts) {
   const TOKEN = process.env.CLOUDFLARE_TOKEN ?? vaultEnv.CLOUDFLARE_TOKEN ?? base.CLOUDFLARE_TOKEN;
   const ACCOUNT_ID =
     process.env.CLOUDFLARE_ACCOUNT_ID ?? vaultEnv.CLOUDFLARE_ACCOUNT_ID ?? base.CLOUDFLARE_ACCOUNT_ID;
-  const SYNC_URL = vaultEnv.WORKER_URL;
+  const SYNC_URL = normalizeWorkerUrl(vaultEnv.WORKER_URL);
   const ADMIN_TOKEN = vaultEnv.ADMIN_TOKEN;
   if (!TOKEN || !ACCOUNT_ID) throw new Error("CLOUDFLARE_TOKEN and CLOUDFLARE_ACCOUNT_ID are required");
   if (!SYNC_URL || !ADMIN_TOKEN) throw new Error(`.env.${vault} must hold WORKER_URL and ADMIN_TOKEN`);
@@ -451,7 +512,16 @@ export async function deployAgentLocked(opts) {
   // The master key is the whole vault. It is never generated here and never written here:
   // it is read from the file the vault's own setup produced, and handed straight to the
   // Worker as a secret.
-  const keyFile = path.join(ROOT, `testvault/${vault.replace(/^obsidian-/, "")}-master-key.txt`);
+  const syncConfig = loadWorkerDeployConfig();
+  const syncScript = live ? syncConfig.scriptName : vault;
+  const bucket = live ? syncConfig.bucket : vault;
+  deploymentOwnership(vaultEnv, ACCOUNT_ID, syncScript);
+  if (vaultEnv.VAULT_BUCKET_OWNED && vaultEnv.VAULT_BUCKET_OWNED !== `${ACCOUNT_ID}:${bucket}`) {
+    throw new Error("vault bucket does not match this deployment");
+  }
+  if (parseDeploymentName(scriptName, syncConfig) !== scriptName) throw new Error("invalid recorded agent name");
+  const labels = agentLabels(scriptName);
+  const keyFile = live ? null : agentKeyFile(ROOT, vault);
   const fromEnv = process.env.VAULT_MASTER_KEY !== undefined && process.env.VAULT_MASTER_KEY !== "";
   // Production's key is the backup recorded in `.env`; a named vault's is the file its own
   // setup produced. Neither is ever generated or written here.
@@ -461,7 +531,7 @@ export async function deployAgentLocked(opts) {
       ? ".env BACKUP_MASTER"
       : path.relative(ROOT, keyFile);
   const masterKey = (
-    process.env.VAULT_MASTER_KEY ??
+    fromEnv ? process.env.VAULT_MASTER_KEY :
     (live ? (base.BACKUP_MASTER ?? "") : existsSync(keyFile) ? readFileSync(keyFile, "utf8") : "")
   ).trim();
   if (masterKey === "") {
@@ -514,6 +584,8 @@ export async function deployAgentLocked(opts) {
     throw cloudflareFailure(step, detail);
   };
 
+  const subdomain = await lookupSubdomain(cf);
+  const url = agentIdentity({ agentEnv, vaultEnv, vault, scriptName, syncScript, accountId: ACCOUNT_ID, subdomain });
   log(`agent "${scriptName}" for vault "${vault}" (${SYNC_URL})`);
   // Which key, not the key. The wrong vault's key produces an agent that authenticates
   // perfectly and then decrypts nothing — a failure found much later, and confusing when it
@@ -522,30 +594,19 @@ export async function deployAgentLocked(opts) {
   log(deny === "" ? "deny list: none — this agent may reach every path the vault syncs" : `deny list: ${parseDenyGlobs(deny).length} glob(s)`);
   log(`timezone ${timezone}${process.env.AGENT_TZ ?? vaultEnv.AGENT_TZ ? "" : " (read from this machine)"}`);
 
-  // --- refuse to upload over an unrelated Worker ------------------------------
-  // The upload is a PUT: against a name somebody else owns it would replace that Worker's
-  // code and bindings. A recorded URL from a previous deploy is proof this name is ours.
-  if (!agentEnv.AGENT_URL) {
-    const existing = workerLookup("read the Worker's settings", await cf(`/workers/scripts/${SCRIPT}/settings`));
-    if (existing.exists) {
-      throw new Error(
-        `a Worker named "${scriptName}" already exists on this account, and ${agentEnvName} has no\n` +
-          "record of this deployment. Uploading would replace that Worker's code and bindings.\n" +
-          `Pick another name with --name, or delete the script first. Nothing was changed.`
-      );
-    }
+  const settings = () => cf(`/workers/scripts/${SCRIPT}/settings`);
+  const existing = workerLookup("read the Worker's settings", await settings());
+  if (existing.exists && !agentEnv.AGENT_URL) throw new Error(`Worker "${scriptName}" already exists; pick another --name`);
+  if (existing.exists && !Array.isArray(existing.result?.bindings)) throw new Error("missing agent bindings");
+  const configDir = agentConfigDir(process.env.VAULT_CONFIG_DIR, agentEnv.VAULT_CONFIG_DIR, existing.result?.bindings ?? []);
+  const sync = workerLookup("read vault bindings", await cf(`/workers/scripts/${encodeURIComponent(syncScript)}/settings`));
+  if (!sync.result?.bindings?.some((item) => item.type === "r2_bucket" && item.name === "VAULT" && item.bucket_name === bucket)) {
+    throw new Error("sync Worker is not bound to the recorded vault bucket");
   }
+  await verifyAgentKey(cf, bucket, masterKey);
 
-  // --- mint the vault access tokens -------------------------------------------
-  //
-  // These are permanent, unexpiring credentials for the whole vault, so their lifetime is the
-  // deployment's, not the process's. Two rules, and both are about what is *live* afterwards:
-  //
-  //   - a run that fails after minting revokes what it minted, so a broken deploy leaves no
-  //     credential behind — least of all an untracked one, since the ids are only written to
-  //     .env.agent.<vault> at the very end;
-  //   - a run that succeeds revokes the pair it replaced, and only once the new deployment has
-  //     answered /health. Revoking earlier would blind a working agent to save a failed one.
+  // Pre-upload failures roll back. Once installed, keep the new credentials and
+  // defer retirement of the old ones until routing, settings and health agree.
   const minted = [];
   const tokenIdOf = (token) => token.tokenId ?? token.id ?? "";
 
@@ -576,7 +637,6 @@ export async function deployAgentLocked(opts) {
   let readToken;
   let writeToken = null;
   let bearer;
-  let url;
   let healthy = false;
   try {
     // **Minted only when asked, or when there is nothing to keep.** A redeploy used to mint a
@@ -604,11 +664,11 @@ export async function deployAgentLocked(opts) {
             ? "this deployment is becoming writable — minting the vault token pair"
             : "minting the vault access tokens for this deployment"
       );
-      readToken = await mint(`${scriptName}-read`, ["read"]);
+      readToken = await mint(labels.read, ["read"]);
       if (opts.writable) {
         // A SECOND token, not a widened one: read and write stay independently revocable, so a
         // capture credential can be withdrawn without blinding the agent.
-        writeToken = await mint(`${scriptName}-write`, ["sync"]);
+        writeToken = await mint(labels.write, ["sync"]);
       }
     } else {
       log("vault access tokens: unchanged (--rotate-tokens issues a new pair)");
@@ -669,7 +729,7 @@ export async function deployAgentLocked(opts) {
           ? []
           : [{ type: "secret_text", name: "SYNC_TOKEN", text: readToken.accessToken ?? readToken.token }]),
         { type: "secret_text", name: "MCP_BEARER", text: bearer },
-        { type: "plain_text", name: "AGENT_DEVICE", text: `agent (${scriptName})` },
+        { type: "plain_text", name: "AGENT_DEVICE", text: labels.device },
         // Every date the agent renders, and every day boundary a range resolves to.
         { type: "plain_text", name: "AGENT_TZ", text: timezone },
         // plain_text, not a secret: this is policy, and it must stay readable at exactly the
@@ -677,9 +737,7 @@ export async function deployAgentLocked(opts) {
         ...(deny === "" ? [] : [{ type: "plain_text", name: "AGENT_DENY", text: deny }]),
         // What the hard-skip set is computed from. A vault with a renamed Obsidian config folder
         // must say so, or its historical credentials are neither hidden nor write-protected.
-        ...(process.env.VAULT_CONFIG_DIR
-          ? [{ type: "plain_text", name: "VAULT_CONFIG_DIR", text: process.env.VAULT_CONFIG_DIR }]
-          : []),
+        { type: "plain_text", name: "VAULT_CONFIG_DIR", text: configDir },
         ...(writeToken === null
           ? []
           : [
@@ -725,10 +783,6 @@ export async function deployAgentLocked(opts) {
       if (dropped.status !== 404) log("write capability removed (SYNC_WRITE_TOKEN deleted)");
     }
 
-    const sub = await cf(`/workers/subdomain`);
-    const subdomain = sub.body?.result?.subdomain;
-    if (!subdomain) fail("subdomain", sub);
-
     const enable = await cf(`/workers/scripts/${SCRIPT}/subdomain`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -736,7 +790,10 @@ export async function deployAgentLocked(opts) {
     });
     if (enable.status !== 200) fail("enable-subdomain", enable);
 
-    url = `https://${scriptName}.${subdomain}.workers.dev`;
+    const installed = workerLookup("verify agent bindings", await settings());
+    if (!installed.result?.bindings?.some((item) => item.name === "VAULT_CONFIG_DIR" && item.text === configDir)) {
+      throw new Error("deployed VAULT_CONFIG_DIR was not verified");
+    }
     log(`smoke testing ${url}/health ...`);
     healthy = await waitForHealth({ workerUrl: url });
   } catch (error) {
@@ -778,6 +835,8 @@ export async function deployAgentLocked(opts) {
     // with its own empty Durable Object and a new connector URL, and the old script has to be
     // deleted by hand.
     AGENT_SCRIPT: scriptName,
+    AGENT_ACCOUNT_ID: ACCOUNT_ID,
+    VAULT_CONFIG_DIR: configDir,
     MCP_BEARER: bearer,
     VAULT_NAME: vault,
     AGENT_DENY: deny,
