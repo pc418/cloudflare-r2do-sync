@@ -61,6 +61,7 @@ export class SyncScheduler {
   /** Entries enqueued and not yet settled. Non-zero means the next one has to wait. */
   #laneDepth = 0;
   #running: Promise<SyncResult> | null = null;
+  #fullScan = false;
   #pending = false;
   #stopped = false;
   #cancelBackoff: (() => void) | null = null;
@@ -110,18 +111,22 @@ export class SyncScheduler {
       if (opts.keepLocal === true || opts.reroot !== undefined) {
         throw new Error("a sync is already running — wait for it to finish, then force again");
       }
-      return this.#running;
+      if (!opts.fullScan || this.#fullScan) return this.#running;
     }
-    this.#running = this.#enqueue(() => this.#runWithRetry(opts));
+    // Upgrade an incremental pass by queuing one audit behind it. Later callers join
+    // the audit; only the last pass owns the pending debounce.
+    this.#fullScan = opts.fullScan === true;
+    const pass = this.#enqueue(() => this.#runWithRetry(opts));
+    this.#running = pass;
     try {
-      return await this.#running;
+      return await pass;
     } finally {
-      // No identity check is needed: the early return above means nothing can install a
-      // different `#running` while this one is outstanding.
-      this.#running = null;
-      if (this.#pending) {
-        this.#pending = false;
-        this.#schedule();
+      if (this.#running === pass) {
+        this.#running = null;
+        if (this.#pending) {
+          this.#pending = false;
+          this.#schedule();
+        }
       }
     }
   }

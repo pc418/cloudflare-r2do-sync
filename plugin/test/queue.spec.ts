@@ -128,6 +128,24 @@ describe("SyncScheduler concurrency", () => {
     expect(engine.calls).toBe(2);
   });
 
+  it("answers full scans during incremental work from one later full pass", async () => {
+    const sync = vi.spyOn(engine, "sync");
+    engine.results.push(committed("event"), committed("audit"));
+    engine.release = () => {};
+    const running = scheduler.syncNow();
+    await vi.advanceTimersByTimeAsync(0);
+    const manual = scheduler.syncNow({ fullScan: true });
+    const timer = scheduler.syncNow({ fullScan: true });
+    engine.release?.();
+    engine.release = null;
+    expect(await running).toEqual(committed("event"));
+    expect(await manual).toEqual(committed("audit"));
+    expect(await timer).toEqual(committed("audit"));
+    expect(sync).toHaveBeenLastCalledWith({ fullScan: true });
+    expect(engine.calls).toBe(2);
+    expect(engine.maxConcurrent).toBe(1);
+  });
+
   it("queues an exclusive vault operation behind the active pass", async () => {
     engine.release = () => {};
     let operationRan = false;
