@@ -661,22 +661,22 @@ export class HistoryModal extends Modal {
     const status = list.createEl("p", { text: "" });
     const rows = this.#filter === "" ? listing.rows : this.#matches(listing.rows);
 
+    const incomplete = ranged && listing.more && listing.fallback !== "no-range"
+      ? "The search ended before it had covered those dates, so snapshots in that range may exist."
+      : null;
     if (listing.rows.length === 0) {
-      // Three different truths, and only one of them is "this vault is new". Saying that for
-      // either of the others would tell someone their history is gone when it is not.
-      status.setText(this.#emptyLine(listing, ranged));
+      status.setText(incomplete ?? this.#emptyLine(listing, ranged));
       return;
     }
-    status.setText(
-      this.#filter === "" ? this.#summaryLine(listing) : this.#filteredLine(listing, rows)
-    );
+    const summary = this.#filter === "" ? this.#summaryLine(listing) : this.#filteredLine(listing, rows);
+    status.setText(incomplete ? `${incomplete} ${summary}` : summary);
 
     for (const snap of rows) this.#renderRow(list, snap);
 
     if (listing.more) {
       list.createEl("p", {
         text:
-          "Older snapshots exist past this list. Raise “rows listed in history” in settings, " +
+          "There may be older snapshots past this list. Raise “rows listed in history” in settings, " +
           "or narrow the dates, to reach them.",
       });
     }

@@ -400,7 +400,7 @@ describe("the history window", () => {
     expect(name).toContain("phone, laptop");
   });
 
-  it("says older snapshots exist rather than letting the list imply history ends", async () => {
+  it("does not promise older snapshots when history may be incomplete", async () => {
     const modal = new HistoryModal(
       new App() as never,
       deps({ listHistory: async () => listing([snapshot()], { more: true }) })
@@ -408,7 +408,7 @@ describe("the history window", () => {
     modal.open();
     await settle();
 
-    expect(contentOf(modal).texts().join(" ")).toContain("Older snapshots exist past this list");
+    expect(contentOf(modal).texts().join(" ")).toContain("There may be older snapshots past this list.");
   });
 
   it("says why the rows are not grouped when the server could not answer the chain", async () => {
@@ -457,6 +457,28 @@ describe("the history window", () => {
     expect(texts).toContain("could not reach far enough back");
     // The one thing it must never say: that the remote holds nothing.
     expect(texts).not.toContain("no snapshots yet");
+  });
+
+  it.each(["empty", "partial", "no-cursor", "no-range"])("reports an unfinished date search (%s)", async kind => {
+    const modal = new HistoryModal(new App() as never, deps({
+      listHistory: async (_, opts) => opts?.from === undefined ? listing([snapshot()]) :
+        listing(kind === "partial" ? [snapshot()] : [], {
+          more: true, fallback: kind === "no-cursor" || kind === "no-range" ? kind : undefined,
+        }),
+    }));
+    modal.open();
+    await settle();
+    controlOf(modal, "Between").texts[0].change("2026-01-01");
+    await settle();
+    const text = contentOf(modal).texts().join(" ");
+    const incomplete = "The search ended before it had covered those dates, so snapshots in that range may exist.";
+    expect(text).not.toContain("No snapshots in that range");
+    if (kind === "no-range") {
+      expect(text).toContain("history index cannot be read");
+      expect(text).not.toContain(incomplete);
+    } else {
+      expect(text).toContain(incomplete);
+    }
   });
 
   it("says a range is empty rather than falling back to the newest history", async () => {
