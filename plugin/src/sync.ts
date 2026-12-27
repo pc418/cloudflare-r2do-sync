@@ -844,6 +844,12 @@ interface PlannedAction {
   path: string;
   diskPath: string;
   plan: FilePlan;
+  /** A local move receives an edit stored at the old remote path. */
+  remoteFrom?: string;
+  /** A remote move transports a local edit, not the old bytes from the server. */
+  source?: { path: string; disk: string; entry: FileEntry };
+  /** Never trash this source until the destination has the expected bytes. */
+  after?: { disk: string; entry: FileEntry };
   copy?: string;
   base: FileEntry | undefined;
   ours: FileEntry | undefined;
@@ -1295,7 +1301,8 @@ export class SyncEngine {
             ours,
             collisionResolution.files,
             paths.skippedPaths,
-            paths.planAliases
+            paths.planAliases,
+            reconcile.pendingPull
           );
 
           const guard = massChangeSummary(plan, ours, this.#protectPercent);
@@ -2052,21 +2059,65 @@ export class SyncEngine {
     ours: Record<string, FileEntry>,
     theirs: Record<string, FileEntry>,
     untouchablePaths: Set<string>,
-    aliases: Aliases
+    aliases: Aliases,
+    pending: PullIntent[] = []
   ): PlannedAction[] {
     const paths = new Set([...Object.keys(base), ...Object.keys(ours), ...Object.keys(theirs)]);
-    const actions: PlannedAction[] = [];
-
+    const actions = new Map<string, PlannedAction>();
     for (const path of [...paths].sort()) {
       if (this.#notScanned(path) || untouchablePaths.has(path)) continue;
-      const plan = planFile(base[path], ours[path], theirs[path]);
-      if (plan === "none") continue;
-      actions.push({
-        path, diskPath: aliases[path] ?? path, plan,
+      actions.set(path, {
+        path, diskPath: aliases[path] ?? path, plan: planFile(base[path], ours[path], theirs[path]),
         base: base[path], ours: ours[path], theirs: theirs[path],
       });
     }
-    return actions;
+
+    const here = movePairs(base, ours);
+    const there = movePairs(base, theirs);
+    for (const [dest, from] of here) {
+      const target = actions.get(dest);
+      const source = actions.get(from);
+      if (!source || !target || !source.theirs || target.theirs || sameEntry(source.theirs, source.base)) continue;
+      // Our old name stays absent; the remote version of that name is
+      // absorbed only when the replacement at our new name lands.
+      source.plan = "none";
+      target.plan = "take-theirs";
+      target.remoteFrom = from;
+      target.theirs = source.theirs;
+    }
+    for (const [dest, from] of there) {
+      const target = actions.get(dest);
+      const source = actions.get(from);
+      if (!source || !target || !source.ours || target.ours) continue;
+      if (!sameEntry(source.ours, source.base)) {
+        target.source = { path: from, disk: source.diskPath, entry: source.ours };
+      }
+      source.plan = "delete-local";
+      source.after = { disk: target.diskPath, entry: source.ours };
+    }
+    // Both sides removed the old name. Only a uniquely identified unchanged
+    // mover can supply an ancestor; two different sources are not a pair.
+    for (const target of actions.values()) {
+      if (target.plan !== "merge") continue;
+      const from = here.get(target.path) ?? there.get(target.path);
+      if (!from || (here.has(target.path) && there.has(target.path))) continue;
+      const source = actions.get(from);
+      if (!source || source.ours || source.theirs) continue;
+      target.base = source.base;
+      target.plan = planFile(target.base, target.ours, target.theirs);
+    }
+    // Destination landed but the process stopped before trashing the source.
+    // A later change at either end invalidates the pending removal.
+    for (const { path, movedFrom, remote, output } of pending) {
+      if (!movedFrom || !output || !remote) continue;
+      const source = actions.get(movedFrom);
+      const target = actions.get(path);
+      if (!source || !target || source.theirs || source.ours?.h !== output ||
+          target.ours?.h !== output || !sameEntry(target.theirs, remote)) continue;
+      source.plan = "delete-local";
+      source.after = { disk: target.diskPath, entry: source.ours };
+    }
+    return [...actions.values()].filter(action => action.plan !== "none");
   }
 
   /**
@@ -2182,24 +2233,30 @@ export class SyncEngine {
 
     if (!todo.length) return;
     const record = await this.#beginPull(state, local, todo.map(action => ({
-      path: action.path, disk: action.diskPath, remote: action.theirs ?? null,
+      path: action.remoteFrom ?? action.path, disk: action.diskPath, remote: action.theirs ?? null,
+      movedFrom: action.source?.path, output: action.source?.entry.h,
       copy: action.copy && !parkOurs(action) ? action.copy : undefined,
       backup: action.copy && parkOurs(action) ? { path: action.copy, hash: action.ours!.h } : undefined,
     })));
     const each: MergeOutcome[] = [];
-    const run = mapPool(todo, this.#lanes, async (action, index) => {
+    const run = async (action: PlannedAction, index: number) => {
       const out: MergeOutcome = { pulled: 0, merged: 0, pulledChanges: [], conflicts: [], conflictDetails: [] };
       switch (action.plan) {
         case "delete-local":
-          await this.#vault.remove(action.diskPath, this.#expect(action.diskPath, action.ours));
+          await this.#vault.remove(action.diskPath, async () => {
+            if (action.after) await this.#expect(action.after.disk, action.after.entry)();
+            await this.#expect(action.diskPath, action.ours)();
+          });
           deleted.push(action.diskPath);
           out.pulled++;
           out.pulledChanges.push(this.#localChange(action, "delete", null));
           break;
         case "take-theirs": {
-          const bytes = await this.#fetch(action.theirs!);
+          const bytes = action.source
+            ? await this.#readExpected(action.source.disk, action.source.entry)
+            : await this.#fetch(action.theirs!);
           const count = countLines(bytes);
-          if (count !== null) counts[action.path] = count;
+          if (count !== null && !action.source) counts[action.remoteFrom ?? action.path] = count;
           await this.#writePlanned(action, bytes);
           out.pulled++;
           out.pulledChanges.push(
@@ -2214,9 +2271,12 @@ export class SyncEngine {
       each[index] = out;
       await record(action.diskPath);
       this.#onProgress?.({ phase: "pull", done: ++done, total: todo.length });
-    });
+    };
     try {
-      await run;
+      const indexes = todo.map((_, index) => index);
+      const execute = (index: number) => run(todo[index], index);
+      await mapPool(indexes.filter(i => !todo[i].after), this.#lanes, execute);
+      await mapPool(indexes.filter(i => todo[i].after), this.#lanes, execute);
     } catch (error) {
       // The pool failure is the pass's error; a prune failure on the way out must not displace it.
       try {
@@ -2323,7 +2383,7 @@ export class SyncEngine {
     }
 
     const plan = this.#planRemote(
-      mergeBase, ours, remoteFiles ?? parent, paths.skippedPaths, paths.planAliases
+      mergeBase, ours, remoteFiles ?? parent, paths.skippedPaths, paths.planAliases, state.pendingPull
     );
     if (remoteDevice !== null && remoteFiles !== null) {
       this.#reserveCopies(plan, state, local, remoteDevice, parent, remoteFiles);
@@ -2337,7 +2397,7 @@ export class SyncEngine {
           break;
         case "take-theirs":
           pull.push({ path: a.diskPath, action: "write" });
-          finalFiles[a.path] = a.theirs!;
+          finalFiles[a.path] = a.source?.entry ?? a.theirs!;
           break;
         case "merge": {
           if (isMergeableText(a.diskPath)) {
@@ -3942,6 +4002,27 @@ function ambiguousJournal(
     const dirtyPath = names.get(foldPath(path));
     return dirtyPath !== undefined && dirtyPath !== path;
   });
+}
+
+/** Destination -> source. Repeated hashes on either changed side make a
+ * match ambiguous. A pre-existing copy is neither new nor vanished. */
+function movePairs(base: Record<string, FileEntry>, side: Record<string, FileEntry>): Map<string, string> {
+  const unique = (files: Record<string, FileEntry>, other: Record<string, FileEntry>) => {
+    const byHash = new Map<string, string | null>();
+    for (const [path, entry] of Object.entries(files)) {
+      if (!other[path]) byHash.set(entry.h, byHash.has(entry.h) ? null : path);
+    }
+    return byHash;
+  };
+  const vanished = unique(base, side);
+  const pairs = new Map<string, string>();
+  if (vanished.size) {
+    for (const [hash, dest] of unique(side, base)) {
+      const from = vanished.get(hash);
+      if (dest && from && !isGeneratedConflictPath(from) && !isGeneratedConflictPath(dest)) pairs.set(dest, from);
+    }
+  }
+  return pairs;
 }
 
 function groupPaths(paths: string[]): Map<string, string[]> {

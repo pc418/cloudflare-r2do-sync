@@ -1,3 +1,4 @@
+import { conflictPath } from "../src/merge";
 import { beforeEach, expect, it } from "vitest";
 import { SyncEngine, type SyncEngineOptions } from "../src/sync";
 import { FakeServer, FakeStore, FakeVault } from "./fakes";
@@ -53,4 +54,87 @@ it.each(["old", "new", "during scan", "before commit"])("does not publish a spli
   }
   await engine.sync();
   expect(names()).toEqual(when === "before commit" ? ["b.md", "fresh"] : ["b.md"]);
+});
+
+it.each([true, false])("follows each edited child through a folder move (mover publishes first: %s)", async remoteMove => {
+  await seed({ "old/p.md": "base", "old/q.bin": "other", same: "base" });
+  const [mover, editor] = remoteMove ? [peer, disk] : [disk, peer];
+  for (const child of ["p.md", "q.bin"]) {
+    mover.rename(`old/${child}`, `new/${child}`);
+    editor.set(`old/${child}`, `edited ${child}`);
+  }
+  await other.sync();
+  const phone = device();
+  const preview = await phone.preview();
+  expect(preview.pull).toEqual([
+    { path: "new/p.md", action: "write" }, { path: "new/q.bin", action: "write" },
+    ...(remoteMove ? [{ path: "old/p.md", action: "delete" }, { path: "old/q.bin", action: "delete" }] : []),
+  ]);
+  const pass = await phone.sync();
+  expect(preview.push).toEqual(pass.pushedChanges.map(({ path, action }) => ({ path, action })));
+  expect(names()).toEqual(["new/p.md", "new/q.bin", "same"]);
+  await other.sync();
+  for (const v of [disk, peer]) {
+    expect([...v.files.keys()].sort()).toEqual(names());
+    expect(v.text("new/p.md")).toBe("edited p.md");
+    expect(v.text("new/q.bin")).toBe("edited q.bin");
+  }
+});
+
+it.each([true, false])("recognizes a shared destination with a single unchanged mover (remote: %s)", async remoteMove => {
+  await seed();
+  for (const v of [disk, peer]) v.rename("a.md", "b.md");
+  (remoteMove ? disk : peer).set("b.md", "edited");
+  await other.sync();
+  await device().sync();
+  await other.sync();
+  expect(names()).toEqual(["b.md"]);
+  expect(disk.text("b.md")).toBe("edited");
+  expect(peer.text("b.md")).toBe("edited");
+});
+
+it.each(["two sources", "two targets", "conflict", "edited move"])("retains both versions without unique evidence (%s)", async kind => {
+  await seed(kind === "two sources" ? { "a.md": "base", c: "base" } : undefined);
+  const dest = kind === "conflict" ? conflictPath("a.md", "phone", Date.now()) : "b.md";
+  peer.rename("a.md", dest);
+  if (kind === "two sources") peer.delete("c");
+  if (kind === "two targets") peer.set("z", "base");
+  if (kind === "edited move") peer.set(dest, "moved edit");
+  disk.set("a.md", "edited");
+  await other.sync();
+  await device().sync();
+  expect(disk.text("a.md")).toBe("edited");
+  expect(disk.text(dest)).toBe(peer.text(dest));
+});
+
+it.each([true, false])("journals the edit before writing and recovers without a second copy (remote move: %s)", async remoteMove => {
+  await seed();
+  (remoteMove ? peer : disk).rename("a.md", "b.md");
+  (remoteMove ? disk : peer).set("a.md", "edited");
+  await other.sync();
+  const write = disk.write.bind(disk);
+  disk.write = async (path, bytes, check) => {
+    expect(store.state?.pendingPull?.some(intent => intent.disk === "b.md")).toBe(true);
+    await write(path, bytes, check);
+    throw new Error("interrupted");
+  };
+  await expect(device({ lanes: 1 }).sync()).rejects.toThrow("interrupted");
+  disk.write = write;
+  expect(disk.text("b.md")).toBe("edited");
+  await device().sync();
+  await other.sync();
+  expect(names()).toEqual(["b.md"]);
+  expect(peer.text("b.md")).toBe("edited");
+});
+
+it("keeps the source until a remote move has a verified destination", async () => {
+  await seed();
+  peer.rename("a.md", "z.md");
+  await other.sync();
+  api.beforeGetBlob = () => { throw new Error("offline"); };
+  await expect(device({ lanes: 1 }).sync()).rejects.toThrow("offline");
+  expect(disk.text("a.md")).toBe("base");
+  api.beforeGetBlob = null;
+  await device().sync();
+  expect([...disk.files.keys()]).toEqual(["z.md"]);
 });

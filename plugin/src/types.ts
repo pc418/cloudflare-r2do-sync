@@ -237,7 +237,9 @@ export interface PullIntent {
   copy?: string;
   /** A local backup can land before its canonical replacement. */
   backup?: { path: string; hash: string };
-  /** A clean merge leaves neither input on disk. The ancestor is still remote. */
+  /** A local edit carried to the remote destination before trashing this source. */
+  movedFrom?: string;
+  /** A clean merge or a moved edit can differ from the remote ancestor. */
   output?: string;
   /** A completed lane, even if its output has since moved or changed. */
   applied?: boolean;
