@@ -77,13 +77,23 @@ else. The link is shown as selectable text — copy it yourself and paste it int
 device with **Apply a setup link**. Nothing is typed by hand, and the plugin never reads or
 writes your clipboard, so it asks for no clipboard permission.
 
-**Do this before the new device's first sync.** URL and token typed in manually cannot join
-an encrypted vault — neither carries the master key — so the device stops and offers the
-paste box instead. That halt is the safety net working.
+**Do this before the new device's first sync.** URL and token alone cannot join an encrypted
+vault, because neither carries the master key. If you fill in the form by hand, it asks for the
+key once it has checked the vault. A device that holds the wrong key stops and offers the paste
+box instead. That halt is the safety net working.
 
 A new device that already holds a copy of the vault is fine: identical files match by
-content, the rest merges, and anything ambiguous keeps both copies. Nothing local is
-deleted on a first sync.
+content, the rest merges, and what cannot be merged keeps both copies, unless the vault lets
+conflicts overwrite. Nothing local is deleted on a first sync.
+
+**Setting a device up again** for the vault at the same address, after a key change for example,
+asks the first-sync question again. The device still remembers what it last synced, so a note
+you did not touch takes the server's version, and one edited on both sides is merged or becomes a
+conflict. A file missing on one side is copied back, never deleted. At another address the device
+starts from nothing: it takes that vault's shared settings, or the defaults.
+
+If you change the **Server URL** by hand, the token is set aside and nothing is sent until you
+enter the token for the new address. Put the old address back and its token returns.
 
 ### On a phone
 
@@ -93,17 +103,18 @@ whole vault folder, and unzip it inside Obsidian's folder on the phone — the h
 folder travels inside the zip even on iOS, carrying plugin, settings and keys. Change **Device
 name** afterwards.
 
-Once running, the **ribbon icon** is the sync button. By default a pass that moved files says
-so and a pass that found nothing stays quiet; **What sync announces** turns that up to every
-pass or down to nothing. If you want a tap acknowledged even when there was nothing to do, that
-is **Say when a sync starts**. Returning to the app counts as startup — if the last pass is
-older than **Sync on returning to the app** (15 minutes by default, 0 to never), a sync runs.
-Returning fires more often than it sounds — a screen unlock counts — so raise that number, or
-set it to 0, if the phone syncs more than you want.
+Once running, the **ribbon icon** is the sync button. A sync you start by hand always reports
+what it did, unless you turn off **Always report a sync you start by hand**. For the others, a
+pass that moved files says so and a pass that found nothing stays quiet; **What sync announces**
+turns that up to every pass or down to nothing. Returning to the app counts as startup — if the
+last pass is older than **Sync on returning to the app** (15 minutes by default, 0 to never), a
+sync runs. Returning fires more often than it sounds — a screen unlock counts — so raise that
+number, or set it to 0, if the phone syncs more than you want.
 
-To sync without any pop-ups at all, set **What sync announces** to **Silent** — but turn on
-**Show the status bar on mobile** first. Obsidian hides the status bar on phones, so without it
-a silent device has nothing on screen to say a sync has started failing.
+To sync without any pop-ups at all, set **What sync announces** to **Silent** and turn off
+**Always report a sync you start by hand** — but turn on **Show the status bar on mobile**
+first. Obsidian hides the status bar on phones, so without it a silent device has nothing on
+screen to say a sync has started failing.
 
 ## Connect an AI assistant
 
@@ -273,30 +284,44 @@ operation as deleting its stored data.
 ## Everyday use
 
 - **Conflicts keep both sides, then let you choose.** The remote copy lands beside yours as
-  `note.conflict-<device>-<yymmdd-HHmm>.md`; nothing is overwritten in place. A window shows
+  `note.conflict-<device>-<yymmdd-HHmm>.md`; nothing is lost. For an attachment, the newer
+  version keeps the name and the older one becomes the copy. A window shows
   the line-by-line difference with four choices: keep this device's, keep the other's, keep
   both files, or **combine into one** with the disagreements marked for you to edit.
   Background syncs park the copy and wait; **Review and resolve conflicts** reopens the
   latest batch any time.
 - **Optional: let conflicts overwrite.** *Newest wins* or *largest wins* picks the same
-  winner on every device (the loser stays in snapshot history). Enabling either asks for a
-  second confirmation.
+  winner on every device. A losing version that was already synced stays in snapshot history;
+  an edit that loses before it was ever synced is gone. Enabling either asks for a second
+  confirmation.
 - **Edits beat deletes** in both directions — a deletion is easy to redo, an edit is not.
+- **An edit follows a moved note.** Move or rename a note on one device and edit it on another,
+  and the edit lands in the moved note; nothing stays at the old path. The same holds for each
+  file of a moved folder. A move is recognised by content: exactly one new file must hold what
+  the vanished one held. If that is unclear, or the note was also edited where it was moved, both
+  versions stay.
+- **A name that differs only in letter case makes no extra copy.** When two devices spell a path
+  differently and the content is the same, it counts as one file. If you rename `Note.md` to
+  `note.md`, the new spelling is published, and your other devices keep the spelling they have on
+  disk.
 - **Every pass says what it moved** — "3 files, +35 lines" out, "1 file, -7 lines" in.
 - **A file you edit mid-sync does not fail the sync.** The pass rescans and publishes what
   you actually have; only a file changing continuously across several rescans gives up.
 - **Mass-change guard.** A pull that would delete more than half of this device's files
   (threshold in settings) stops and asks. Unattended syncs never decide for you.
-- **First sync asks once** per device to confirm you have a copy of the vault. A vault with
-  nothing in it yet is downloaded rather than published, so a fresh install cannot overwrite
-  your notes with an empty one.
+- **First sync asks once** per device to confirm you have a copy of the vault, and again after
+  the device is set up again or its server address changes. A vault with nothing in it yet is
+  downloaded rather than published, so a fresh install cannot overwrite your notes with an empty
+  one.
 - **Preview, history, log.** **Preview sync** shows what a pass would change without changing
   anything; **Snapshot history** browses and restores past snapshots; **Sync log** exports
   recent passes to a note. **Sync hotkey** binds "Sync now" (`⇧⌘S` offered when free).
 - **Remove empty folders.** Only files sync, so a folder moved on one device leaves its empty
   shape behind on the others. A pass clears the folders its own deletions emptied; this button
   finds any left over, lists them, and removes them only once you agree. A folder holding any
-  file — including one this device does not sync — is never touched.
+  file — including one this device does not sync — is never touched. Both use only a call that
+  refuses a folder with something in it. Some older desktop versions of Obsidian have no such
+  call; there the empty folders stay.
 - **History by day, week, or every sync**, with an optional date range. A grouped row is one
   calendar day (or week): its newest snapshot, compared against the newest of the day before,
   and labelled with how many syncs that covers. Grouping is what makes the window reach months
@@ -310,8 +335,12 @@ operation as deleting its stored data.
   left alone remotely, not deleted.
 - Your config folder is local by default; syncing it requires a typed `SYNC CONFIG`
   confirmation, and the credential folders and `workspace*.json` stay excluded even then.
-- Changing the encryption mode or key is a separate `REKEY` operation; ordinary sync stops
-  until it is resolved.
+- Changing the encryption mode or key is a separate `REKEY` operation. A new key takes effect only
+  when you press **I saved it**; close that window and the vault stays as it was. If the change is
+  interrupted, ordinary sync stops until it is finished, and **Sync now** takes it up again. Your
+  other devices stop until they get the new key. Older snapshots stay as they were written, and a
+  device can no longer open them after the change: keep the old key, which
+  [`scripts/restore.mjs`](#restore-outside-obsidian) still accepts.
 
 ### Tuning
 
@@ -322,7 +351,8 @@ operation as deleting its stored data.
 | **Rows listed in history** | 40 | Each one is a request. A row is one sync, one day or one week, whichever the history window is grouped by |
 | **Automatic retries** | 3 | Backoff after a failed pass; a *halted* sync is never retried — it needs a person |
 | **What sync announces** | Activity | One ordered choice: **All** (every pass), **Activity** (only passes that changed something), **Problems** (conflicts and errors), **Silent** (nothing). State still shows in the status bar and the sync log at every level — only the pop-ups stop |
-| **Say when a sync starts** | off | The "syncing…" pop-up while a sync *you* started runs. Separate from the level above because it answers your tap, so it works at every level |
+| **Always report a sync you start by hand** | on | The "syncing…" pop-up and the result of a sync *you* started, at every level above |
+| **Say when a sync starts** | off | Offered only while the row above is off: the "syncing…" pop-up alone, at every level |
 | **Label** | `Cloudflare R2DO Sync` | The name in front of every notice, with its own on/off |
 | **List the changed files** | off | Names each file that moved instead of counts alone, and is what puts the snapshot id in the notice |
 | **Show the status bar on mobile** | off | Forces Obsidian's hidden mobile status bar open, so sync state is readable without notices |
@@ -358,8 +388,8 @@ interleave. R2DO Sync keeps a commit log instead:
   or hide one; deletions are stated by the snapshot.
 - **Content addressing keeps it cheap.** Each unique (encrypted) content is stored once; a
   commit uploads only what changed.
-- **History is real.** Any snapshot restores — one file or the whole vault — and nightly
-  garbage collection trims old ones on your schedule.
+- **History is real.** Any snapshot written under the current key restores — one file or the
+  whole vault — and nightly garbage collection trims old ones on your schedule.
 
 The **Worker** is the API, **R2** stores the encrypted blobs and manifests, and the
 **Durable Object** serializes commits. All of it runs in your account; the server sees only
@@ -367,10 +397,10 @@ ciphertext and an opaque path map — never a filename or a key.
 
 **Continuity check.** Before merging a snapshot it has not seen, a device traces it back to
 the one it last synced — usually the snapshot's own parent, costing nothing. If the trail
-runs out (history rebuilt, or the device away longer than the server keeps history), the pass
-stops and asks instead of merging a history it cannot place. On an encrypted vault every link
-the check follows is authenticated with the vault key, so the trail cannot be forged by
-whoever serves it.
+runs out (history rebuilt, or the device away longer than the server keeps history), or the
+server no longer has any snapshot, the pass stops and asks instead of merging a history it
+cannot place. On an encrypted vault every link the check follows is authenticated with the vault
+key, so the trail cannot be forged by whoever serves it.
 
 Snapshot ids are shown as their last 7 characters everywhere on screen. They are ULIDs, so
 the first ten characters are the timestamp and the end is the part that identifies the
@@ -417,8 +447,10 @@ Two credentials, deliberately separate — there are no device accounts:
 | **Admin token** | issue and revoke access tokens; cannot read the vault | `.env`, managed by the scripts |
 
 One access token shared by all devices is the normal setup. The split makes recovery cheap:
-a lost device or leaked token is one revocation, no redeploy. If `.env` is lost, re-running
-setup rotates the admin credential without touching access tokens.
+a lost device or leaked token is one revocation, no redeploy. If `.env` is lost, check that the
+Worker and the bucket are yours, then re-run setup with `--adopt-worker --adopt-bucket`. It
+replaces the admin credential and, like every setup run, the access token named `vault`; tokens
+with other names keep working.
 
 ```bash
 node scripts/access-token.mjs                  # issue it — replaces the existing one
@@ -490,9 +522,9 @@ node scripts/access-token.mjs --vault notes-2 --list
 default deployment and *succeeds* there rather than failing usefully; the resolved vault is
 printed before anything is created. A name is refused if it is your default deployment's name,
 `example` (the tracked template), an unrelated existing bucket, anything containing `sandbox`
-(reserved for throwaways), or a Worker already on your account —
-`--adopt-worker` is the deliberate way past, and only right for a vault of your own whose
-`.env.<name>` you lost.
+(reserved for throwaways), or a Worker already on your account. For a bucket and a Worker that
+exist, `--adopt-bucket` and `--adopt-worker` are the deliberate way past, and only right for a
+vault of your own whose `.env.<name>` you lost.
 
 Use it with a **different** Obsidian vault; pointing an existing device at a new deployment
 copies nothing, it just changes which empty remote it syncs with. Nothing changes in the plugin
@@ -551,6 +583,10 @@ test keeps the two byte-compatible — a bug in the plugin cannot make your back
   Retained snapshots restate the whole path map, so this — not file content — is usually what a
   vault's storage is spent on. The dense window is also how long a device can be offline and
   still merge cleanly against a shared base; shortening it makes that window smaller.
+- After you update an older Worker, collection first checks the snapshots it already has, 25 a
+  night, and deletes nothing until that is done. `POST /api/gc/index?manifests=N` with the admin
+  token moves it on. Do not go back to the older Worker afterwards: it can trim history in a way
+  that makes the next update refuse to collect.
 - One vault per deployment.
 
 ## Development
