@@ -302,3 +302,18 @@ it.each([false, true])("checks names without reading unrelated files for identic
   expect(disk.reads).not.toContain("quiet");
   expect(disk.reads).not.toContain("b.md");
 });
+
+it("preserves both unpublished versions when neither shared destination matches the source", async () => {
+  await seed({ "a.bin": "base" });
+  for (const v of [disk, peer]) v.rename("a.bin", "b.bin");
+  disk.set("b.bin", "mine");
+  peer.set("b.bin", "theirs");
+  await other.sync();
+  await device().sync();
+  await other.sync();
+  expect(names()).toHaveLength(2);
+  for (const v of [disk, peer]) {
+    expect(v.files.has("a.bin")).toBe(false);
+    expect(names().map(path => v.text(path)).sort()).toEqual(["mine", "theirs"]);
+  }
+});
