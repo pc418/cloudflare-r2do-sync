@@ -1007,9 +1007,6 @@ export class SyncEngine {
     if (opts.pullOnly === true && keepLocal) {
       throw new Error("pullOnly cannot be combined with a forced push or a reroot");
     }
-    // A downgrade only, and only from two-way. Applying it to `push-only` would reverse a
-    // direction the operator set on purpose, which is not this option's business.
-    this.#passMode = opts.pullOnly === true && this.#mode === "two-way" ? "pull-only" : this.#mode;
     if (this.status.phase === "halted") {
       return this.#result({ status: "halted", reason: this.status.message ?? "sync halted" });
     }
@@ -1017,6 +1014,9 @@ export class SyncEngine {
     // the vault, and a pass that began halfway through one would plan against a snapshot that
     // is half old and half new. The scheduler already serialises passes against each other.
     if (this.status.phase === "syncing") throw new Error("sync is already running");
+    // A downgrade only, and only from two-way. Applying it to `push-only` would reverse a
+    // direction the operator set on purpose, which is not this option's business.
+    this.#passMode = opts.pullOnly === true && this.#mode === "two-way" ? "pull-only" : this.#mode;
     const capturedDirty = [...this.#dirtyPaths];
     for (const path of capturedDirty) this.#dirtyPaths.delete(path);
     const capturedFullScan = this.#dirtyRequiresFullScan;
@@ -1113,7 +1113,6 @@ export class SyncEngine {
       requestedScan.dirtyPaths.length > 0 &&
       state.inventory !== undefined && state.remoteOnly !== undefined &&
       !state.remoteOnly.some(path => !this.#notScanned(path)) &&
-      Object.keys(state.files).every(path => !this.#notScanned(path)) &&
       !ambiguousJournal(requestedScan.dirtyPaths, state.inventory) &&
       // A rebuilt engine can inherit inventory from a wider scan policy.
       // Do not seed its disk map with a spelling it can no longer pair.
@@ -1125,7 +1124,7 @@ export class SyncEngine {
         incrementalScan
           ? {
               dirtyPaths: requestedScan.dirtyPaths,
-              baseFiles: toDisk(state.files, baseAliases),
+              baseFiles: toDisk(this.#scannedEntries(state.files), baseAliases),
               baseLines: diskLines,
               baseInventory: state.inventory!,
             }
@@ -1142,7 +1141,7 @@ export class SyncEngine {
     let parked = pathMap<FileEntry>();
     const checkpoint = this.#onCheckpoint;
 
-    for (;;) {
+    attempts: for (;;) {
       if (checkpoint) await checkpoint("head");
       const serverHead = await this.#api.getHead();
 
@@ -1194,6 +1193,7 @@ export class SyncEngine {
       let matched: Aliases | undefined;
       let remoteSkipped: SkippedFile[] = [];
       const deleted: string[] = [];
+      let skippedDuringPlan: Set<string> | undefined;
       let pushOnlyConflictFiles = pathMap<FileEntry>();
       const pushAttemptOutcome: MergeOutcome = {
         pulled: 0,
@@ -1247,7 +1247,8 @@ export class SyncEngine {
         const local = await buildSnapshot();
         remoteSkipped = local.skipped;
         const mergeBase = trackedFiles(reconcile, local);
-        const paths = this.#casePaths(remoteFiles, local, previous);
+        const paths = this.#casePaths(remoteFiles, local, previous, { tracked: mergeBase });
+        skippedDuringPlan = paths.skippedPaths;
         matched = paths.aliases;
         const ours = toRemote(local.files, paths.planAliases);
         const collisionResolution = this.#resolveRemoteCaseCollisions(
@@ -1321,19 +1322,13 @@ export class SyncEngine {
               const device = parkOurs(action) ? this.#deviceName : remote.device;
               action.copy = reserveConflict(occupied, action.diskPath, device, this.#now());
             }
-            let applied: MergeOutcome;
             try {
-              applied = await this.#executePlan(plan, reconcile, local, deleted);
+              await this.#executePlan(plan, reconcile, local, deleted, outcome);
             } catch (error) {
               if (!(error instanceof FileChangedError) || rescans >= MAX_RESCAN_ATTEMPTS) throw error;
               rescans++;
               continue;
             }
-            outcome.pulled += applied.pulled;
-            outcome.merged += applied.merged;
-            outcome.pulledChanges.push(...applied.pulledChanges);
-            outcome.conflicts.push(...applied.conflicts);
-            outcome.conflictDetails.push(...applied.conflictDetails);
             outcome.conflicts.push(...collisionResolution.conflicts);
             outcome.conflictDetails.push(...collisionResolution.conflictDetails);
           }
@@ -1368,7 +1363,7 @@ export class SyncEngine {
           // under the spelling of a directory already present on this disk.
           if (outcome.pulledChanges.some((c) => c.action === "add" && c.path.includes("/"))) {
             Object.assign(baseAliases, this.#casePaths(baseFiles, await buildSnapshot(), previous).aliases);
-            await this.#saveSnapshot({ ...this.#state!, aliases: baseAliases });
+            await this.#saveSnapshot({ ...this.#state, aliases: baseAliases });
           }
           this.status = { phase: "idle", lastSyncAt: this.#now() };
           return this.#result({
@@ -1387,6 +1382,16 @@ export class SyncEngine {
       const local = await buildSnapshot();
       const { files, skipped, inventory } = local;
       let paths = this.#casePaths(baseFiles, local, previous, { matched });
+      // A skipped path that became eligible during the pull has not been
+      // reconciled. Never let the publication scan spend it as an edit/delete.
+      if (skippedDuringPlan && !forceKeepLocal) {
+        for (const path of skippedDuringPlan) {
+          if (!baseFiles[path] || paths.skippedPaths.has(path)) continue;
+          if (rescans >= MAX_RESCAN_ATTEMPTS) throw changed(path);
+          rescans++;
+          continue attempts;
+        }
+      }
       let carried = this.#carry(baseFiles, paths.skippedPaths);
       // Older caches could record local mtimes and line counts on a content match.
       // Refresh once if reusing that snapshot or carrying its unscanned entries.
@@ -1433,7 +1438,7 @@ export class SyncEngine {
         return this.#result({
           ...(baseHead === null || (baseHead === originalHead && outcome.pulled === 0)
             ? { status: "unchanged" as const }
-            : { status: "pulled" as const, head: baseHead! }),
+            : { status: "pulled" as const, head: baseHead }),
           skipped,
           ...mergeOutcomes(outcome, pushAttemptOutcome),
         });
@@ -1822,14 +1827,16 @@ export class SyncEngine {
     remote: Record<string, FileEntry>,
     local: Snapshot,
     base: CaseBase,
-    { materialising = false, matched }: { materialising?: boolean; matched?: Aliases } = {}
+    { materialising = false, matched, tracked = base.files }: {
+      materialising?: boolean; matched?: Aliases; tracked?: Record<string, FileEntry>;
+    } = {}
   ): CasePaths {
     const aliases = pathMap<string>();
     const renames = pathMap<string>();
     const skippedPaths = untouchable(local.skipped);
     const onDisk = groupPaths(local.occupiedPaths);
     const inSnapshot = groupPaths(Object.keys(remote).sort());
-    const before = remote === base.files ? inSnapshot : groupPaths(Object.keys(base.files));
+    const before = remote === tracked ? inSnapshot : groupPaths(Object.keys(tracked));
     for (const [fold, group] of inSnapshot) {
       const diskGroup = onDisk.get(fold);
       if (group.length !== 1 || diskGroup?.length !== 1) continue;
@@ -1855,7 +1862,7 @@ export class SyncEngine {
       } else if (
         !materialising && prior !== undefined && prior !== disk &&
         (!base.inventory || Object.hasOwn(base.inventory, prior)) &&
-        (identical || (priorPath === path && sameEntry(base.files[path], remote[path])))
+        (identical || (priorPath === path && sameEntry(tracked[path], remote[path])))
       ) {
         // The old local spelling disappeared. Leave the new name visible as an add
         // and the old one as a deletion; neither is a collision to park.
@@ -1928,7 +1935,7 @@ export class SyncEngine {
     for (const [fold, group] of paths.inSnapshot) {
       if (paths.renames[group[0]]) continue;
       if (paths.aliases[group[0]] || (
-        !paths.materialising && group.length === 1 && paths.skippedPaths.has(group[0])
+        group.length === 1 && paths.skippedPaths.has(group[0])
       )) {
         files[group[0]] = remote[group[0]];
         continue;
@@ -2108,8 +2115,8 @@ export class SyncEngine {
    * finish in. Conflict-copy destinations are reserved in plan order before starting the lanes.
    */
   async #executePlan(
-    plan: PlannedAction[], state: SyncState, local: Snapshot, deleted: string[]
-  ): Promise<MergeOutcome> {
+    plan: PlannedAction[], state: SyncState, local: Snapshot, deleted: string[], total: MergeOutcome
+  ): Promise<void> {
     const todo = plan.filter((a) => a.plan !== "keep-ours");
     let done = 0;
 
@@ -2118,8 +2125,8 @@ export class SyncEngine {
       path: action.path, disk: action.diskPath, remote: action.theirs ?? null,
       copy: action.copy && !parkOurs(action) ? action.copy : undefined,
     })));
-    let each: MergeOutcome[];
-    const run = mapPool(todo, this.#lanes, async (action) => {
+    const each: MergeOutcome[] = [];
+    const run = mapPool(todo, this.#lanes, async (action, index) => {
       const out: MergeOutcome = { pulled: 0, merged: 0, pulledChanges: [], conflicts: [], conflictDetails: [] };
       switch (action.plan) {
         case "delete-local":
@@ -2141,12 +2148,12 @@ export class SyncEngine {
           await this.#mergeOne(action, out);
           break;
       }
+      each[index] = out;
       completed.add(action.diskPath);
       this.#onProgress?.({ phase: "pull", done: ++done, total: todo.length });
-      return out;
     });
     try {
-      each = await run;
+      await run;
     } catch (error) {
       // The pool failure is the pass's error; a prune failure on the way out must not displace it.
       try {
@@ -2155,17 +2162,16 @@ export class SyncEngine {
         /* The write-ahead record still permits recovery. */
       }
       throw error;
+    } finally {
+      // A replan must still report changes made by the lanes that finished.
+      each.forEach(one => {
+        total.pulled += one.pulled;
+        total.merged += one.merged;
+        total.pulledChanges.push(...one.pulledChanges);
+        total.conflicts.push(...one.conflicts);
+        total.conflictDetails.push(...one.conflictDetails);
+      });
     }
-
-    const total: MergeOutcome = { pulled: 0, merged: 0, pulledChanges: [], conflicts: [], conflictDetails: [] };
-    for (const one of each) {
-      total.pulled += one.pulled;
-      total.merged += one.merged;
-      total.pulledChanges.push(...one.pulledChanges);
-      total.conflicts.push(...one.conflicts);
-      total.conflictDetails.push(...one.conflictDetails);
-    }
-    return total;
   }
 
   /**
@@ -2214,7 +2220,7 @@ export class SyncEngine {
     const local = await this.#buildSnapshot();
     const parent = remoteFiles ?? state.files;
     const mergeBase = trackedFiles(state, local);
-    const paths = this.#casePaths(parent, local, state);
+    const paths = this.#casePaths(parent, local, state, { tracked: mergeBase });
     const ours = toRemote(local.files, paths.planAliases);
     const finalFiles = mergePathMaps(
       this.#carry(parent, paths.skippedPaths),
@@ -2295,6 +2301,14 @@ export class SyncEngine {
       guard: massChangeSummary(plan, local.files, this.#protectPercent),
       continuity,
     };
+  }
+
+  #scannedEntries(files: Record<string, FileEntry>): Record<string, FileEntry> {
+    const scanned = pathMap<FileEntry>();
+    for (const [path, entry] of Object.entries(files)) {
+      if (!this.#notScanned(path)) scanned[path] = entry;
+    }
+    return scanned;
   }
 
   /** True for paths this device does not put in its own snapshots. */
@@ -2927,6 +2941,23 @@ export class SyncEngine {
     path: string,
     opts: { destination?: string; overwrite?: boolean; expectedHash?: string | null } = {}
   ): Promise<RestoreOutcome> {
+    // This writer shares the pass guard, but does not itself complete a sync
+    // or clear a pre-existing halt.
+    if (this.status.phase === "syncing") throw new Error("sync is already running");
+    const previous = this.status;
+    this.status = { phase: "syncing" };
+    try {
+      return await this.#restoreFile(id, path, opts);
+    } finally {
+      this.status = previous;
+    }
+  }
+
+  async #restoreFile(
+    id: string,
+    path: string,
+    opts: { destination?: string; overwrite?: boolean; expectedHash?: string | null }
+  ): Promise<RestoreOutcome> {
     const requested = opts.destination ?? path;
     this.#assertRestorableSource(path);
     this.#assertRestorableDestination(requested);
@@ -2976,7 +3007,9 @@ export class SyncEngine {
       if (current === entry.h) return { kind: "identical", path: target, requested };
       throw restoreRaceError(target);
     }
-    await this.#vault.write(target, bytes);
+    await this.#vault.write(target, bytes, async () => {
+      if (await this.#localHash(target) !== approved) throw restoreRaceError(target);
+    });
     return { kind, path: target, requested };
   }
 
@@ -3144,13 +3177,14 @@ export class SyncEngine {
       lastSyncedHead: null, files: pathMap<FileEntry>(),
     };
     const local = await this.#buildSnapshot();
-    const paths = this.#casePaths(remote, local, base, { materialising: true });
+    const tracked = trackedFiles(base, local);
+    const paths = this.#casePaths(remote, local, base, { materialising: true, tracked });
     const resolved = this.#resolveRemoteCaseCollisions(remote, manifest.device, local, paths);
     const files = toDisk(resolved.files, paths.aliases);
     for (const path of Object.keys(files)) {
       if (this.#notScanned(path) || paths.skippedPaths.has(path)) delete files[path];
     }
-    const before = toDisk(trackedFiles(base, local), base.aliases);
+    const before = toDisk(tracked, base.aliases);
     const protectedPaths = new Set(resolved.protectedLocalPaths);
     return {
       head: manifest.id,
@@ -3354,7 +3388,10 @@ export class SyncEngine {
   // an expected absence. The adapter calls this after its own asynchronous setup.
   #expect(path: string, entry?: FileEntry): () => Promise<void> {
     return async () => {
-      if (await this.#localHash(path) !== (entry?.h ?? null)) throw changed(path);
+      const stat = await this.#vault.stat(path);
+      if (stat === null && !entry) return;
+      if (!stat || !entry || (Number.isFinite(stat.size) && stat.size !== entry.size)) throw changed(path);
+      await this.#readExpected(path, entry);
     };
   }
 
@@ -3849,7 +3886,12 @@ function parkOurs(action: PlannedAction): boolean {
 }
 
 function reservations(local: Snapshot, ...maps: Record<string, FileEntry>[]): Set<string> {
-  return new Set([...local.occupiedPaths, ...maps.flatMap(map => Object.keys(map))].map(foldPath));
+  const occupied = new Set<string>();
+  for (const path of [...local.occupiedPaths, ...maps.flatMap(map => Object.keys(map))]) {
+    occupied.add(foldPath(path));
+    for (const dir of ancestorDirs(path)) occupied.add(foldPath(dir));
+  }
+  return occupied;
 }
 
 function reserveConflict(occupied: Set<string>, path: string, device: string, now: number): string {
