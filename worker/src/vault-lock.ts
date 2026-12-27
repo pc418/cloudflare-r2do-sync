@@ -150,6 +150,27 @@ function previous(row: ChainRow, tail: string | null): string | null {
   return tail === boundary(row.id, row.parent) ? null : row.parent;
 }
 
+/** Resolve every extra through its own true parents, not through the splice table.
+ * Remove a link as we follow it: revisiting it before reaching an anchor is a cycle.
+ * Memoizing resolved paths makes the whole forest linear even when branches merge. */
+function verifyExtras(chain: ReadonlySet<string>, missing: string, extras: Map<string, string | null>): void {
+  const known = new Set(chain).add(missing);
+  for (const start of extras.keys()) {
+    const path: string[] = [];
+    let id = start;
+    while (!known.has(id)) {
+      const parent = extras.get(id);
+      if (parent == null) {
+        throw new Error(`missing parent ${missing} leaves unexplained manifest ${start}; refusing GC`);
+      }
+      extras.delete(id);
+      path.push(id);
+      id = parent;
+    }
+    for (const resolved of path) known.add(resolved);
+  }
+}
+
 /** Manifests one `advanceHistoryDetail` call reads before handing control back. */
 const DEFAULT_HISTORY_DETAIL_CHUNK = 25;
 
@@ -206,6 +227,8 @@ const MAX_SQL_PARAMS = 100;
  * exceed is worth more than finishing in one go.
  */
 const DEFAULT_GC_INDEX_CHUNK = 25;
+// Extra reads during one-time legacy reconciliation, in addition to the usual index work.
+const MAX_LEGACY_EXTRA_READS = 4;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
@@ -846,7 +869,8 @@ export class VaultLock extends DurableObject<Env> {
    */
   async advanceGcIndex(opts: { maxManifests?: number } = {}): Promise<GcIndexProgress> {
     // The completed case must not wait on a commit that is itself waiting for GC.
-    if (this.#gcIndexReady() && !this.ctx.storage.sql.exec(
+    const needsBoundary = this.#storedHead() !== null && this.#meta("gc_tail") === null;
+    if (this.#gcIndexReady() && !needsBoundary && !this.ctx.storage.sql.exec(
       `SELECT 1 FROM manifest_index i LEFT JOIN manifest_ids m ON m.id = i.id
        WHERE m.ref_sum IS NULL LIMIT 1`
     ).toArray().length) return { done: true, indexed: 0, cursor: null };
@@ -884,7 +908,8 @@ export class VaultLock extends DurableObject<Env> {
         // Reconcile a flat cut on the first sweep, not after the last chunk. A
         // real index hole still goes to the normal invalidation path in getGcPlan.
         if (child?.splice_parent === null && !(await this.env.VAULT.head(`manifests/${id}.json`))) {
-          await this.#adoptLegacyTail(child.id, id, seen);
+          const pending = await this.#adoptLegacyTail(child.id, id, seen, max);
+          if (pending !== null) return { done: false, indexed: 0, cursor: pending };
         }
         break;
       }
@@ -903,34 +928,59 @@ export class VaultLock extends DurableObject<Env> {
       }
       this.#registerManifest(link);
     }
+    if (tail === null && cursor === null && child?.parent === null) {
+      this.#setMeta("gc_tail", boundary(child.id, null));
+    }
     return { done: cursor === null, indexed: batch.length, cursor };
   }
 
-  /** Flat retention used to leave no receipt. Only adopt a missing ordinary parent
-   * when the walk accounts for every remaining manifest. An extra object might be
-   * an orphan, but it could just as well be history on the far side of a break.
-   * Never infer this a second time for a chain whose end we already know. */
-  async #adoptLegacyTail(id: string, parent: string, chain: ReadonlySet<string>): Promise<void> {
+  /** Flat retention left no receipt. A failed commit or interrupted splice can
+   * leave objects outside the walk, but an older survivor behind a genuine break
+   * must never be collected. Re-list each time; only reuse an object's own
+   * parent when its registered ETag still matches. Return the first unchecked
+   * extra at the budget, without certifying the cut or advancing the chain. */
+  async #adoptLegacyTail(
+    id: string, parent: string, chain: ReadonlySet<string>, max: number
+  ): Promise<string | null> {
     const generation = this.#meta("gc_generation");
     const head = this.#storedHead();
     if (this.#meta("gc_tail") !== null) throw new Error(`unexpected missing parent ${parent} of ${id}`);
+    const extras = new Map<string, string | null>();
+    let remaining = Math.min(max, MAX_LEGACY_EXTRA_READS);
     let cursor: string | undefined;
     do {
       const page = await this.env.VAULT.list({ prefix: "manifests/", cursor });
       for (const obj of page.objects) {
         const key = obj.key.slice("manifests/".length, -".json".length);
-        if (!obj.key.endsWith(".json") || !chain.has(key)) {
-          throw new Error(`missing parent ${parent} leaves unexplained manifests in R2; refusing GC`);
+        if (!obj.key.endsWith(".json") || !ULID_RE.test(key) || key === parent) {
+          throw new Error(`unexpected manifest ${obj.key} while reconciling missing parent ${parent}`);
         }
+        if (chain.has(key)) continue;
+        const receipt = this.ctx.storage.sql.exec<{ original_parent: string | null }>(
+          "SELECT original_parent FROM manifest_ids WHERE id = ? AND original_etag = ?", key, obj.etag
+        ).toArray()[0];
+        if (receipt !== undefined) {
+          extras.set(key, receipt.original_parent);
+          continue;
+        }
+        if (remaining-- === 0) return key;
+        const link = await this.#readChainLink(key).catch((cause: unknown) => {
+          throw new Error(`cannot verify extra manifest ${key}; refusing GC`, { cause });
+        });
+        if (link === null || link.etag !== obj.etag) throw new Error(`extra manifest ${key} changed during reconciliation`);
+        this.#registerManifest(link);
+        extras.set(key, link.parent);
       }
       cursor = page.truncated ? page.cursor : undefined;
     } while (cursor !== undefined);
+    verifyExtras(chain, parent, extras);
     if (generation !== this.#meta("gc_generation") || head !== this.#storedHead() ||
         this.#gcLeaseUntil() > Date.now()) throw new Error("chain moved during legacy reconciliation");
     this.ctx.storage.transactionSync(() => {
       this.#registerId(parent);
       this.#setMeta("gc_tail", boundary(id, parent));
     });
+    return null;
   }
 
   async #advanceGcIndex(maxManifests: number): Promise<GcIndexProgress> {
@@ -965,7 +1015,9 @@ export class VaultLock extends DurableObject<Env> {
         if (parentId !== null) {
           // A fresh migration has only indexed descendants of the authoritative head.
           const rows = this.ctx.storage.sql.exec<{ id: string }>("SELECT id FROM manifest_index");
-          await this.#adoptLegacyTail(older.id, parentId, new Set(rows.toArray().map((r) => r.id)));
+          const chain = new Set(rows.toArray().map((r) => r.id));
+          const pending = await this.#adoptLegacyTail(older.id, parentId, chain, maxManifests);
+          if (pending !== null) return { done: false, indexed, cursor: pending };
         }
         this.ctx.storage.transactionSync(() => {
           if (older.parent === null) this.#setMeta("gc_tail", boundary(older.id, null));
@@ -1142,8 +1194,9 @@ export class VaultLock extends DurableObject<Env> {
         if (child === undefined) throw new Error(`head manifest ${cursor} is missing from R2 and the GC index`);
         // A splice promises its parent was kept; finding it collected is corruption.
         if (child.splice_parent !== null) throw new Error(`splice parent ${cursor} is missing from R2 and the GC index`);
-        await this.#adoptLegacyTail(child.id, cursor, visited);
-        break;
+        // Legacy reconciliation is bounded and serialized in advanceGcIndex.
+        // Planning must never infer another cut or spend a second read budget.
+        throw new Error(`unexpected missing parent ${cursor} of ${child.id}`);
       }
       visited.add(row.id);
       chainEtags.push({ id: row.id, etag: row.etag });
