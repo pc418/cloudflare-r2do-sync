@@ -42,14 +42,16 @@ export class FakeVault implements VaultAdapter {
     return new TextDecoder().decode(f.data);
   }
 
-  async write(path: string, bytes: Uint8Array): Promise<void> {
+  async write(path: string, bytes: Uint8Array, check?: () => Promise<void>): Promise<void> {
+    if (check) await check();
     this.writes.push(path);
     this.files.set(path, { data: bytes.slice(), mtime: this.nextMtime++ });
     this.#addFolders(path);
   }
 
-  async remove(path: string): Promise<void> {
+  async remove(path: string, check?: () => Promise<void>): Promise<void> {
     if (!this.files.has(path)) throw new Error(`no such file: ${path}`);
+    if (check) await check();
     this.removes.push(path);
     this.files.delete(path);
   }
@@ -285,7 +287,7 @@ export class FakeServer implements SyncApiLike {
 
   async getBlob(hash: string): Promise<Uint8Array> {
     const bytes = this.blobs.get(hash);
-    if (!bytes) throw new Error(`unknown blob ${hash}`);
+    if (!bytes) throw new ApiError(`unknown blob ${hash}`, 404, "not_found");
     this.downloads.push(hash);
     this.beforeGetBlob?.(hash);
     return bytes;

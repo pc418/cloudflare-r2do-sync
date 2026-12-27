@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { FileChangedError, SyncEngine } from "../src/sync";
+import { SyncEngine } from "../src/sync";
 import { VaultCrypto } from "../src/crypto";
 import { describePass, entryFromResult } from "../src/log";
 import { FakeServer, FakeStore, FakeVault } from "./fakes";
@@ -325,16 +325,12 @@ describe("case aliases", () => {
 
   it("preserves an edit to a paired path during a remote download", async () => {
     await pair();
-    const head = await server.seedRemoteCommit({ [remote]: "peer" });
+    await server.seedRemoteCommit({ [remote]: "peer" });
     const fetch = server.getBlob.bind(server);
     vi.spyOn(server, "getBlob").mockImplementationOnce(async (hash) => {
       disk.set(local, "edited during download");
       return fetch(hash);
     });
-    const result = await engine.sync().catch((error: unknown) => error);
-    expect(disk.text(local)).toBe("edited during download");
-    expect(result).toBeInstanceOf(FileChangedError);
-    expect(server.head).toBe(head);
     const retry = await engine.sync();
     expect(retry.conflicts).toHaveLength(1);
     expect([disk.text(local), disk.text(retry.conflicts[0])].sort()).toEqual([
@@ -352,9 +348,6 @@ describe("case aliases", () => {
         return "apply-remote";
       },
     });
-    const result = await guarded.sync().catch((error: unknown) => error);
-    expect(disk.text(local)).toBe("edited during approval");
-    expect(result).toBeInstanceOf(FileChangedError);
     await guarded.sync();
     expect(Object.keys(headFiles())).toEqual([local]);
     expect(disk.text(local)).toBe("edited during approval");
@@ -372,9 +365,6 @@ describe("case aliases", () => {
       if (hash === store.state?.files["Note.md"].h) disk.set("note.md", "first\nmiddle\nNEW\n");
       return fetch(hash);
     });
-    const result = await engine.sync().catch((error: unknown) => error);
-    expect(disk.text("note.md")).toBe("first\nmiddle\nNEW\n");
-    expect(result).toBeInstanceOf(FileChangedError);
     await engine.sync();
     expect(disk.text("note.md")).toBe("FIRST\nmiddle\nNEW\n");
   });

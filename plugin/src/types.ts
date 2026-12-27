@@ -186,10 +186,10 @@ export interface VaultAdapter {
   /** Metadata for one journaled path, or null when it no longer exists. */
   stat(path: string): Promise<VaultFile | null>;
   read(path: string): Promise<Uint8Array>;
-  /** Creates or overwrites a file, making parent folders as needed. */
-  write(path: string, bytes: Uint8Array): Promise<void>;
-  /** Removes a file. Implementations should trash rather than destroy where they can. */
-  remove(path: string): Promise<void>;
+  /** Run check after parent creation, immediately before replacing the destination. */
+  write(path: string, bytes: Uint8Array, check?: () => Promise<void>): Promise<void>;
+  /** Run check immediately before trashing, including before any fallback attempt. */
+  remove(path: string, check?: () => Promise<void>): Promise<void>;
   /**
    * Removes a folder only when a fresh listing shows it truly empty (no files, no subfolders).
    * Returns whether it removed. Destroys nothing: an empty folder has no content to lose.

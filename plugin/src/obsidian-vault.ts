@@ -86,10 +86,11 @@ export class ObsidianVault implements VaultAdapter {
     return new Uint8Array(await this.app.vault.adapter.readBinary(path));
   }
 
-  async write(path: string, bytes: Uint8Array): Promise<void> {
+  async write(path: string, bytes: Uint8Array, check?: () => Promise<void>): Promise<void> {
     const existing = await this.app.vault.adapter.stat(path);
     if (existing?.type === "folder") throw new Error(`not a file: ${path}`);
     await this.#ensureFolder(path);
+    if (check) await check();
     await this.app.vault.adapter.writeBinary(path, bytes.slice().buffer);
   }
 
@@ -114,10 +115,12 @@ export class ObsidianVault implements VaultAdapter {
   }
 
   /** Trashed, not destroyed: a deletion pulled from another device stays recoverable. */
-  async remove(path: string): Promise<void> {
+  async remove(path: string, check?: () => Promise<void>): Promise<void> {
     const stat = await this.app.vault.adapter.stat(path);
     if (stat?.type !== "file") throw new Error(`not a file: ${path}`);
+    if (check) await check();
     if (!(await this.app.vault.adapter.trashSystem(path))) {
+      if (check) await check();
       await this.app.vault.adapter.trashLocal(path);
     }
   }
