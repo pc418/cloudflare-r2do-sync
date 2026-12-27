@@ -2553,7 +2553,9 @@ export class SyncEngine {
       switch (a.plan) {
         case "delete-local":
           pull.push({ path: a.diskPath, action: "delete" });
-          delete finalFiles[a.path];
+          // A deleted remote key has only a planning alias. Publication
+          // uses the surviving disk name until this removal takes effect.
+          delete finalFiles[paths.aliases[a.path] ? a.path : a.diskPath];
           break;
         case "take-theirs":
           pull.push({ path: a.diskPath, action: "write" });

@@ -427,3 +427,15 @@ it("previews the actual parked file of a paired binary conflict", async () => {
   expect(preview.push).toEqual([{ path: copy, action: "add" }]);
   expect(preview.pull).toEqual([{ path: local, action: "write" }, { path: copy, action: "write" }]);
 });
+
+it.each(["delete", "move"])("does not preview republishing the disk alias after a remote %s", async kind => {
+  await pair();
+  engine = device({ protectPercent: 100 });
+  await server.seedRemoteCommit(kind === "move" ? { "new.png": "abc" } : {});
+  const preview = await engine.preview();
+  const pass = await engine.sync({ fullScan: true });
+  expect(pass.status).toBe("pulled");
+  expect(disk.files.has(local)).toBe(false);
+  expect(pass.pushedChanges).toEqual([]);
+  expect(preview.push).toEqual([]);
+});
