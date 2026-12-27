@@ -452,7 +452,7 @@ describe("bounded and fenced", () => {
     expect(report.deletedManifests).toBe(0);
     expect(report.splicesApplied).toBe(0);
     expect(report.retainedManifests).toBe(days);
-  });
+  }, 60_000); // 50 serial commits through the Worker before the first sweep.
 
   it("keeps committing normally once history has been thinned", async () => {
     const now = Date.now() + MINUTE;
@@ -611,7 +611,7 @@ describe("pruning the oldest retained snapshot", () => {
     expect(await splices()).toHaveLength(1);
     const real = env.VAULT;
     const failing = new Proxy(real, {
-      get(bucket, prop) {
+      get(bucket, prop): unknown {
         if (prop === "delete") return async (keys: string[]) => {
           if (when === "after") await bucket.delete(keys);
           throw new Error("interrupted");
