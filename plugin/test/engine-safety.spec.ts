@@ -149,6 +149,42 @@ describe("pull destinations", () => {
 });
 
 describe("remote-only entries", () => {
+  it.each(["push-only", "push-conflict", "oversized"])(
+    "keeps unrelated edits incremental with a persistent %s entry", async kind => {
+      peer.set("p.bin", "remote");
+      await other.sync();
+      const remote = head()["p.bin"];
+      disk.set("quiet.md", "unchanged");
+      if (kind === "push-conflict") disk.set("p.bin", "local");
+      if (kind === "oversized") disk.set("p.bin", "x".repeat(1025));
+      const engine = device({ mode: kind === "oversized" ? "two-way" : "push-only" });
+      const first = await engine.sync();
+      const carried = kind === "push-conflict" ? first.conflicts[0] : "p.bin";
+      expect(head()[carried]).toEqual(remote);
+
+      for (const edit of ["one", "two"]) {
+        disk.reads.length = 0;
+        disk.set("active.md", edit);
+        engine.markDirty(["active.md"]);
+        expect((await engine.sync()).status).toBe("committed");
+        expect(head()[carried]).toEqual(remote);
+        expect(server.blobs.get(head()["active.md"].h)).toEqual(new TextEncoder().encode(edit));
+        expect(disk.reads).not.toContain("quiet.md");
+      }
+
+      if (kind === "oversized") {
+        disk.set("p.bin", "local");
+        engine.markDirty(["p.bin"]);
+        const result = await engine.sync();
+        expect(result.conflicts).toHaveLength(1);
+        expect([disk.text("p.bin"), disk.text(result.conflicts[0])].sort()).toEqual(["local", "remote"]);
+      } else {
+        await device().sync();
+        expect(disk.text(carried)).toBe("remote");
+      }
+    }
+  );
+
   it("preserves a snapshot-only case collision across a failed commit and restart", async () => {
     peer.set("note.md", "remote");
     await other.sync();

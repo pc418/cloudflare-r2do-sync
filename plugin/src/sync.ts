@@ -1115,9 +1115,10 @@ export class SyncEngine {
       !forceKeepLocal &&
       !requestedScan.fullScan &&
       requestedScan.dirtyPaths.length > 0 &&
-      state.inventory !== undefined && state.remoteOnly !== undefined &&
-      !state.remoteOnly.some(path => !this.#notScanned(path)) &&
-      !ambiguousJournal(requestedScan.dirtyPaths, state.inventory) &&
+      state.inventory !== undefined && state.remoteOnly !== undefined && !state.pendingPull &&
+      !ambiguousJournal(
+        requestedScan.dirtyPaths, state.inventory, state.remoteOnly.filter(path => !this.#notScanned(path))
+      ) &&
       // A rebuilt engine can inherit inventory from a wider scan policy.
       // Do not seed its disk map with a spelling it can no longer pair.
       Object.entries(baseAliases).every(([path, disk]) =>
@@ -1128,7 +1129,7 @@ export class SyncEngine {
         incrementalScan
           ? {
               dirtyPaths: requestedScan.dirtyPaths,
-              baseFiles: toDisk(this.#scannedEntries(state.files), baseAliases),
+              baseFiles: toDisk(this.#scannedEntries(state), baseAliases),
               baseLines: diskLines,
               baseInventory: state.inventory!,
             }
@@ -1210,8 +1211,10 @@ export class SyncEngine {
 
       const pushOnly = this.#mode === "push-only" && !forceKeepLocal;
       const reconcile = this.#state ?? state;
+      // With remote-only paths the inventory survives only in this engine, under
+      // the same policy. An unrelated edit need not reconcile them again.
       if (serverHead !== null && (serverHead !== baseHead ||
-        (!forceKeepLocal && this.#needsPlan(reconcile, serverHead)))) {
+        (!forceKeepLocal && !incrementalScan && this.#needsPlan(reconcile, serverHead)))) {
         // A pass that touches the remote is a full audit from here on, and that has to include
         // the snapshot the plan is built from — not just the one that gets published. An
         // event journal describes edits, not the whole vault, so its `skipped` list covers
@@ -1393,6 +1396,11 @@ export class SyncEngine {
       const local = pushCandidate ?? await buildSnapshot();
       const { files, skipped, inventory } = local;
       let paths = this.#casePaths(baseFiles, local, previous, { matched });
+      if (incrementalScan) {
+        // These entries were never disk inputs to the journal. Carry them
+        // verbatim until a relevant event, full audit or change of head.
+        for (const path of state.remoteOnly!) paths.skippedPaths.add(path);
+      }
       // A skipped path that became eligible during the pull has not been
       // reconciled. Never let the publication scan spend it as an edit/delete.
       if (skippedDuringPlan && !forceKeepLocal) {
@@ -2317,10 +2325,11 @@ export class SyncEngine {
     };
   }
 
-  #scannedEntries(files: Record<string, FileEntry>): Record<string, FileEntry> {
+  #scannedEntries(state: SyncState): Record<string, FileEntry> {
     const scanned = pathMap<FileEntry>();
-    for (const [path, entry] of Object.entries(files)) {
-      if (!this.#notScanned(path)) scanned[path] = entry;
+    const remoteOnly = new Set(state.remoteOnly);
+    for (const [path, entry] of Object.entries(state.files)) {
+      if (!remoteOnly.has(path) && !this.#notScanned(path)) scanned[path] = entry;
     }
     return scanned;
   }
@@ -3824,13 +3833,17 @@ function indexByBlob(files: Record<string, FileEntry>): Map<string, string> {
 
 /** A stat can succeed under both names of a single file. Only a listing tells us
  * whether a folded collision represents one real directory entry or several. */
-function ambiguousJournal(dirty: string[], inventory: Record<string, VaultFile>): boolean {
+function ambiguousJournal(
+  dirty: string[], inventory: Record<string, VaultFile>, remoteOnly: string[]
+): boolean {
   const names = new Map<string, string>();
   for (const path of dirty) {
     const fold = foldPath(path);
     if (names.has(fold)) return true;
     names.set(fold, path);
   }
+  // A previously skipped or absent file may now be eligible, under either spelling.
+  if (remoteOnly.some(path => names.has(foldPath(path)))) return true;
   return Object.keys(inventory).some((path) => {
     const dirtyPath = names.get(foldPath(path));
     return dirtyPath !== undefined && dirtyPath !== path;
