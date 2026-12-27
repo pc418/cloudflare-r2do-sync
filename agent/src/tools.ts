@@ -474,6 +474,7 @@ async function runTool(
       let result = optionalIndex(() =>
         !regex && index?.isCurrent(key) ? index.query(plan) : undefined
       );
+      const extraIndexedHit = result?.more === true;
       if (result === undefined) {
         result = await search(ctx.view, files, plan);
         if (index !== undefined && generation !== undefined) {
@@ -504,13 +505,13 @@ async function runTool(
       const body = result.hits
         .map((hit) => `${hit.path}:${hit.line}\n${hit.context.map((l) => `    ${l}`).join("\n")}`)
         .join("\n\n");
-      const note =
-        completeIndex
-          ? `\n\n(all ${result.scanned} searched${result.more ? "; more matches than returned — raise max_results" : ""})`
-          : result.more
-            ? `\n\n(${result.scanned}/${result.candidates} searched, budget hit)`
-            : `\n\n(${result.scanned} searched)`;
-      return `${result.hits.length} match(es):\n\n${body}${note}`;
+      const coverage = completeIndex
+        ? `all ${result.scanned} searched`
+        : result.more
+          ? `${result.scanned}/${result.candidates} searched, budget hit`
+          : `${result.scanned} searched`;
+      const extra = extraIndexedHit ? "; more matches than returned — raise max_results" : "";
+      return `${result.hits.length} match(es):\n\n${body}\n\n(${coverage}${extra})`;
     }
 
     case "read": {

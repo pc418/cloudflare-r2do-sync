@@ -17,8 +17,8 @@ async function fixture(sql: SqlStorage, text = "ÉCOLE") {
   const api = new SyncApi({ baseUrl: "https://vault.test", token: "t", http: vault.http });
   const view = new VaultView({ api, writeApi: api, crypto });
   const writer = new VaultWriter({ view, device: "agent" });
-  const search = (query = "école", max_results = 20) =>
-    callTool("search", { query, max_results }, { view, index, writable: true, enqueue: (op) => writer.seal([op])[0] });
+  const search = (query = "école", max_results = 20, scope: { folder?: string; glob?: string } = {}) =>
+    callTool("search", { query, max_results, ...scope }, { view, index, writable: true, enqueue: (op) => writer.seal([op])[0] });
   return { index, vault, view, writer, search, crypto };
 }
 
@@ -56,6 +56,32 @@ describe("search coverage", () => {
   it("never counts oversized text as searched", () => run(async (sql) => {
     const { search } = await fixture(sql, "x".repeat(MAX_FILE_BYTES + 1));
     for (let i = 0; i < 2; i++) expect(await search()).toContain("0/1 searched, budget hit");
+  }));
+
+  it("counts only the scoped notes reached before the index stops at an extra hit", () => run(async (sql) => {
+    const { vault, crypto, search } = await fixture(sql);
+    await seed(vault, crypto, {
+      "a.md": "outside",
+      "in/a.md": "no hit",
+      "in/b.md": "match\nmatch",
+      "in/c.md": "match",
+    });
+    await search();
+    vault.requests.length = 0;
+    const limited = await search("match", 1, { folder: "in" });
+    expect(limited).toContain("in/b.md:1");
+    expect(limited).toContain("2/3 searched");
+    expect(limited).toContain("more matches");
+    expect(await search("match", 3, { glob: "in/**" })).toContain("all 3 searched");
+    expect(vault.requests.some((r) => r.includes("/api/blobs/"))).toBe(false);
+  }));
+
+  it("does not count other folders as coverage for an oversized note", () => run(async (sql) => {
+    const { vault, crypto, search } = await fixture(sql);
+    await seed(vault, crypto, { "outside.md": "match", "in/big.md": "x".repeat(MAX_FILE_BYTES + 1) });
+    for (let i = 0; i < 2; i++) {
+      expect(await search("match", 1, { folder: "in" })).toContain("0/1 searched, budget hit");
+    }
   }));
 
   it("reports a coverage gap through a transient outage and retries the same hash", () => run(async (sql, state) => {

@@ -78,7 +78,7 @@ export function contextLines(lines: string[], index: number, context: number): s
 
 export interface SearchResult {
   hits: SearchHit[];
-  /** Notes actually looked at: read over the network for a scan, held in SQLite for an index. */
+  /** In-scope notes reached by the scan or the indexed substring search. */
   scanned: number;
   /**
    * External subrequests this spent on blobs — **attempts**, not successes.
@@ -88,14 +88,12 @@ export interface SearchResult {
    * that was already used. Zero for an index query, which touches the network not at all.
    */
   spent: number;
-  /** Notes eligible to be looked at. For an index that is the whole indexed vault. */
+  /** Text candidates in the requested folder and glob, including skipped notes. */
   candidates: number;
   /** True when the budget or the result cap stopped it before the vault ran out. */
   more: boolean;
   /**
-   * Which path answered. The two have genuinely different coverage — a scan sees a budget's
-   * worth, an index sees everything it holds — so a result that could not say which one it
-   * came from could not honestly describe its own completeness.
+   * Only the index can claim whole-scope coverage beyond the scan budget.
    */
   source: "scan" | "index";
 }

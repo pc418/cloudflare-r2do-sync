@@ -239,16 +239,25 @@ export class SearchIndex {
       `%${escapeLike(fold(plan.query))}%`
     );
     const hits: SearchHit[] = [];
-    let more = false;
+    let stoppedAt: string | undefined;
     for (const row of rows) {
       if (!plan.includes(row.path)) continue;
       if (collectLines(plan, hits, row.path, row.content)) {
-        more = true;
+        stoppedAt = row.path;
         break;
       }
     }
-    const total = this.#rowCount();
-    return { hits, scanned: total, spent: 0, candidates: total, more, source: "index" };
+    // LIKE also searched nonmatching notes up to the cutoff. Count paths in
+    // the same SQLite order, without reading any more note bodies.
+    let candidates = 0;
+    let scanned = 0;
+    for (const { path } of this.#sql.exec<{ path: string }>("SELECT path FROM notes ORDER BY path")) {
+      if (!plan.includes(path)) continue;
+      candidates++;
+      if (path === stoppedAt) scanned = candidates;
+    }
+    const more = stoppedAt !== undefined;
+    return { hits, scanned: more ? scanned : candidates, spent: 0, candidates, more, source: "index" };
   }
 }
 
