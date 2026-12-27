@@ -2422,9 +2422,17 @@ export class SyncEngine {
       const dependent = new Set([...blockers.values()].flatMap(group => group.removals));
       const independent = indexes.filter(i => !dependent.has(i) && !blockers.has(todo[i]));
       await mapPool(independent.filter(i => !todo[i].after), this.#lanes, execute);
-      // Directory removals are strictly serial. A second child can share
-      // the same blocking parent, already cleared by the first child.
-      for (const i of indexes) if (blockers.has(todo[i])) await execute(i);
+      // A sibling cannot clear a shared parent until the move that
+      // owns its removal has fetched or staged the parent's bytes.
+      const first: number[] = [];
+      const rest: number[] = [];
+      for (const i of indexes) {
+        const group = blockers.get(todo[i]);
+        if (!group) continue;
+        const ownsRemoval = group.removals.some(j => todo[j].after?.disk === todo[i].diskPath);
+        (ownsRemoval ? first : rest).push(i);
+      }
+      for (const i of [...first, ...rest]) await execute(i);
       await mapPool(independent.filter(i => todo[i].after), this.#lanes, execute);
     } catch (error) {
       // The pool failure is the pass's error; a prune failure on the way out must not displace it.

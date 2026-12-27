@@ -518,3 +518,18 @@ it("refuses to clear a blocking directory over an excluded child", async () => {
   expect(adapter.systemTrash).toEqual([]);
   expect(adapter.rmdirCalls).toEqual([]);
 });
+
+it.each(["original", "edited"])("clears a shared file blocker through the move destination first (%s)", async text => {
+  const adapter = new FakeDataAdapter();
+  const api = new FakeServer();
+  const engine = new SyncEngine({ vault: vault(adapter), api, store: new FakeStore(), lanes: 1,
+    deviceName: "phone", protectPercent: 100 });
+  adapter.addFile("D", "original");
+  await engine.sync();
+  adapter.addFile("D", text);
+  await api.seedRemoteCommit({ "D/a": "new", "D/z": "original" });
+  await engine.sync();
+  expect((await vault(adapter).list()).map(item => item.path)).toEqual(["D/a", "D/z"]);
+  expect(new TextDecoder().decode(await adapter.readBinary("D/z"))).toBe(text);
+  expect(new TextDecoder().decode(await adapter.readBinary("D/a"))).toBe("new");
+});
