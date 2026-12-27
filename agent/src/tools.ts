@@ -307,6 +307,13 @@ const asString = (args: Record<string, unknown>, key: string, required = true): 
     return "";
   }
   if (typeof value !== "string") throw new VaultError(`"${key}" must be a string`);
+  // UTF-8 has no form for an unpaired surrogate: the encoder would store U+FFFD in its place,
+  // and as an anchor it would match half of a character.
+  if (/[\uD800-\uDFFF]/u.test(value)) {
+    throw new VaultError(
+      `"${key}" contains half of a character (an unpaired UTF-16 surrogate). Send it again with the whole character.`
+    );
+  }
   return value;
 };
 

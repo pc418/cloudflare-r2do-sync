@@ -412,8 +412,7 @@ export class VaultWriter {
             `"old_text" is empty, so there is nothing to find. Give the exact text to replace.`
           );
         }
-        // A lone UTF-16 surrogate must not match half of a code point.
-        const first = /[\uD800-\uDFFF]/u.test(op.oldText) ? -1 : current.indexOf(op.oldText);
+        const first = current.indexOf(op.oldText);
         // Zero still fails loud in both modes. "Replace every one of them" is not an answer to
         // "there are none of them", and silently succeeding would report an edit that no
         // subsequent read could find.

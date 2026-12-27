@@ -261,10 +261,17 @@ describe("lossless note mutations", () => {
     expect(await view.read((await view.snapshot()).files[path])).toEqual(encode(`price: ${replacement}!`));
   });
 
-  it("never matches just one half of an emoji", async () => {
-    const { ctx } = await build({ [path]: "😀" });
-    await expect(callTool("edit", { path, old_text: "\uD83D", new_text: "X" }, ctx))
-      .rejects.toThrow(/does not appear/);
+  it("refuses half of an emoji in every field, and changes nothing", async () => {
+    const { ctx, view } = await build({ [path]: "😀" });
+    const half = "\uD83D";
+    const refused = /contains half of a character/;
+    await expect(callTool("edit", { path, old_text: half, new_text: "X" }, ctx)).rejects.toThrow(refused);
+    await expect(callTool("edit", { path, old_text: "😀", new_text: half }, ctx)).rejects.toThrow(refused);
+    await expect(callTool("append", { path, text: `a${half}` }, ctx)).rejects.toThrow(refused);
+    await expect(callTool("append", { path: `${half}.md`, text: "a" }, ctx)).rejects.toThrow(refused);
+    expect(await view.read((await view.snapshot()).files[path])).toEqual(encode("😀"));
+    await callTool("append", { path, text: "😀" }, ctx);
+    expect(await view.read((await view.snapshot()).files[path])).toEqual(encode("😀\n😀"));
   });
 
   it("counts overlaps for uniqueness but replaces non-overlapping matches in all mode", async () => {
