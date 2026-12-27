@@ -57,6 +57,21 @@ describe("PUT /api/blobs/:hash", () => {
     expect(puts).toBe(1);
   });
 
+  it("only classifies a streamed R2 BadDigest as a checksum failure", async () => {
+    const hash = await sha256hex("payload");
+    const upload = (error: Error) => {
+      const fake = { VAULT: { put(): never { throw error; } } } as unknown as Env;
+      const req = new Request(BASE, { method: "PUT", body: "payload" });
+      req.headers.set("content-length", String(33 * 1024 * 1024));
+      return putBlobDirect(fake, hash, req);
+    };
+    const outage = new Error("R2 unavailable (10001)");
+    await expect(upload(outage)).rejects.toBe(outage);
+    await expect(upload(new Error("BadDigest (10037)"))).resolves.toMatchObject({
+      ok: false, code: "hash_mismatch",
+    });
+  });
+
   it("stores a blob under its verified hash", async () => {
     const content = "hello vault";
     const h = await putBlob(token, content);

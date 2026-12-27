@@ -63,7 +63,10 @@ export async function putBlob(env: Env, hash: string, request: Request): Promise
     });
     return { ok: true, existed: stored === null };
   } catch (e) {
-    return { ok: false, code: "hash_mismatch", message: e instanceof Error ? e.message : String(e) };
+    // The R2 binding appends its numeric code in parentheses. Only BadDigest
+    // establishes a mismatch; storage faults must stay retryable.
+    if (!(e instanceof Error && e.message.endsWith("(10037)"))) throw e;
+    return { ok: false, code: "hash_mismatch", message: e.message };
   }
 }
 
