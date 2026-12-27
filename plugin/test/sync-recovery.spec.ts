@@ -701,6 +701,37 @@ describe("a pass that never settled", () => {
     expect(headCalls()).toBe(1);
   });
 
+  it("runs a restored edit when its interrupted pass starts a cooldown on reload", async () => {
+    fakeClock();
+    const disk = new Map([[RECORD_PATH, JSON.stringify(storedRecovery({ streak: 2 }))]]);
+    const state = { lastSyncedHead: "01HEAD", keyId: null, files: {}, inventory: {}, remoteOnly: [] };
+    const first = boot(data({ intervalMinutes: 0, syncOnStartup: false }, { state }), disk);
+    await first.plugin.onload();
+    layoutReady(first.app);
+    first.server.hold = new Promise<void>(() => {});
+    first.app.vault.fire("modify", { path: PATHS[0] });
+    await elapse(DEBOUNCE_MS);
+    await until(() => headCalls() === 1, "the event pass to reach the server");
+    const saved = dataJsonOf(first);
+    const interrupted = new Map(disk);
+    first.plugin.onunload();
+    requestUrlMock.calls.length = 0;
+
+    const next = boot(saved, interrupted);
+    await next.plugin.onload();
+    layoutReady(next.app);
+    expect(record(interrupted).streak).toBe(3);
+    await vi.advanceTimersByTimeAsync(record(interrupted).cooldown!.until - Date.now() - 1);
+    expect(headCalls()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(headCalls()).toBe(1);
+    await until(() => completedPasses(next) === 1, "the restored edit to sync");
+    await elapse(DEBOUNCE_MS * 2);
+    expect(headCalls()).toBe(1);
+    expect(next.vault.reads).toContain(PATHS[1]);
+    expect(commitCalls()).toBe(1);
+  });
+
   it("remembers a refused edit across restart and discharges it only once", async () => {
     fakeClock();
     const { device, disk } = await launchCoolingDown({ intervalMinutes: 0, syncOnStartup: false });

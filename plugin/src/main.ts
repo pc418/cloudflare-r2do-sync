@@ -820,7 +820,10 @@ export default class LogSyncPlugin extends Plugin {
   #resumeWork(): void {
     if (!this.#layoutReady || this.#unloaded || this.#needsConsent()) return;
     if (this.#cooldownOwed) this.#armOwedPass();
-    else if (this.#eventOwed && !this.automaticSyncPaused) this.#scheduler?.notifyChange();
+    else if (this.#eventOwed) {
+      if (this.automaticSyncPaused) this.#oweAfterCooldown();
+      else this.#scheduler?.notifyChange();
+    }
   }
 
   /**
