@@ -27,6 +27,7 @@ import {
   handoffPath,
   handoffPending,
   localBin,
+  lookupSubdomain,
   renderRestDeployCheck,
   resolveDeploymentEnv,
   resolveDeploymentRequest,
@@ -78,16 +79,6 @@ export function workerHandoffSection({ url, adminToken, adminTokenKept, bucket, 
     `  Add a device:  node scripts/access-token.mjs${deploymentName ? ` --vault ${deploymentName}` : ""}`,
     "",
   ].join("\n");
-}
-
-// Only Cloudflare's explicit no-subdomain response permits registration (the
-// same 10007 that Wrangler checks). Missing fields are not negative evidence.
-export async function lookupSubdomain(cf) {
-  const res = await cf("/workers/subdomain");
-  if (res.status === 404 && res.body?.errors?.[0]?.code === 10007) return null;
-  const value = res.body?.result?.subdomain;
-  if (res.status !== 200 || !value || !/^[a-z0-9-]+$/.test(value)) throw cloudflareFailure("subdomain", res);
-  return value;
 }
 
 // Both callers take the deployment lock before reading state and keep it

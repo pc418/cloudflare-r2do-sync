@@ -711,7 +711,7 @@ test("the handover issues tokens for the selected vault", async () => {
 });
 
 test("only definite subdomain absence permits registration", async () => {
-  const { lookupSubdomain } = await import("./deploy.mjs");
+  const { lookupSubdomain } = await import("./setup-lib.mjs");
   const lookup = (status, body) => lookupSubdomain(async () => ({ status, body }));
   for (const status of [200, 403, 404, 429, 500]) await assert.rejects(lookup(status, {}), /subdomain/);
   assert.equal(await lookup(404, { errors: [{ code: 10007 }] }), null);

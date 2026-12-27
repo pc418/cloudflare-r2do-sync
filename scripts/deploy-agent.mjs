@@ -25,12 +25,12 @@ import {
   listAccessTokens,
   normalizeWorkerUrl,
   localBin,
+  lookupSubdomain,
   upsertEnvFile,
   waitForHealth,
   withDeployLock,
   writeHandoff,
 } from "./setup-lib.mjs";
-import { lookupSubdomain } from "./deploy.mjs";
 import { parseMasterKey, openEncryptedManifest } from "./restore.mjs";
 import { deploymentOwnership, loadWorkerDeployConfig, parseDeploymentName } from "./worker-config.mjs";
 

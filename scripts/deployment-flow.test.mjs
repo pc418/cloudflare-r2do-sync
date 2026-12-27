@@ -42,7 +42,7 @@ async function fixture(t) {
     });
     assert.equal(res.error, undefined);
     assert.doesNotMatch(res.stdout + res.stderr, /private-(admin|bearer|token)/);
-    assert.equal(existsSync(file("DEPLOY-CREDENTIALS.notes.txt.lock")), false);
+    assert.equal(existsSync(file("DEPLOY-CREDENTIALS.notes.txt.lock")), false, res.stderr);
     return res;
   };
   return { file, run, agent: () => loadEnvFile(root, ".env.agent.notes") };
@@ -91,7 +91,6 @@ test("setup and combined deploy hold the lock through publication and do not rei
   assert.equal(agent().READ_TOKEN_ID, "old-r");
   assert.equal(existsSync(file("revoked")), false);
 });
-
 
 test("an ambiguous PUT and a failed authenticated smoke test defer both retirements", async (t) => {
   for (const mode of ["uncertain", "auth-failure"]) {

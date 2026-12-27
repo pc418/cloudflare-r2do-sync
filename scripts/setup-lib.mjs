@@ -113,6 +113,16 @@ export function cloudflareFailure(step, detail) {
   return new Error([`FAIL [${step}]: ${status}`, ...lines].join("\n"));
 }
 
+// Only Cloudflare's explicit no-subdomain response permits registration (the
+// same 10007 that Wrangler checks). Missing fields are not negative evidence.
+export async function lookupSubdomain(cf) {
+  const res = await cf("/workers/subdomain");
+  if (res.status === 404 && res.body?.errors?.[0]?.code === 10007) return null;
+  const value = res.body?.result?.subdomain;
+  if (res.status !== 200 || !value || !/^[a-z0-9-]+$/.test(value)) throw cloudflareFailure("subdomain", res);
+  return value;
+}
+
 // Never truncate the last good copy or publish a secret through a pre-existing
 // inode. The random sibling stays on the same volume for atomic replacement.
 export function writeSecretFile(file, text) {
