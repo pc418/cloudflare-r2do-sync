@@ -139,6 +139,7 @@ import {
   LARGE_MD_BUTTON,
   message,
   endpointIdentity,
+  ConnectionHold,
 } from "./ui-common";
 import {
   MassChangeModal,
@@ -651,6 +652,7 @@ export default class LogSyncPlugin extends Plugin {
   #identity = 0;
   #credentials = this.#currentCredentials();
   #suspendedToken: PersistedData["suspendedToken"] = null;
+  #settingTab: LogSyncSettingTab | null = null;
 
   /** The address is being corrected, not necessarily a first-time setup. */
   get hasSuspendedToken(): boolean {
@@ -910,7 +912,8 @@ export default class LogSyncPlugin extends Plugin {
     // Keeps the relative time honest without a sync having to happen.
     this.registerInterval(window.setInterval(() => this.#renderStatus(), STATUS_REFRESH_MS));
 
-    this.addSettingTab(new LogSyncSettingTab(this.app, this));
+    this.#settingTab = new LogSyncSettingTab(this.app, this);
+    this.addSettingTab(this.#settingTab);
 
     this.addCommand({
       // No `hotkeys:` here on purpose — see hotkeys.ts. The settings tab offers a binding.
@@ -1948,6 +1951,7 @@ export default class LogSyncPlugin extends Plugin {
         const pullOnly = mayPullOnly && this.settings.syncMode === "two-way" &&
           await this.#engine.isEffectivelyEmpty();
         if (identity !== this.#identity || policy !== this.#consentPolicy()) continue;
+        const held = new ConnectionHold(this);
         const accepted = await new Promise<boolean>((resolve) => {
           new ConfirmModal(this.app, {
             title: pullOnly ? "Download the vault to this device?" : "Back up this vault before the first sync",
@@ -1960,7 +1964,8 @@ export default class LogSyncPlugin extends Plugin {
             onCancel: () => resolve(false),
           }).open();
         });
-        if (identity !== this.#identity) return stop;
+        // A refusal for a vault that is gone needs no word; an approval that did nothing does.
+        if (accepted ? !held.check() : held.stale) return stop;
         if (!accepted) {
           new Notice("R2DO Sync did not sync. It will ask again the next time you sync.", 8000);
           return stop;
@@ -2955,12 +2960,12 @@ export default class LogSyncPlugin extends Plugin {
   /** Opens the mandatory one-time backup gate for the current generated key. */
   #promptBackupKey(): void {
     if (this.#backupModalOpen || this.settings.masterKey.trim() === "") return;
-    const identity = this.#identity;
+    const held = new ConnectionHold(this);
     this.#backupModalOpen = true;
     new BackupKeyModal(this.app, {
       key: this.settings.masterKey,
       onSaved: async () => {
-        this.#checkIdentity(identity);
+        if (!held.check()) return;
         await this.#applyEncryptionTarget({
           mode: "encrypted",
           key: this.settings.masterKey,
@@ -2969,7 +2974,7 @@ export default class LogSyncPlugin extends Plugin {
         });
       },
       onClose: () => {
-        if (identity === this.#identity) this.#backupModalOpen = false;
+        if (!held.stale) this.#backupModalOpen = false;
       },
     }).open();
   }
@@ -3024,14 +3029,15 @@ export default class LogSyncPlugin extends Plugin {
       }
 
       this.#backupModalOpen = true;
+      const held = new ConnectionHold(this);
       new BackupKeyModal(this.app, {
         key: trimmedKey,
         onSaved: async () => {
-          this.#checkIdentity(identity);
+          if (!held.check()) return;
           await this.#applyEncryptionTarget({ mode, key: trimmedKey, backedUp: true, vaultSalt });
         },
         onClose: () => {
-          if (identity === this.#identity) this.#backupModalOpen = false;
+          if (!held.stale) this.#backupModalOpen = false;
         },
       }).open();
       return;
@@ -3885,7 +3891,9 @@ export default class LogSyncPlugin extends Plugin {
     // whether or not the engine behind it could be rebuilt.
     this.#restartAutoSyncTimer();
     await this.#finishRebuild(generation);
-    if (generation === this.#generation) this.#schedulePushSharedSettings();
+    if (generation !== this.#generation) return;
+    this.#schedulePushSharedSettings();
+    this.#settingTab?.connectionSettled();
   }
 }
 

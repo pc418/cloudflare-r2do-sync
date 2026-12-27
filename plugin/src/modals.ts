@@ -49,7 +49,7 @@ import {
   type SetupPayload,
 } from "./setup-link";
 import type LogSyncPlugin from "./main";
-import { message, endpointIdentity, markDestructive } from "./ui-common";
+import { ConnectionHold, message, endpointIdentity, markDestructive } from "./ui-common";
 
 /** What a pressed conflict-choice button says while it waits, and while it works. */
 const QUEUED_LABEL = "Waiting for the current sync…";
@@ -1751,12 +1751,15 @@ export class PassphraseKeyModal extends Modal {
 export class DeviceSetupModal extends Modal {
   #name = "phone";
   #token: string;
+  /** The token is read here and the address and key at export, so all must be of one vault. */
+  readonly #held: ConnectionHold;
 
   constructor(
     app: App,
     private readonly plugin: LogSyncPlugin
   ) {
     super(app);
+    this.#held = new ConnectionHold(plugin);
     // Default to sharing this device's token: the server uses tokens only to authenticate,
     // so one shared token works everywhere and rotation is mint-new + revoke-old. A
     // A separately named access token is the opt-in for individually locking out a lost device.
@@ -1826,6 +1829,10 @@ export class DeviceSetupModal extends Modal {
    * place is what keeps the link and the code from ever describing different vaults.
    */
   #payload(): SetupPayload | null {
+    if (!this.#held.check()) {
+      this.close();
+      return null;
+    }
     if (!this.plugin.settings.serverUrl) {
       new Notice("Set the server URL in settings first");
       return null;
@@ -1947,12 +1954,16 @@ export class DeviceSetupModal extends Modal {
 
 /** Mobile side of QR setup: confirm before overwriting settings. */
 export class ApplySetupModal extends Modal {
+  /** The window says what the link replaces; an answer to that covers nothing else. */
+  readonly #held: ConnectionHold;
+
   constructor(
     app: App,
     private readonly plugin: LogSyncPlugin,
     private readonly payload: SetupPayload
   ) {
     super(app);
+    this.#held = new ConnectionHold(plugin);
   }
 
   onOpen(): void {
@@ -1993,6 +2004,7 @@ export class ApplySetupModal extends Modal {
           .setCta()
           .onClick(async () => {
             this.close();
+            if (!this.#held.check()) return;
             try {
               await this.plugin.applySetup(this.payload);
             } catch (error) {

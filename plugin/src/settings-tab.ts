@@ -25,6 +25,7 @@ import { MAX_LANES, clampLanes } from "./pool";
 import { normalizeServerUrl, type SetupPayload } from "./setup-link";
 import type { SyncMode } from "./sync-policy";
 import {
+  ConnectionHold,
   dataResponsibility,
   isUnconfigured,
   configDirOf,
@@ -65,6 +66,11 @@ export const RESUME_AFTER_LOG_FAILURE_DESC =
   "Automatic sync stopped because the recovery record could not be read or written. " +
   "Resume retries it; an unreadable record is saved beside it before automatic sync resumes.";
 
+/** Under "Access token" while the token of the previous address is parked. */
+const TOKEN_PARKED_DESC =
+  "The server address changed, so this device sends nothing until you enter the token for the " +
+  "new address. Put the old address back and its token returns.";
+
 /**
  * Adds a show/hide toggle beside a masked field. Secrets stay hidden by default so they do
  * not end up in a screen share, but they have to be readable to be copied to a new device.
@@ -103,6 +109,15 @@ export class LogSyncSettingTab extends PluginSettingTab {
    */
   #pending: Array<() => void> = [];
 
+  /** For each field that waits for its blur, whether it holds something not taken yet. */
+  #edited: Array<() => boolean> = [];
+
+  /**
+   * The connection this drawing of the page belongs to. Null while no drawing is complete and
+   * on screen, which is when nothing may redraw it.
+   */
+  #held: ConnectionHold | null = null;
+
   /**
    * Why the mobile status-bar override could not be installed, or `null`. Kept across a
    * `display()` because the redraw that shows it is the one the failure triggered.
@@ -122,29 +137,73 @@ export class LogSyncSettingTab extends PluginSettingTab {
   }
 
   /**
+   * Whether the page still shows this device's connection. If not, the user is told, nothing
+   * is done, and the page is drawn again so that the next edit starts from what is true.
+   */
+  #current(held: ConnectionHold): boolean {
+    if (held.check()) return true;
+    if (held === this.#held) this.display();
+    return false;
+  }
+
+  /**
+   * The plugin has taken over a connection. A page that shows the previous one is drawn again,
+   * unless a field holds an edit: that one is refused, with the reason, when it is committed.
+   */
+  connectionSettled(): void {
+    if (this.#held?.stale === true && !this.#edited.some((edited) => edited())) this.display();
+  }
+
+  /**
+   * Takes a field's value when it loses focus, if it was edited and the page is still about
+   * the same connection. Returns the same step for the other moments that commit a field.
+   */
+  #onBlur(input: HTMLElement, edited: () => boolean, commit: () => void | Promise<void>): () => void {
+    const held = this.#drawing();
+    const run = (): void => {
+      if (edited() && this.#current(held)) void commit();
+    };
+    input.addEventListener("blur", run);
+    this.#edited.push(edited);
+    return run;
+  }
+
+  /** The hold of the drawing in progress. */
+  #drawing(): ConnectionHold {
+    if (this.#held === null) throw new Error("the settings page is not being drawn");
+    return this.#held;
+  }
+
+  /**
    * Commits a staged field on blur, on Enter, and once more if the page closes while it is
    * still focused.
    *
    * Saving per keystroke stores every prefix of what is being typed: each one rebuilds the
    * engine, and for a value with a guard behind it — `protectPercent` — typing "100" over a
    * 50 stores 1, then 10, and raises the "turn the guard off?" modal in the middle of the
-   * word. Every commit here is idempotent (unchanged input returns early), so blur followed
-   * by the close-flush costs nothing.
+   * word. An unedited field commits nothing, so blur followed by the close-flush costs nothing.
    */
-  #stage(input: HTMLElement, commit: () => void | Promise<void>, commitOnEnter = true): void {
-    input.addEventListener("blur", () => void commit());
+  #stage(
+    input: HTMLElement,
+    edited: () => boolean,
+    commit: () => void | Promise<void>,
+    commitOnEnter = true
+  ): void {
+    const run = this.#onBlur(input, edited, commit);
     if (commitOnEnter) {
       input.addEventListener("keydown", (event) => {
-        if (event.key === "Enter") void commit();
+        if (event.key === "Enter") run();
       });
     }
-    this.#pending.push(() => void commit());
+    this.#pending.push(run);
   }
 
   /** Obsidian closes the tab without blurring the focused field. Do not lose what it holds. */
   hide(): void {
     const pending = this.#pending;
     this.#pending = [];
+    this.#edited = [];
+    this.#held = null;
     for (const flush of pending) flush();
   }
 
@@ -175,18 +234,22 @@ export class LogSyncSettingTab extends PluginSettingTab {
       .addText((t) => {
         let stored = opts.value;
         t.setValue(String(stored));
-        this.#stage(t.inputEl, async () => {
-          const raw = t.inputEl.value.trim();
-          if (raw === String(stored)) return;
+        const entered = (): string => t.inputEl.value.trim();
+        this.#stage(t.inputEl, () => entered() !== String(stored), async () => {
+          const raw = entered();
           const n = Number(raw);
           if (raw === "" || !Number.isInteger(n) || !opts.accept(n)) {
             t.setValue(String(stored));
             new Notice(`${opts.name} takes ${opts.range}. Keeping ${stored}.`, 8000);
             return;
           }
-          if (opts.confirm !== undefined && !(await opts.confirm(n))) {
-            t.setValue(String(stored));
-            return;
+          if (opts.confirm !== undefined) {
+            const held = new ConnectionHold(this.plugin);
+            if (!(await opts.confirm(n)) || !held.check()) {
+              t.setValue(String(stored));
+              this.connectionSettled();
+              return;
+            }
           }
           opts.apply(n);
           stored = n;
@@ -319,6 +382,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
     first.appendText(" on a computer and paste what it prints below.");
 
     const draft = this.#joinDraft;
+    const held = this.#drawing();
 
     new Setting(containerEl)
       .setName("Server URL")
@@ -393,7 +457,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
         b.setButtonText(probe.kind === "empty" ? "Create this vault" : "Join this vault")
           .setCta()
           .onClick(() => {
-            void this.#completeJoin();
+            void this.#completeJoin(held);
           });
       });
     }
@@ -474,9 +538,9 @@ export class LogSyncSettingTab extends PluginSettingTab {
    * Order is the guarantee: every refusal below happens before a single setting is written,
    * and no key is minted on any path that does not reach the end.
    */
-  async #completeJoin(): Promise<void> {
+  async #completeJoin(held: ConnectionHold): Promise<void> {
     const probe = this.#probe;
-    if (probe === null) return;
+    if (probe === null || !this.#current(held)) return;
     const draft = this.#joinDraft;
 
     // The join uses the credentials the server actually answered about, never whatever is in
@@ -529,6 +593,8 @@ export class LogSyncSettingTab extends PluginSettingTab {
       this.display();
       return;
     }
+    // Proving the key took a while, and a setup link may have connected the device meanwhile.
+    if (!this.#current(held)) return;
 
     try {
       // A minted key exists nowhere else yet, so it must pass the one-time backup gate before
@@ -567,19 +633,29 @@ export class LogSyncSettingTab extends PluginSettingTab {
   /**
    * Saves a credential, and re-renders only when the page's shape actually changed.
    *
-   * An unconfigured device shows a short page; completing the pair earns the rest of it. The
-   * re-render is conditional because it destroys the controls, and doing that on every commit
-   * would pull the page out from under someone tabbing between the two fields.
+   * An unconfigured device shows a short page; completing the pair earns the rest of it, and a
+   * changed address parks the token or brings it back. The re-render is conditional because it
+   * destroys the controls, and doing that on every commit would pull the page out from under
+   * someone tabbing between the two fields.
+   *
+   * `saveSettings` settles the credentials before its first await. The page follows at once
+   * and not after the rebuild, which waits for a running pass: until then the old address's
+   * token would still stand under the new one.
    */
-  async #commitCredential(apply: () => void): Promise<void> {
-    const wasUnconfigured = isUnconfigured(this.plugin.settings);
+  async #commitCredential(held: ConnectionHold, apply: () => void): Promise<void> {
+    const shape = (): string =>
+      JSON.stringify([isUnconfigured(this.plugin.settings), this.plugin.hasSuspendedToken]);
+    const before = shape();
     apply();
-    await this.plugin.saveSettings();
-    if (isUnconfigured(this.plugin.settings) !== wasUnconfigured) this.display();
+    const saving = this.plugin.saveSettings();
+    held.renew();
+    if (held === this.#held && shape() !== before) this.display();
+    await saving;
   }
 
   #renderConnection(containerEl: HTMLElement): void {
     this.#heading(containerEl, "Connection");
+    const held = this.#drawing();
 
     new Setting(containerEl)
       .setName("Server URL")
@@ -587,9 +663,8 @@ export class LogSyncSettingTab extends PluginSettingTab {
       .addText((t) => {
         let stored = this.plugin.settings.serverUrl;
         t.setValue(stored);
-        this.#stage(t.inputEl, async () => {
+        this.#stage(t.inputEl, () => t.inputEl.value.trim() !== stored, async () => {
           const entered = t.inputEl.value.trim();
-          if (entered === stored) return;
           let next: string;
           try {
             next = entered === "" ? "" : normalizeServerUrl(entered);
@@ -600,7 +675,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
           }
           stored = next;
           t.setValue(next);
-          await this.#commitCredential(() => {
+          await this.#commitCredential(held, () => {
             this.plugin.settings.serverUrl = next;
           });
         });
@@ -612,20 +687,21 @@ export class LogSyncSettingTab extends PluginSettingTab {
     const tokenSetting = new Setting(containerEl)
       .setName("Access token")
       .setDesc(
-        "Printed by scripts/setup.mjs. One token authenticates this vault and every device " +
-          "can share it; re-issue or revoke it with scripts/access-token.mjs. Never the admin token."
+        this.plugin.hasSuspendedToken
+          ? TOKEN_PARKED_DESC
+          : "Printed by scripts/setup.mjs. One token authenticates this vault and every device " +
+              "can share it; re-issue or revoke it with scripts/access-token.mjs. Never the admin token."
       );
     tokenSetting.addText((t) => {
       t.inputEl.type = "password";
       let stored = this.plugin.settings.accessToken;
       t.setValue(stored);
       addReveal(tokenSetting, t.inputEl);
-      this.#stage(t.inputEl, async () => {
+      this.#stage(t.inputEl, () => t.inputEl.value.trim() !== stored, async () => {
         const entered = t.inputEl.value.trim();
-        if (entered === stored) return;
         stored = entered;
         t.setValue(entered);
-        await this.#commitCredential(() => {
+        await this.#commitCredential(held, () => {
           this.plugin.settings.accessToken = entered;
         });
       });
@@ -663,9 +739,9 @@ export class LogSyncSettingTab extends PluginSettingTab {
       .addText((t) => {
         let stored = this.plugin.settings.deviceName;
         t.setValue(stored);
-        this.#stage(t.inputEl, async () => {
-          const next = t.inputEl.value.trim() || "device";
-          if (next === stored) return;
+        const entered = (): string => t.inputEl.value.trim() || "device";
+        this.#stage(t.inputEl, () => entered() !== stored, async () => {
+          const next = entered();
           stored = next;
           t.setValue(next);
           this.plugin.settings.deviceName = next;
@@ -739,8 +815,14 @@ export class LogSyncSettingTab extends PluginSettingTab {
         "recommended; a passphrase-derived key is available when memory recovery matters.",
     });
 
+    const page = this.#drawing();
+    // Callers check their own hold first; the one here covers the questions asked below.
     const requestEncryptedTarget = (key: string, vaultSalt: string, minted = false) => {
-      const run = () => this.plugin.requestEncryptionTarget("encrypted", key, vaultSalt, { minted });
+      const held = new ConnectionHold(this.plugin);
+      const run = () => {
+        if (!held.check()) return;
+        this.plugin.requestEncryptionTarget("encrypted", key, vaultSalt, { minted });
+      };
       const changesActive =
         this.plugin.hasSyncedSnapshot &&
         (!this.plugin.encryptionEnabled || key.trim() !== this.plugin.settings.masterKey.trim());
@@ -806,9 +888,8 @@ export class LogSyncSettingTab extends PluginSettingTab {
 
         // Stage on blur, never per keystroke. The active key is not mutated until the
         // backup gate and (for an established vault) explicit CAS migration both succeed.
-        t.inputEl.addEventListener("blur", () => {
+        this.#onBlur(t.inputEl, () => t.inputEl.value.trim() !== previous, () => {
           const next = t.inputEl.value.trim();
-          if (next === previous) return;
           if (next === "") {
             t.setValue(previous);
             new Notice('Use "Turn off encryption" so plaintext mode cannot be selected accidentally.', 10_000);
@@ -823,6 +904,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
         markDestructive(b.setButtonText("Generate")).onClick(() => {
           // The one call site that creates a key from nothing, and so the only one entitled to
           // the persist-then-prompt order.
+          if (!this.#current(page)) return;
           requestEncryptedTarget(
             generateMasterKey(),
             this.plugin.settings.vaultSalt || generateVaultSalt(),
@@ -831,25 +913,30 @@ export class LogSyncSettingTab extends PluginSettingTab {
         })
       )
       .addButton((b) =>
-        b.setButtonText("Set from passphrase").onClick(() =>
+        b.setButtonText("Set from passphrase").onClick(() => {
+          if (!this.#current(page)) return;
+          const held = new ConnectionHold(this.plugin);
           new PassphraseKeyModal(this.app, {
             initialSalt: this.plugin.settings.vaultSalt || generateVaultSalt(),
-            onDerived: requestEncryptedTarget,
-          }).open()
-        )
+            onDerived: (key, vaultSalt) => {
+              if (held.check()) requestEncryptedTarget(key, vaultSalt);
+            },
+          }).open();
+        })
       );
 
     if (this.plugin.encryptionEnabled && hasKey && !this.plugin.settings.masterKeyBackedUp) {
       new Setting(containerEl)
         .setName("Key backup required")
         .setDesc("Sync is disabled until the generated or derived key is saved.")
-        .addButton((b) => b.setButtonText("Back up now").setCta().onClick(() =>
+        .addButton((b) => b.setButtonText("Back up now").setCta().onClick(() => {
+          if (!this.#current(page)) return;
           this.plugin.requestEncryptionTarget(
             "encrypted",
             this.plugin.settings.masterKey,
             this.plugin.settings.vaultSalt || generateVaultSalt()
-          )
-        ));
+          );
+        }));
     }
 
     // No separate "Reveal master key" row: the field above has the eye toggle, which shows
@@ -861,13 +948,17 @@ export class LogSyncSettingTab extends PluginSettingTab {
         .setDesc("Transforms the complete remote snapshot to plaintext. This is not recommended.")
         .addButton((b) =>
           markDestructive(b.setButtonText("Use plaintext")).onClick(() => {
+            if (!this.#current(page)) return;
+            const held = new ConnectionHold(this.plugin);
             new ConfirmModal(this.app, {
               title: "Turn off encryption?",
               body:
                 "Every file path and content blob will become readable to the storage " +
                 "provider. The complete remote snapshot must be transformed and re-uploaded.",
               phrase: "REKEY",
-              onConfirm: () => this.plugin.requestEncryptionTarget("plaintext", "", ""),
+              onConfirm: () => {
+                if (held.check()) this.plugin.requestEncryptionTarget("plaintext", "", "");
+              },
             }).open();
           })
         );
@@ -893,8 +984,12 @@ export class LogSyncSettingTab extends PluginSettingTab {
 
     // Drafts, not settings: the count has to follow what is being typed, while the setting
     // itself is only written on blur — a half-finished glob must never be the live rule.
-    let onlyDraft = this.plugin.settings.onlyPaths;
-    let excludeDraft = this.plugin.settings.excludes;
+    // What each draft started from is kept beside it: a rule that arrived from another device
+    // while the page was open is not an edit, and closing the page must not undo it.
+    let onlyStored = this.plugin.settings.onlyPaths;
+    let excludeStored = this.plugin.settings.excludes;
+    let onlyDraft = onlyStored;
+    let excludeDraft = excludeStored;
     const configDir = configDirOf(this.app);
     const indexed = this.#indexedPaths();
     let onlyHint: HTMLElement | null = null;
@@ -931,8 +1026,9 @@ export class LogSyncSettingTab extends PluginSettingTab {
         });
         this.#stage(
           t.inputEl,
+          () => onlyDraft !== onlyStored,
           async () => {
-            if (onlyDraft === this.plugin.settings.onlyPaths) return;
+            onlyStored = onlyDraft;
             this.plugin.settings.onlyPaths = onlyDraft;
             await this.plugin.saveSettings();
           },
@@ -952,8 +1048,9 @@ export class LogSyncSettingTab extends PluginSettingTab {
         });
         this.#stage(
           t.inputEl,
+          () => excludeDraft !== excludeStored,
           async () => {
-            if (excludeDraft === this.plugin.settings.excludes) return;
+            excludeStored = excludeDraft;
             this.plugin.settings.excludes = excludeDraft;
             await this.plugin.saveSettings();
           },
@@ -974,6 +1071,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
             return;
           }
           toggle.setValue(false);
+          const held = new ConnectionHold(this.plugin);
           new ConfirmModal(this.app, {
             title: "Sync Obsidian configuration files?",
             body:
@@ -984,6 +1082,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
               "R2DO Sync also excludes its own credentials and workspace layouts.",
             phrase: "SYNC CONFIG",
             onConfirm: async () => {
+              if (!held.check()) return;
               this.plugin.settings.syncConfigDir = true;
               await this.plugin.saveSettings();
               this.display();
@@ -1132,6 +1231,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
               await this.plugin.saveSettings();
               return;
             }
+            const held = new ConnectionHold(this.plugin);
             new ConfirmModal(this.app, {
               title: "Let conflicts overwrite?",
               body:
@@ -1140,6 +1240,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
                 "loses before it was ever synced, it is gone for good. This applies on " +
                 "every device (the setting is shared).",
               onConfirm: async () => {
+                if (!held.check()) {
+                  d.setValue(previous);
+                  return;
+                }
                 this.plugin.settings.conflictMode = mode;
                 await this.plugin.saveSettings();
               },
@@ -1420,9 +1524,8 @@ export class LogSyncSettingTab extends PluginSettingTab {
       .addText((t) => {
         let stored = this.plugin.settings.noticePrefix;
         t.setValue(stored);
-        this.#stage(t.inputEl, async () => {
+        this.#stage(t.inputEl, () => t.inputEl.value !== stored, async () => {
           const entered = t.inputEl.value;
-          if (entered === stored) return;
           stored = entered;
           this.plugin.settings.noticePrefix = entered;
           await this.plugin.saveSettings();
@@ -1508,9 +1611,8 @@ export class LogSyncSettingTab extends PluginSettingTab {
         let stored = this.plugin.settings.logNoteFolder;
         t.setPlaceholder("(Vault root)");
         t.setValue(stored);
-        this.#stage(t.inputEl, async () => {
+        this.#stage(t.inputEl, () => t.inputEl.value.trim() !== stored, async () => {
           const next = t.inputEl.value.trim();
-          if (next === stored) return;
           stored = next;
           t.setValue(next);
           this.plugin.settings.logNoteFolder = next;
@@ -1552,15 +1654,25 @@ export class LogSyncSettingTab extends PluginSettingTab {
 
   display(): void {
     const { containerEl } = this;
+    // Removing a focused field blurs it, and a commit from there must not draw a second page
+    // into this one. Whatever it saves is in place before the drawing below begins.
+    this.#held = null;
     containerEl.empty();
+    this.#held = new ConnectionHold(this.plugin);
     // The controls these referred to are gone; a flush against them would read stale fields.
     this.#pending = [];
+    this.#edited = [];
 
     // The cure, where the problem is. A wrong master key is the one failure a user cannot
     // fix from these fields — server URL and access token do not carry the key — so the
     // action that does fix it belongs above them, not further down the page.
     const mismatch = this.plugin.keyMismatch;
-    const fresh = mismatch === null && isUnconfigured(this.plugin.settings);
+    // A parked token means the address was changed, not that the device is new: the address
+    // has to stay in reach, because putting it back is what restores the token.
+    const fresh =
+      mismatch === null &&
+      isUnconfigured(this.plugin.settings) &&
+      !this.plugin.hasSuspendedToken;
     if (mismatch !== null) {
       new Setting(containerEl)
         .setName("This device is not set up for this vault")

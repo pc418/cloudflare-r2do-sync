@@ -2,9 +2,10 @@
 // Imports `main.ts` for types only: at run time the imports go main -> settings-tab -> modals ->
 // ui-common, and never back.
 
-import type { App, ButtonComponent, Vault } from "obsidian";
+import { Notice, type App, type ButtonComponent, type Vault } from "obsidian";
 import type { EncryptionMode } from "./encryption-state";
 import { DEFAULT_CONFIG_DIR } from "./paths";
+import type LogSyncPlugin from "./main";
 import type { Settings } from "./main";
 
 /**
@@ -55,6 +56,41 @@ export function isUnconfigured(s: Pick<Settings, "serverUrl" | "accessToken">): 
 export function configDirOf(app: App): string {
   const dir = (app.vault as Partial<Vault> | undefined)?.configDir;
   return typeof dir === "string" && dir.trim() !== "" ? dir : DEFAULT_CONFIG_DIR;
+}
+
+/** Said when an answer or an edit was given for a connection this device no longer has. */
+export const CONNECTION_CHANGED =
+  "R2DO Sync: the connection changed while this was open, so nothing was done. Open it again.";
+
+/**
+ * The connection a window, or one drawing of the settings page, was opened for.
+ *
+ * An address, a token, a key and an encryption mode belong together. A window reads some of
+ * them when it opens and the rest when it is answered, and a setup link can replace all four in
+ * between, so whatever acts on them asks here first.
+ */
+export class ConnectionHold {
+  #identity: number;
+
+  constructor(private readonly plugin: Pick<LogSyncPlugin, "vaultIdentity">) {
+    this.#identity = plugin.vaultIdentity;
+  }
+
+  get stale(): boolean {
+    return this.#identity !== this.plugin.vaultIdentity;
+  }
+
+  /** Whether the work may go on. When it may not, the user is told why nothing happened. */
+  check(): boolean {
+    if (!this.stale) return true;
+    new Notice(CONNECTION_CHANGED, 10_000);
+    return false;
+  }
+
+  /** After a change that the holder made itself. */
+  renew(): void {
+    this.#identity = this.plugin.vaultIdentity;
+  }
 }
 
 /** Backoff between automatic retries. `retryAttempts` takes the first N. */
