@@ -622,6 +622,8 @@ const MAX_COMMIT_ATTEMPTS = 3;
  * re-encrypts every file, so this is deliberately small: a file being written continuously
  * would otherwise loop forever at full cost.
  */
+const MIGRATION_REQUIRED =
+  "the configured encryption mode or master key differs from the last synced snapshot; use the explicit migration action";
 const MAX_RESCAN_ATTEMPTS = 3;
 
 /**
@@ -1068,9 +1070,7 @@ export class SyncEngine {
     const hasPriorSnapshot = state.lastSyncedHead !== null || Object.keys(state.files).length > 0;
     const keyChanged = hasPriorSnapshot && (state.keyId ?? null) !== keyId;
     if (keyChanged) {
-      return this.#halt(
-        "the configured encryption mode or master key differs from the last synced snapshot; use the explicit migration action"
-      );
+      return this.#halt(MIGRATION_REQUIRED);
     }
 
     // The CAS parent advances independently of the candidate we have yet to publish.
@@ -1306,14 +1306,7 @@ export class SyncEngine {
 
           if (!keepLocal) {
             if (checkpoint) await checkpoint("merge");
-            const occupied = reservations(local, remoteFiles, collisionResolution.files);
-            const backups = priorBackups(reconcile, local, remoteFiles, collisionResolution.files);
-            for (const action of plan) {
-              if (action.plan !== "merge" || this.#conflictMode !== "keep-both") continue;
-              const device = parkOurs(action) ? this.#deviceName : remote.device;
-              action.copy = (parkOurs(action) ? backups.get(action.diskPath) : undefined) ??
-                reserveConflict(occupied, action.diskPath, device, this.#now());
-            }
+            this.#reserveCopies(plan, reconcile, local, remote.device, remoteFiles, collisionResolution.files);
             try {
               await this.#executePlan(plan, reconcile, local, deleted, outcome, planCounts);
             } catch (error) {
@@ -2111,6 +2104,21 @@ export class SyncEngine {
 
   /** Save the entire plan before the first mutation. Carry proven prior
    * results into this plan before recycling their progress log. */
+  #reserveCopies(
+    plan: PlannedAction[], state: SyncState, local: Snapshot, remoteDevice: string,
+    ...incoming: Record<string, FileEntry>[]
+  ): void {
+    if (this.#conflictMode !== "keep-both") return;
+    const occupied = reservations(local, ...incoming);
+    const backups = priorBackups(state, local, ...incoming);
+    for (const action of plan) {
+      if (action.plan !== "merge") continue;
+      const device = parkOurs(action) ? this.#deviceName : remoteDevice;
+      action.copy = (parkOurs(action) ? backups.get(action.diskPath) : undefined) ??
+        reserveConflict(occupied, action.diskPath, device, this.#now());
+    }
+  }
+
   async #beginPull(state: TrackedState, local: Snapshot, intents: PullIntent[]): Promise<RecordPull> {
     const log = this.#vault.pullLog;
     const pullId = log ? ulid() : undefined;
@@ -2223,6 +2231,16 @@ export class SyncEngine {
     const keyChanged = hasPriorSnapshot && (state.keyId ?? null) !== keyId;
     const serverHead = await this.#api.getHead();
 
+    if (keyChanged) {
+      const local = await this.#buildSnapshot();
+      const paths = this.#casePaths(state.files, local, state);
+      const carried = this.#carry(state.files, paths.skippedPaths);
+      const halted = Object.keys(carried).length > 0
+        ? "cannot change the vault key while the current snapshot contains excluded or otherwise unscanned files; they cannot be re-encrypted safely on this device"
+        : MIGRATION_REQUIRED;
+      return { head: serverHead, pull: [], push: [], skipped: local.skipped, guard: null, halted };
+    }
+
     let remoteFiles: Record<string, FileEntry> | null = null;
     let remoteDevice: string | null = null;
     let continuity = serverHead === null && state.lastSyncedHead !== null
@@ -2251,7 +2269,6 @@ export class SyncEngine {
       remoteDevice = remote.device;
     }
 
-    const keyMigrationPending = keyChanged && remoteFiles === null;
     const local = upgrade?.local ?? await this.#buildSnapshot();
     const parent = remoteFiles ?? state.files;
     const mergeBase = trackedFiles(upgrade?.state ?? this.#withTracking(state, local), local);
@@ -2265,21 +2282,6 @@ export class SyncEngine {
       const resolved = this.#resolveRemoteCaseCollisions(parent, remoteDevice, local, paths);
       remoteFiles = resolved.files;
       Object.assign(finalFiles, resolved.snapshotOnly);
-    }
-
-    if (
-      keyMigrationPending &&
-      Object.keys(this.#carry(state.files, paths.skippedPaths)).length > 0
-    ) {
-      return {
-        head: serverHead,
-        pull: [],
-        push: [],
-        skipped: local.skipped,
-        guard: null,
-        halted:
-          "cannot change the vault key while the current snapshot contains excluded or otherwise unscanned files; they cannot be re-encrypted safely on this device",
-      };
     }
 
     if (this.#mode === "push-only") {
@@ -2302,12 +2304,15 @@ export class SyncEngine {
     const plan = this.#planRemote(
       mergeBase, ours, remoteFiles ?? parent, paths.skippedPaths, paths.planAliases
     );
+    if (remoteDevice !== null && remoteFiles !== null) {
+      this.#reserveCopies(plan, state, local, remoteDevice, parent, remoteFiles);
+    }
     const pull: PreviewAction[] = [];
     for (const a of plan) {
       switch (a.plan) {
         case "delete-local":
           pull.push({ path: a.diskPath, action: "delete" });
-          delete finalFiles[a.diskPath];
+          delete finalFiles[a.path];
           break;
         case "take-theirs":
           pull.push({ path: a.diskPath, action: "write" });
@@ -2320,13 +2325,6 @@ export class SyncEngine {
       }
     }
     const push = diffSnapshot(parent, finalFiles);
-
-    if (keyMigrationPending) {
-      const alreadyPushed = new Set(push.map((a) => a.path));
-      for (const path of Object.keys(ours).sort()) {
-        if (!alreadyPushed.has(path)) push.push({ path, action: "update" });
-      }
-    }
 
     return {
       head: serverHead,

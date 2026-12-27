@@ -408,3 +408,22 @@ describe("case aliases", () => {
     expect(Object.keys(headFiles())).toEqual([remote]);
   });
 });
+
+it("previews the actual parked file of a paired binary conflict", async () => {
+  const peer = new FakeVault();
+  const other = device({ vault: peer, store: new FakeStore(), deviceName: "peer" });
+  peer.set(remote, "abc");
+  await other.sync();
+  disk.set(local, "abc");
+  const phone = device({ now: () => 1_754_000_000_000 });
+  await phone.sync();
+  disk.set(local, "mine", 10);
+  peer.set(remote, "theirs", 20);
+  await other.sync();
+  const preview = await phone.preview();
+  const pass = await phone.sync();
+  const [copy] = pass.conflicts;
+  expect(disk.text(copy)).toBe("mine");
+  expect(preview.push).toEqual([{ path: copy, action: "add" }]);
+  expect(preview.pull).toEqual([{ path: local, action: "write" }, { path: copy, action: "write" }]);
+});

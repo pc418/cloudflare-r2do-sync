@@ -430,7 +430,7 @@ describe("SyncEngine.preview", () => {
     expect(p.guard).toBeNull();
   });
 
-  it("reports a publish after the configured master key changes", async () => {
+  it("refuses a publish after the configured master key changes", async () => {
     const oldCrypto = await VaultCrypto.create(new Uint8Array(32).fill(1));
     const newCrypto = await VaultCrypto.create(new Uint8Array(32).fill(2));
     const oldEngine = makeEngine({ crypto: oldCrypto });
@@ -439,7 +439,8 @@ describe("SyncEngine.preview", () => {
 
     const p = await makeEngine({ crypto: newCrypto }).preview();
 
-    expect(p.push).toEqual([{ path: "a.md", action: "update" }]);
+    expect(p.push).toEqual([]);
+    expect(p.halted).toMatch(/explicit migration/);
   });
 
   it("halts a key-change preview when a prior file is now too large to re-encrypt", async () => {
