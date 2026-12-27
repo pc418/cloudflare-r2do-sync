@@ -424,6 +424,33 @@ describe("absorption", () => {
 });
 
 describe("legacy tracking evidence", () => {
+  it.each(["missing", "different", "advanced"])(
+    "treats a matching size without a recorded hash as held (%s)", async kind => {
+      peer.set("a.bin", "remote");
+      await other.sync();
+      const { size, mtime } = head()["a.bin"];
+      store.state = {
+        lastSyncedHead: server.head, files: head(),
+        inventory: { "a.bin": { path: "a.bin", size, mtime } },
+      };
+      if (kind === "different") disk.set("a.bin", "unseen");
+      if (kind === "advanced") {
+        peer.set("b.md", "other");
+        await other.sync();
+      }
+      const engine = device();
+      expect((await engine.preview()).push).toEqual([
+        { path: "a.bin", action: kind === "different" ? "update" : "delete" },
+      ]);
+      expect((await engine.sync()).conflicts).toEqual([]);
+      if (kind === "different") {
+        expect(server.blobs.get(head()["a.bin"].h)).toEqual(new TextEncoder().encode("unseen"));
+      } else {
+        expect(head()["a.bin"]).toBeUndefined();
+      }
+    }
+  );
+
   it.each(["missing", "different", "advanced", "verified", "mismatched hash", "wrong size"])(
     "reconciles a legacy inventory with %s bytes", async kind => {
       peer.set("a.bin", "remote");
@@ -434,7 +461,12 @@ describe("legacy tracking evidence", () => {
         h: kind === "verified" || kind === "wrong size" ? entry.h :
           kind === "mismatched hash" ? "0".repeat(64) : undefined,
       };
-      store.state = { lastSyncedHead: server.head, files: head(), inventory: { "a.bin": listed } };
+      // A missing listing is different from a listed file without a digest:
+      // the released inventory only recorded path, size and mtime.
+      store.state = {
+        lastSyncedHead: server.head, files: head(),
+        inventory: ["missing", "different", "advanced"].includes(kind) ? {} : { "a.bin": listed },
+      };
       if (kind === "different") disk.set("a.bin", "unseen");
       if (kind === "advanced") {
         peer.set("b.md", "other");

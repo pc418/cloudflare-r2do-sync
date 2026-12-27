@@ -680,6 +680,7 @@ interface SnapshotBuildOptions {
 }
 
 type Aliases = Record<string, string>;
+type TrackedState = SyncState & { remoteOnly: string[] };
 type CaseBase = Pick<SyncState, "files" | "aliases" | "inventory">;
 
 interface CasePaths {
@@ -852,7 +853,7 @@ export interface RerootSummary extends ForcePushSummary {
 
 interface ForcePullPlan extends ForcePullSummary {
   local: Snapshot;
-  base: SyncState;
+  base: TrackedState;
   target: SyncState;
   backups: Map<string, string>;
   files: Record<string, FileEntry>;
@@ -1205,11 +1206,14 @@ export class SyncEngine {
       };
 
       const pushOnly = this.#mode === "push-only" && !forceKeepLocal;
-      const reconcile = this.#state ?? state;
+      const prior = this.#state ?? state;
+      // A moved head already requires a full plan. On the old head we need
+      // the upgrade scan to decide whether a plan is necessary at all.
+      const upgrade = forceKeepLocal ? undefined : await this.#upgradeOnSameHead(prior, serverHead, checkpoint);
       // With remote-only paths the inventory survives only in this engine, under
       // the same policy. An unrelated edit need not reconcile them again.
       if (serverHead !== null && (serverHead !== baseHead ||
-        (!forceKeepLocal && !incrementalScan && this.#needsPlan(reconcile, serverHead)))) {
+        (!forceKeepLocal && !incrementalScan && this.#needsPlan(upgrade?.state ?? prior, serverHead)))) {
         // A pass that touches the remote is a full audit from here on, and that has to include
         // the snapshot the plan is built from — not just the one that gets published. An
         // event journal describes edits, not the whole vault, so its `skipped` list covers
@@ -1246,8 +1250,9 @@ export class SyncEngine {
           }
         }
 
-        if (checkpoint) await checkpoint("scan");
-        const local = await buildSnapshot();
+        if (checkpoint && !upgrade) await checkpoint("scan");
+        const local = upgrade?.local ?? await buildSnapshot();
+        const reconcile = upgrade?.state ?? this.#withTracking(prior, local);
         remoteSkipped = local.skipped;
         const mergeBase = trackedFiles(reconcile, local);
         const paths = this.#casePaths(remoteFiles, local, previous, { tracked: mergeBase });
@@ -1382,11 +1387,26 @@ export class SyncEngine {
             ...outcome,
           });
         }
+        // No publication scan follows a quiet pull-only pass. Finish the
+        // upgrade here, refreshing the device mtimes saved by older pulls.
+        if (serverHead !== null && prior.remoteOnly === undefined) {
+          if (upgrade) {
+            const parent = await this.#api.getManifest(serverHead);
+            const mismatch = this.#modeError(parent, serverHead);
+            if (mismatch !== null) return this.#halt(mismatch, outcome);
+            baseFiles = await this.#remoteFiles(parent);
+          }
+          await this.#saveSnapshot({
+            ...prior, files: baseFiles, remoteOnly: upgrade?.state.remoteOnly ?? [], aliases: baseAliases,
+            inventory: undefined,
+          });
+        }
         this.status = { phase: "idle", lastSyncAt: this.#now() };
         return this.#result({ status: "unchanged", ...outcome });
       }
 
       // What our commit will be layered on: the snapshot we are about to parent onto.
+      if (remoteFiles === null) pushCandidate = upgrade?.local;
       if (checkpoint && !pushCandidate) await checkpoint("scan");
       const local = pushCandidate ?? await buildSnapshot();
       const { files, skipped, inventory } = local;
@@ -2112,14 +2132,13 @@ export class SyncEngine {
 
   /** Save the entire plan before the first mutation. Carry proven prior
    * results into this plan before recycling their progress log. */
-  async #beginPull(state: SyncState, local: Snapshot, intents: PullIntent[]): Promise<RecordPull> {
+  async #beginPull(state: TrackedState, local: Snapshot, intents: PullIntent[]): Promise<RecordPull> {
     const log = this.#vault.pullLog;
     const pullId = log ? ulid() : undefined;
     const pendingPull = [...landed(state, local), ...intents];
     const pending = {
       ...state,
       inventory: undefined,
-      remoteOnly: state.remoteOnly ?? legacyUntracked(state),
       pendingPull,
       pullId,
     };
@@ -2148,7 +2167,7 @@ export class SyncEngine {
    * finish in. Conflict-copy destinations are reserved in plan order before starting the lanes.
    */
   async #executePlan(
-    plan: PlannedAction[], state: SyncState, local: Snapshot, deleted: string[], total: MergeOutcome
+    plan: PlannedAction[], state: TrackedState, local: Snapshot, deleted: string[], total: MergeOutcome
   ): Promise<void> {
     const todo = plan.filter((a) => a.plan !== "keep-ours");
     let done = 0;
@@ -2232,7 +2251,8 @@ export class SyncEngine {
       state.aliases = pathMap<string>();
       state.pendingPull = undefined;
     }
-    if (serverHead !== null && this.#needsPlan(state, serverHead)) {
+    const upgrade = await this.#upgradeOnSameHead(state, serverHead);
+    if (serverHead !== null && this.#needsPlan(upgrade?.state ?? state, serverHead)) {
       const remote = await this.#api.getManifest(serverHead);
       const mismatch = this.#modeError(remote, serverHead);
       if (mismatch !== null) {
@@ -2251,9 +2271,9 @@ export class SyncEngine {
     }
 
     const keyMigrationPending = keyChanged && remoteFiles === null;
-    const local = await this.#buildSnapshot();
+    const local = upgrade?.local ?? await this.#buildSnapshot();
     const parent = remoteFiles ?? state.files;
-    const mergeBase = trackedFiles(state, local);
+    const mergeBase = trackedFiles(upgrade?.state ?? this.#withTracking(state, local), local);
     const paths = this.#casePaths(parent, local, state, { tracked: mergeBase });
     const ours = toRemote(local.files, paths.planAliases);
     const finalFiles = mergePathMaps(
@@ -2357,12 +2377,42 @@ export class SyncEngine {
     );
   }
 
+  /** Older discovery inventories included excluded files and held no digest.
+   * Use the current bytes first, then the best evidence the old pass left.
+   * The journal keeps this decision even after dropping the inventory. */
+  #withTracking(state: SyncState, local: Snapshot): TrackedState {
+    if (state.remoteOnly) return { ...state, remoteOnly: state.remoteOnly };
+    const skipped = untouchable(local.skipped);
+    const remoteOnly = Object.keys(state.files).filter(path => {
+      const disk = diskPath(path, state.aliases);
+      if (this.#notScanned(disk) || skipped.has(disk)) return true;
+      const entry = state.files[path];
+      const current = local.files[disk];
+      if (sameEntry(current, entry)) return false;
+      if (!state.inventory) return current === undefined;
+      const listed = state.inventory[disk];
+      return listed?.path !== disk || listed.size !== entry.size ||
+        ("h" in listed && listed.h !== undefined && listed.h !== entry.h);
+    });
+    return { ...state, remoteOnly };
+  }
+
+  async #upgradeOnSameHead(
+    state: SyncState, head: string | null, checkpoint?: SyncEngineOptions["onCheckpoint"]
+  ): Promise<{ state: TrackedState; local: Snapshot } | undefined> {
+    if (state.remoteOnly || !head || head !== state.lastSyncedHead || !Object.keys(state.files).length) {
+      return undefined;
+    }
+    if (checkpoint) await checkpoint("scan");
+    const local = await this.#buildSnapshot();
+    return { state: this.#withTracking(state, local), local };
+  }
+
   // A newly eligible path is a remote addition even on an unchanged head.
   // Push-only has not absorbed a competing parent until its CAS succeeds.
   #needsPlan(state: SyncState, head: string): boolean {
     if (state.lastSyncedHead !== head || state.pendingPull) return true;
-    if (state.remoteOnly) return state.remoteOnly.some(path => !this.#notScanned(path));
-    return legacyUntracked(state).length > 0;
+    return state.remoteOnly?.some(path => !this.#notScanned(path)) ?? false;
   }
 
   /**
@@ -3209,10 +3259,11 @@ export class SyncEngine {
   /** Compute disk destinations and removals once, before force pull parks anything. */
   async #materialisationPlan(manifest: Manifest): Promise<ForcePullPlan> {
     const remote = await this.#remoteFiles(manifest);
-    const base = await recoverPull(this.#state ?? (await this.#store.load()) ?? {
+    const prior = await recoverPull(this.#state ?? (await this.#store.load()) ?? {
       lastSyncedHead: null, files: pathMap<FileEntry>(),
     }, this.#vault.pullLog);
     const local = await this.#buildSnapshot();
+    const base = this.#withTracking(prior, local);
     const tracked = trackedFiles(base, local);
     const paths = this.#casePaths(remote, local, base, { materialising: true, tracked });
     const resolved = this.#resolveRemoteCaseCollisions(remote, manifest.device, local, paths);
@@ -3915,21 +3966,10 @@ function landed(state: SyncState, local: Snapshot): PullIntent[] {
   return [...verified.values()];
 }
 
-/** Discovery included excluded files. Only a matching content digest proves
- * that the device held the snapshot bytes; size and mtime alone never do. */
-function legacyUntracked(state: SyncState): string[] {
-  return Object.keys(state.files).filter(path => {
-    const disk = diskPath(path, state.aliases);
-    const item = state.inventory?.[disk];
-    const entry = state.files[path];
-    return item?.path !== disk || item.size !== entry.size || !("h" in item) || item.h !== entry.h;
-  });
-}
-
 /** The CAS parent includes other devices' files; the merge ancestor must not. */
-function trackedFiles(state: SyncState, local: Snapshot): Record<string, FileEntry> {
+function trackedFiles(state: TrackedState, local: Snapshot): Record<string, FileEntry> {
   const tracked = copyPathMap(state.files);
-  for (const path of state.remoteOnly ?? legacyUntracked(state)) delete tracked[path];
+  for (const path of state.remoteOnly) delete tracked[path];
   for (const { path, remote } of landed(state, local)) {
     if (remote === null) delete tracked[path];
     else tracked[path] = remote;
