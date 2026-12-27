@@ -3,8 +3,8 @@
 // Everything here is either pure or takes its `fetch` as an argument, so the parts that
 // decide *what* setup does (which credentials, which words the user is told) are unit
 // tested without touching a Cloudflare account.
-import { createHash } from "node:crypto";
-import { closeSync, existsSync, fchmodSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, existsSync, fchmodSync, fsyncSync, fstatSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEPLOYMENT_NAME_RE } from "./worker-config.mjs";
@@ -113,29 +113,23 @@ export function cloudflareFailure(step, detail) {
   return new Error([`FAIL [${step}]: ${status}`, ...lines].join("\n"));
 }
 
-/**
- * Writes a file holding secrets: opened, tightened to 0600 through its descriptor, and only
- * then written — so not one secret byte ever sits in a file at the mode it was found with.
- *
- * `mode:` on a write applies only when the file is CREATED. An .env that already existed keeps
- * whatever it had (commonly 0644 from an editor or a `cp .env.example`), and the old shape —
- * write, then `chmod` — left a fresh admin token world-readable in between. The descriptor is
- * closed whether or not the write succeeds.
- *
- * `fresh` replaces whatever is at the path with a new file (`wx` after removing it), for the
- * handover's temp sibling: a stale `.tmp` left by a crash is never reused, so no descriptor a
- * reader opened on it earlier, and no symbolic link planted there, receives the new bytes. An
- * in-place file cannot do that without changing its identity, so a reader that opened it while
- * it was still 0644 can keep reading through that descriptor — fchmod checks new opens only.
- */
-export function writeSecretFile(file, text, { fresh = false } = {}) {
-  if (fresh) rmSync(file, { force: true });
-  const fd = openSync(file, fresh ? "wx" : "w", 0o600);
+// Never truncate the last good copy or publish a secret through a pre-existing
+// inode. The random sibling stays on the same volume for atomic replacement.
+export function writeSecretFile(file, text) {
+  const temp = `${file}.${randomUUID()}.tmp`;
+  const fd = openSync(temp, "wx", 0o600);
   try {
-    fchmodSync(fd, 0o600);
-    writeFileSync(fd, text);
-  } finally {
-    closeSync(fd);
+    try {
+      fchmodSync(fd, 0o600);
+      writeFileSync(fd, text);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, file);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
   }
   return file;
 }
@@ -150,14 +144,15 @@ export function writeSecretFile(file, text, { fresh = false } = {}) {
  */
 export function upsertEnvFile(root, values, fileName = ".env") {
   const file = path.join(root, fileName);
+  if (path.basename(file).toLowerCase() === ".env.example") throw new Error("reserved template filename");
   const lines = existsSync(file) ? splitLines(readFileSync(file, "utf8")) : [];
   while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
 
   const pending = new Map(Object.entries(values));
   const updated = lines.map((line) => {
     const m = line.match(/^\s*([A-Za-z0-9_]+)\s*=/);
-    if (!m || !pending.has(m[1])) return line;
-    const next = `${m[1]}=${quoteEnvValue(pending.get(m[1]))}`;
+    if (!m || !Object.hasOwn(values, m[1])) return line;
+    const next = `${m[1]}=${quoteEnvValue(values[m[1]])}`;
     pending.delete(m[1]);
     return next;
   });
@@ -187,7 +182,7 @@ export const ACCOUNT_CREDENTIAL_KEYS = ["CLOUDFLARE_TOKEN", "CLOUDFLARE_ACCOUNT_
  */
 export function deploymentEnvFile(deploymentName = null) {
   if (deploymentName === null) return ".env";
-  if (typeof deploymentName !== "string" || !DEPLOYMENT_NAME_RE.test(deploymentName)) {
+  if (deploymentName === "example" || typeof deploymentName !== "string" || !DEPLOYMENT_NAME_RE.test(deploymentName)) {
     throw new Error(`unusable deployment name ${JSON.stringify(deploymentName)} — it names a file`);
   }
   return `.env.${deploymentName}`;
@@ -256,7 +251,8 @@ export function resolveDeploymentEnv({
  * announces the resolved deployment and its file before it creates anything.
  */
 export function resolveDeploymentRequest({ flag = null, processEnv = process.env } = {}) {
-  if (typeof flag === "string" && flag.trim() !== "") {
+  if (flag !== null) {
+    if (typeof flag !== "string" || !flag.trim()) throw new Error("--vault needs a name");
     return { requested: flag.trim(), source: "--vault" };
   }
   const fromEnv = processEnv.VAULT_NAME;
@@ -335,7 +331,7 @@ export function parseSetupArgs(argv) {
     const arg = argv[i];
     if (arg === "--vault") {
       const value = argv[++i];
-      if (!value || value.startsWith("--")) throw new Error("--vault needs a name");
+      if (!value?.trim() || value.startsWith("--") || opts.vault !== null) throw new Error("--vault needs a name exactly once");
       opts.vault = value;
     } else if (arg === "--wrangler" || arg === "--token") {
       const requested = arg.slice(2);
@@ -533,13 +529,30 @@ export async function revokeAccessToken({ workerUrl, adminToken, id, fetchImpl =
  * cleanup — and revoking happens after the replacement exists, so a failure part-way leaves
  * the user with a working token rather than none.
  */
-async function mintAndRevoke({ workerUrl, adminToken, name, fetchImpl, shouldRevoke }) {
+async function mintAndRevoke({ workerUrl, adminToken, name, fetchImpl, shouldRevoke, deliver }) {
+  if (typeof deliver !== "function") throw new Error("a token delivery destination is required");
   const before = await listAccessTokens({ workerUrl, adminToken, fetchImpl });
   const minted = await mintAccessToken({ workerUrl, adminToken, name, fetchImpl });
+  if (!minted?.id || !minted.token) throw new Error("invalid mint response; old tokens kept");
+  try {
+    await deliver(minted);
+  } catch (error) {
+    // A replacement that could not be delivered is not a replacement.
+    try {
+      await revokeAccessToken({ workerUrl, adminToken, id: minted.id, fetchImpl });
+    } catch {
+      throw new Error(`delivery failed; old tokens kept; revoke undelivered token ${minted.id} manually: ${error.message}`);
+    }
+    throw new Error(`delivery failed; old tokens kept: ${error.message}`);
+  }
   const revoked = [];
   for (const device of before) {
     if (device.id === minted.id || !shouldRevoke(device)) continue;
-    await revokeAccessToken({ workerUrl, adminToken, id: device.id, fetchImpl });
+    try {
+      await revokeAccessToken({ workerUrl, adminToken, id: device.id, fetchImpl });
+    } catch (error) {
+      throw new Error(`replacement ${minted.id} delivered; retirement incomplete after ${revoked.length} revocation(s): ${error.message}`);
+    }
     revoked.push(device);
   }
   return { minted, revoked };
@@ -552,8 +565,8 @@ async function mintAndRevoke({ workerUrl, adminToken, name, fetchImpl, shouldRev
  * the devices still holding it must fail loudly rather than keep syncing until someone
  * remembers to finish the job.
  */
-export async function rotateAccessToken({ workerUrl, adminToken, name = "vault", fetchImpl = fetch }) {
-  return mintAndRevoke({ workerUrl, adminToken, name, fetchImpl, shouldRevoke: () => true });
+export async function rotateAccessToken({ workerUrl, adminToken, name = "vault", deliver, fetchImpl = fetch }) {
+  return mintAndRevoke({ workerUrl, adminToken, name, deliver, fetchImpl, shouldRevoke: () => true });
 }
 
 /**
@@ -564,12 +577,13 @@ export async function rotateAccessToken({ workerUrl, adminToken, name = "vault",
  * therefore means "this name should now be this token" — and because it only touches that
  * name, an unrelated named access token (for example, "phone") keeps working.
  */
-export async function mintOrReplaceAccessToken({ workerUrl, adminToken, name, fetchImpl = fetch }) {
+export async function mintOrReplaceAccessToken({ workerUrl, adminToken, name, deliver, fetchImpl = fetch }) {
   return mintAndRevoke({
     workerUrl,
     adminToken,
     name,
     fetchImpl,
+    deliver,
     shouldRevoke: (device) => device.name === name,
   });
 }
@@ -692,9 +706,43 @@ export function tokenOutputPlan({ isTty, out = null, printToken = false }) {
   };
 }
 
-/** Writes the handoff a non-interactive caller asked for, readable only by its owner. */
-export function writeTokenHandoff(file, payload) {
-  return writeSecretFile(file, `${JSON.stringify(payload, null, 2)}\n`);
+// Reserve a new destination before provisioning. Never follow or clobber a
+// file chosen by mistake. Keep the same descriptor through delivery and flush
+// the result before allowing any old credentials to be retired.
+export async function withTokenOutput(output, run) {
+  if (output.kind === "refuse") throw new Error(output.reason);
+  if (output.kind === "stdout") {
+    return run((_payload, summary) => new Promise((resolve, reject) => {
+      process.stdout.write(`${summary()}\n`, (error) => error ? reject(error) : resolve());
+    }));
+  }
+  const file = path.resolve(output.file);
+  if (/^(?:\.env(?:\.|$)|DEPLOY-CREDENTIALS)/i.test(path.basename(file))) {
+    throw new Error("--out must not be a deployment file");
+  }
+  const fd = openSync(file, "wx", 0o600);
+  const sameFile = () => {
+    const current = lstatSync(file, { throwIfNoEntry: false });
+    const original = fstatSync(fd);
+    return current?.dev === original.dev && current.ino === original.ino;
+  };
+  let delivered = false;
+  try {
+    fchmodSync(fd, 0o600);
+    return await run((payload) => {
+      writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`);
+      fsyncSync(fd);
+      if (!sameFile()) throw new Error("token destination changed");
+      delivered = true;
+      console.log(`Access token written to ${file} (mode 0600), not printed here.`);
+    });
+  } finally {
+    try {
+      if (!delivered && sameFile()) rmSync(file);
+    } finally {
+      closeSync(fd);
+    }
+  }
 }
 
 // --- final output ------------------------------------------------------------
@@ -876,10 +924,7 @@ export function writeHandoff(root, deploymentName, sections) {
   // credentials before the new ones land, and would expose them at whatever mode that file had
   // until the chmod caught up. Rename is atomic, so the file is either the old one or the new
   // one — never a half-written document whose mere presence suppresses the next rotation.
-  const temp = `${file}.tmp`;
-  writeSecretFile(temp, `${body}\n`, { fresh: true });
-  renameSync(temp, file);
-  return file;
+  return writeSecretFile(file, `${body}\n`);
 }
 
 /**

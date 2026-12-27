@@ -145,6 +145,7 @@ export function parseDeploymentName(value, base) {
     throw new Error("a deployment name is required — pass --vault <name>");
   }
   const name = value.trim();
+  if (name === "example") throw new Error("invalid deployment name: example is reserved for the tracked template");
   if (!DEPLOYMENT_NAME_RE.test(name)) {
     throw new Error(
       `invalid deployment name "${name}" — it becomes a Worker script name and an R2 bucket ` +

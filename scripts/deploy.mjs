@@ -54,7 +54,7 @@ export const WORKER_OBSERVABILITY = { enabled: true, head_sampling_rate: 0.01 };
  * The admin token mints and revokes access tokens for the whole vault, so it belongs with the
  * bearer rather than only in a dotfile the operator has to know to look in.
  */
-export function workerHandoffSection({ url, adminToken, adminTokenKept, bucket, retention, envFile }) {
+export function workerHandoffSection({ url, adminToken, adminTokenKept, bucket, retention, envFile, deploymentName = null }) {
   return [
     "-".repeat(88),
     "  VAULT WORKER",
@@ -74,7 +74,7 @@ export function workerHandoffSection({ url, adminToken, adminTokenKept, bucket, 
     `  It is also written to ./${envFile}, which the scripts read; this copy is for your own`,
     "  records so you are not depending on a dotfile you might not think to back up.",
     "",
-    "  Add a device:  node scripts/access-token.mjs",
+    `  Add a device:  node scripts/access-token.mjs${deploymentName ? ` --vault ${deploymentName}` : ""}`,
     "",
   ].join("\n");
 }
@@ -411,6 +411,7 @@ if (invokedDirectly) {
     if (agentWritable && !withAgent) {
       throw new Error("--agent-writable does nothing without --agent");
     }
+    if (argv.filter((arg) => arg === "--vault").length > 1) throw new Error("pass --vault once");
     const vaultFlag = argv.includes("--vault") ? (argv[argv.indexOf("--vault") + 1] ?? "") : null;
     if (vaultFlag !== null && (vaultFlag === "" || vaultFlag.startsWith("--"))) {
       throw new Error("--vault needs a name");
@@ -482,6 +483,7 @@ if (invokedDirectly) {
         bucket: bucketName,
         retention,
         envFile,
+        deploymentName,
       }),
     };
 

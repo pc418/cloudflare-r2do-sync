@@ -415,7 +415,7 @@ node scripts/access-token.mjs --list           # active tokens (no token materia
 node scripts/access-token.mjs --rotate         # fresh token, revokes ALL others
 node scripts/access-token.mjs --name phone     # an extra token, revocable on its own
 node scripts/access-token.mjs --revoke <id>
-node scripts/access-token.mjs --out token.json # 0600 file instead of the screen
+node scripts/access-token.mjs --out token.json # new 0600 file instead of the screen
 ```
 
 A token prints only to a terminal; piped into a file or CI log it refuses (use `--out` or
@@ -477,7 +477,7 @@ node scripts/access-token.mjs --vault notes-2 --list
 **Pass `--vault` to every later command for that vault.** Without it a script means your
 default deployment and *succeeds* there rather than failing usefully; the resolved vault is
 printed before anything is created. A name is refused if it is your default deployment's name,
-an unrelated existing bucket, anything containing `sandbox` (the marker
+`example` (the tracked template), an unrelated existing bucket, anything containing `sandbox` (the marker
 `scripts/sandbox.mjs --destroy --all` deletes), or a Worker already on your account —
 `--adopt-worker` is the deliberate way past, and only right for a vault of your own whose
 `.env.<name>` you lost.

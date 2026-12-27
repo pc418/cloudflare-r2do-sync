@@ -30,7 +30,7 @@ import {
   revokeAccessToken,
   rotateAccessToken,
   tokenOutputPlan,
-  writeTokenHandoff,
+  withTokenOutput,
 } from "./setup-lib.mjs";
 
 export { normalizeWorkerUrl };
@@ -101,7 +101,7 @@ export function parseAccessTokenArgs(argv) {
     const arg = argv[i];
     if (arg === "--vault") {
       const value = argv[++i];
-      if (!value || value.startsWith("--")) throw new Error("--vault needs a name");
+      if (!value?.trim() || value.startsWith("--") || opts.vault !== null) throw new Error("--vault needs a name exactly once");
       opts.vault = value;
     } else if (arg === "--list") opts.mode = "list";
     else if (arg === "--rotate") opts.mode = "rotate";
@@ -185,27 +185,19 @@ async function main() {
     return;
   }
 
-  const { minted, revoked } =
-    opts.mode === "rotate"
-      ? await rotateAccessToken({ ...api, name: opts.name })
-      : await mintOrReplaceAccessToken({ ...api, name: opts.name });
+  const { minted, revoked } = await withTokenOutput(output, (send) => {
+    const issue = opts.mode === "rotate" ? rotateAccessToken : mintOrReplaceAccessToken;
+    return issue({ ...api, name: opts.name, deliver: (token) => send({
+      workerUrl: WORKER_URL, accessToken: token.token, tokenId: token.id, tokenName: opts.name,
+    }, () => summary(WORKER_URL, token.token, opts.name, deployment)) });
+  });
 
   console.log(`id: ${minted.id}   (needed to revoke this one later)`);
   if (revoked.length > 0) {
     console.log(`replaced ${revoked.length} active token(s): ${revoked.map((t) => t.name).join(", ")}`);
     console.log("Any device still holding an old token now fails to sync until it gets this one.");
   }
-  if (output.kind === "file") {
-    const file = writeTokenHandoff(output.file, {
-      workerUrl: WORKER_URL,
-      accessToken: minted.token,
-      tokenId: minted.id,
-      tokenName: opts.name,
-    });
-    console.log(`access token written to ${file} (mode 0600). It is not printed here.`);
-    return;
-  }
-  console.log(summary(WORKER_URL, minted.token, opts.name, deployment));
+
 }
 
 const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;

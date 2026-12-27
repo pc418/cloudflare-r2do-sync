@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -13,7 +13,7 @@ import {
   resolveDeploymentRequest,
   parseWranglerAccount,
   tokenOutputPlan,
-  writeTokenHandoff,
+  withTokenOutput,
   renderRestDeployCheck,
   renderAccountCheck,
   renderSetupSummary,
@@ -42,15 +42,17 @@ test("a terminal prints the token; a pipe refuses unless told where to put it", 
   assert.equal(tokenOutputPlan({ isTty: true, out: "tok.json" }).kind, "file");
 });
 
-test("the token handoff file is written owner-only, even over a permissive existing file", () => {
+test("token output is reserved before mutation, never over an existing file", async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), "setup-lib-tok-"));
+  t.after(() => rmSync(root, { recursive: true }));
   const file = path.join(root, "token.json");
-  writeFileSync(file, "{}\n");
-  chmodSync(file, 0o644);
-
-  writeTokenHandoff(file, { workerUrl: "https://x.test", accessToken: "secret-token" });
-
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  const output = { kind: "file", file };
+  await assert.rejects(withTokenOutput({ ...output, file: `${file}/missing` }, assert.fail), /ENOENT/);
+  await withTokenOutput(output, (send) => {
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    send({ accessToken: "secret-token" });
+  });
+  await assert.rejects(withTokenOutput(output, assert.fail), /EEXIST/);
   assert.equal(JSON.parse(readFileSync(file, "utf8")).accessToken, "secret-token");
 });
 
@@ -267,11 +269,9 @@ test("a vault name comes from the flag, then the environment, then not at all", 
     requested: null,
     source: null,
   });
-  // An empty value is not a vault name, so it must not select a `.env.` file.
-  assert.deepEqual(resolveDeploymentRequest({ flag: "  ", processEnv: { VAULT_NAME: "  " } }), {
-    requested: null,
-    source: null,
-  });
+  for (const processEnv of [{}, { VAULT_NAME: "other" }]) {
+    assert.throws(() => resolveDeploymentRequest({ flag: "  ", processEnv }), /--vault/);
+  }
 });
 
 test("the deploy check says a named vault is a separate, empty one", () => {
@@ -486,7 +486,7 @@ test("rotation mints a replacement and revokes every other active token", async 
 
   const { minted, revoked } = await rotateAccessToken({
     workerUrl: "https://sync.example.com",
-    adminToken: "admin",
+    adminToken: "admin", deliver: () => {},
     fetchImpl: api.fetchImpl,
   });
 
@@ -512,7 +512,7 @@ test("re-issuing a name replaces that token instead of stacking a second live on
 
   const { minted, revoked } = await mintOrReplaceAccessToken({
     workerUrl: "https://sync.example.com",
-    adminToken: "admin",
+    adminToken: "admin", deliver: () => {},
     name: "vault",
     fetchImpl: api.fetchImpl,
   });
@@ -537,7 +537,7 @@ test("re-issuing leaves tokens with other names alone", async () => {
 
   await mintOrReplaceAccessToken({
     workerUrl: "https://sync.example.com",
-    adminToken: "admin",
+    adminToken: "admin", deliver: () => {},
     name: "vault",
     fetchImpl: api.fetchImpl,
   });
@@ -558,7 +558,7 @@ test("issuing converges to one token even after earlier duplicates piled up", as
 
   const { minted } = await mintOrReplaceAccessToken({
     workerUrl: "https://sync.example.com",
-    adminToken: "admin",
+    adminToken: "admin", deliver: () => {},
     name: "vault",
     fetchImpl: api.fetchImpl,
   });
@@ -573,7 +573,7 @@ test("issuing the first token revokes nothing", async () => {
   const api = fakeAdminApi();
   const { revoked } = await mintOrReplaceAccessToken({
     workerUrl: "https://sync.example.com",
-    adminToken: "admin",
+    adminToken: "admin", deliver: () => {},
     name: "vault",
     fetchImpl: api.fetchImpl,
   });
@@ -589,7 +589,7 @@ test("rotation reports a failed revoke instead of claiming the old token is dead
       : api.fetchImpl(url, init);
 
   await assert.rejects(
-    rotateAccessToken({ workerUrl: "https://sync.example.com", adminToken: "admin", fetchImpl }),
+    rotateAccessToken({ workerUrl: "https://sync.example.com", adminToken: "admin", fetchImpl, deliver: () => {} }),
     /revoke ghost failed: HTTP 500/
   );
 });
@@ -882,6 +882,8 @@ test("the handover temp sibling is a fresh 0600 file, never a stale 0644 one or 
     // A symbolic link planted at the temp path is replaced, not written through.
     const decoy = path.join(root, "decoy.txt");
     writeFileSync(decoy, "decoy\n");
+    assert.equal(readFileSync(`${file}.tmp`, "utf8"), "stale\n");
+    rmSync(`${file}.tmp`);
     symlinkSync(decoy, `${file}.tmp`);
     writeHandoff(root, "notes-2", { vault: "ADMIN_TOKEN SENTINEL-2" });
     assert.equal(readFileSync(decoy, "utf8"), "decoy\n");
@@ -891,33 +893,46 @@ test("the handover temp sibling is a fresh 0600 file, never a stale 0644 one or 
   }
 });
 
-test("a token handoff file is 0600 before the token is written, and closed if the write fails", async () => {
+test("failed private writes leave previous env and working token intact", async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), "secret-token-"));
-  try {
-    const file = path.join(root, "tok.json");
-    writeFileSync(file, "{}\n");
-    chmodSync(file, 0o644);
-    const { seen } = await modesAtWrite(() => writeTokenHandoff(file, { token: "SENTINEL-token" }));
-    const secret = seen.filter((w) => w.data.includes("SENTINEL-token"));
-    assert.equal(secret.length, 1);
-    assert.equal(secret[0].mode, 0o600);
-
-    let failed;
-    const { seen: attempted, closed } = await modesAtWrite(
-      () => {
-        try {
-          writeTokenHandoff(file, { token: "SENTINEL-again" });
-        } catch (error) {
-          failed = error;
-        }
-      },
-      { failWrites: true }
-    );
-    assert.match(String(failed), /disk full/);
-    assert.equal(attempted.length, 1);
-    assert.notEqual(attempted[0].fd, null, "written through the descriptor that was tightened");
-    assert.ok(closed.includes(attempted[0].fd), "the descriptor is closed when the write fails");
-  } finally {
-    rmSync(root, { recursive: true, force: true });
+  t.after(() => rmSync(root, { recursive: true }));
+  const file = path.join(root, "tok.json");
+  upsertEnvFile(root, { BACKUP_MASTER: "keep" });
+  const api = fakeAdminApi({ devices: [{ id: "old", name: "vault" }] });
+  const { seen, closed } = await modesAtWrite(async () => {
+    assert.throws(() => upsertEnvFile(root, { ADMIN_TOKEN: "new" }), /disk full/);
+    await assert.rejects(withTokenOutput({ kind: "file", file }, (send) => rotateAccessToken({
+      workerUrl: "https://sync.example.com", adminToken: "admin", deliver: send, fetchImpl: api.fetchImpl,
+    })), /old tokens kept: disk full/);
+  }, { failWrites: true });
+  assert.equal(seen.length, 2);
+  for (const write of seen) {
+    assert.equal(write.mode, 0o600);
+    assert.ok(closed.includes(write.fd));
   }
+  assert.equal(existsSync(file), false);
+  assert.deepEqual(loadEnvFile(root), { BACKUP_MASTER: "keep" });
+  assert.deepEqual(api.state.filter((d) => !d.revoked).map((d) => d.id), ["old"]);
+});
+
+test("replacement reaches disk before retirement and survives a partial revoke", async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), "secret-token-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  const file = path.join(root, "token");
+  const api = fakeAdminApi({ devices: [{ id: "old", name: "vault" }, { id: "other", name: "phone" }] });
+  await assert.rejects(withTokenOutput({ kind: "file", file }, (deliver) => rotateAccessToken({
+    workerUrl: "https://sync.example.com", adminToken: "admin", deliver,
+    fetchImpl: (url, init) => {
+      if (init.method === "DELETE") assert.equal(JSON.parse(readFileSync(file)).token, "token-1");
+      if (url.endsWith("/other")) return new Response("", { status: 401 });
+      return api.fetchImpl(url, init);
+    },
+  })), /delivered; retirement incomplete after 1.*HTTP 401/);
+  assert.equal(JSON.parse(readFileSync(file)).token, "token-1");
+});
+
+test("the tracked template cannot become a deployment file", async () => {
+  const { parseDeploymentName } = await import("./worker-config.mjs");
+  assert.throws(() => parseDeploymentName(" example ", { scriptName: "main", bucket: "main" }), /reserved/);
+  assert.throws(() => deploymentEnvFile("example"), /unusable/);
 });

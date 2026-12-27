@@ -28,7 +28,7 @@ import {
   resolveDeploymentEnv,
   resolveDeploymentRequest,
   tokenOutputPlan,
-  writeTokenHandoff,
+  withTokenOutput,
   parseWranglerAccount,
   renderSetupSummary,
   resolveAuthPath,
@@ -41,8 +41,7 @@ import { deployViaWrangler } from "./setup-wrangler.mjs";
 const WORKER_DIR = path.join(ROOT, "worker");
 
 function die(message) {
-  console.error(`\nsetup failed: ${message}`);
-  process.exit(1);
+  throw new Error(message);
 }
 
 // The pinned devDependency, so setup deploys with the wrangler this repo was tested
@@ -89,6 +88,7 @@ async function confirm(question) {
 
 // --- main --------------------------------------------------------------------
 
+async function main() {
 let opts;
 try {
   opts = parseSetupArgs(process.argv.slice(2));
@@ -163,6 +163,7 @@ if (output.kind === "refuse") {
   );
 }
 
+return withTokenOutput(output, async (send) => {
 let deployment;
 try {
   if (auth.path === "token") {
@@ -237,32 +238,25 @@ for (let attempt = 1; issued === null; attempt++) {
       workerUrl,
       adminToken: deployment.adminToken,
       name: opts.tokenName,
+      deliver: (token) => send({
+        workerUrl, accessToken: token.token, tokenId: token.id, tokenName: opts.tokenName,
+      }, () => renderSetupSummary({
+        workerUrl, accessToken: token.token, tokenName: opts.tokenName, deploymentName, envFile,
+      })),
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const transient = !deployment.adminTokenKept && /HTTP 401/.test(message);
+    const transient = !deployment.adminTokenKept && /^(list|mint) failed: HTTP 401/.test(message);
     if (!transient || attempt >= 20) die(`could not issue the access token: ${message}`);
     console.log("rotated admin credential not accepted yet (deploy still propagating) — retrying...");
     await new Promise((resolve) => setTimeout(resolve, 3000));
   }
 }
 
-if (output.kind === "file") {
-  const file = writeTokenHandoff(output.file, {
-    workerUrl,
-    accessToken: issued.minted.token,
-    tokenId: issued.minted.id,
-    tokenName: opts.tokenName,
-  });
-  console.log(`\nSetup complete. Access token written to ${file} (mode 0600), not printed here.`);
-} else {
-  console.log(
-    renderSetupSummary({
-      workerUrl,
-      accessToken: issued.minted.token,
-      tokenName: opts.tokenName,
-      deploymentName,
-      envFile,
-    })
-  );
+ });
 }
+
+main().catch((error) => {
+  console.error(`\nsetup failed: ${error.message}`);
+  process.exitCode = 1;
+});

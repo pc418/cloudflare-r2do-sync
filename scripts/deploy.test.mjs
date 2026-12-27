@@ -706,3 +706,8 @@ test("both lookups that act on absence go through workerLookup", () => {
   assert.match(source, /workerLookup\("list the Worker's secrets", await cf\(`\/workers\/scripts\/\$\{SCRIPT\}\/secrets`\)\)/);
   assert.doesNotMatch(source, /live\.status === 200 \?/);
 });
+
+test("the handover issues tokens for the selected vault", async () => {
+  const { workerHandoffSection } = await import("./deploy.mjs");
+  assert.match(workerHandoffSection({ retention: {}, deploymentName: "notes-2" }), /access-token\.mjs --vault notes-2/);
+});
