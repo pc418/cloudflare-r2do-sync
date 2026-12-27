@@ -1476,7 +1476,10 @@ export class VaultLock extends DurableObject<Env> {
     // Past the head-retry case, a known ID can only be an attempt to overwrite a snapshot
     // that already exists — or to re-create one GC has deleted, whose ID other retained
     // manifests may still name as a parent. Either forms a chain no walk can terminate.
-    if (this.#idRegistered(manifest.id)) {
+    // A legacy cut can predate the ID registry itself. Until reconciliation
+    // reserves that missing parent, the surviving child's link still names it.
+    if (this.#idRegistered(manifest.id) || (this.#meta("gc_tail") === null &&
+        this.ctx.storage.sql.exec("SELECT 1 FROM manifest_index WHERE parent = ? LIMIT 1", manifest.id).toArray().length > 0)) {
       return {
         ok: false,
         code: "duplicate_manifest_id",
@@ -1495,6 +1498,10 @@ export class VaultLock extends DurableObject<Env> {
       if (this.#gcIndexReady() || this.#gcIndexMigrating()) {
         throw new Error(`manifest ${id} is missing from the GC index`);
       }
+      const registered = this.ctx.storage.sql.exec<{ original_etag: string | null }>(
+        "SELECT original_etag FROM manifest_ids WHERE id = ?", id
+      ).toArray()[0]?.original_etag;
+      if (registered && registered !== etag) throw new Error(`manifest ${id} changed since registration`);
       return false;
     }
     if (row.etag !== etag) throw new Error(`manifest ${id} changed in R2 after it was indexed`);

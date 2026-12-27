@@ -161,10 +161,38 @@ describe("gc chain walking", () => {
     const rewritten = makeManifest({ id: parent.id, files: { note: { h } } });
     await env.VAULT.put(`manifests/${parent.id}.json`, JSON.stringify(rewritten));
     const child = makeManifest({ parent: parent.id, files: rewritten.files });
-    expect((await commit(token, rewritten, null)).status).toBe(500);
     expect((await commit(token, child, parent.id)).status).toBe(500);
+    expect((await commit(token, rewritten, null)).status).toBe(500);
     expect(await head()).toBe(parent.id);
     expect(await storedManifest(child.id)).toBeNull();
+  });
+
+  it("rejects a rewritten head while an index reset is pending", async () => {
+    const parent = makeManifest({ files: {} });
+    await commitOk(parent, null);
+    await runInDurableObject(env.VAULT_LOCK.getByName("default"), (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM manifest_index");
+      state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_index_backfilled'");
+    });
+    await env.VAULT.put(`manifests/${parent.id}.json`, JSON.stringify({ ...parent, device: "changed" }));
+    const child = makeManifest({ parent: parent.id, files: {} });
+    expect((await commit(token, child, parent.id)).status).toBe(500);
+    expect(await head()).toBe(parent.id);
+  });
+
+  it("reserves an ID still named by a legacy cut before the first sweep", async () => {
+    const a = makeManifest({ files: {} });
+    const b = makeManifest({ parent: a.id, files: {} });
+    await commitOk(a, null);
+    await commitOk(b, a.id);
+    await env.VAULT.delete(`manifests/${a.id}.json`);
+    await runInDurableObject(env.VAULT_LOCK.getByName("default"), (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM manifest_index WHERE id = ?", a.id);
+      state.storage.sql.exec("DELETE FROM manifest_ids WHERE id = ?", a.id);
+      state.storage.sql.exec("DELETE FROM meta WHERE key = 'gc_tail'");
+    });
+    expect((await commit(token, { ...a, parent: b.id }, b.id)).status).toBe(409);
+    expect(await head()).toBe(b.id);
   });
 
   it("checks a pre-index parent's identity even without an ETag", async () => {
