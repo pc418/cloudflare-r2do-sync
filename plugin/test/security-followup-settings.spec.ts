@@ -377,8 +377,10 @@ describe("B1: an interrupted encryption change resumes only on proof", () => {
     const saved = await flushToDisk(plugin);
     expect(saved.settings.masterKey).toBe(r.newKey);
     expect(saved.pendingEncryptionTransition).toBeNull();
-    // The cached state was built under the old key, so the next pass pulls under the new one.
-    expect(saved.state).toBeNull();
+    expect(saved.state).toMatchObject({
+      lastSyncedHead: CHILD, keyId: r.newCrypto.keyId,
+      files: { [NOTE]: (await encryptedEntry(r.newCrypto)).entry },
+    });
   });
 
   it("recovers a landed plaintext migration after accepting another local case spelling", async () => {
@@ -397,10 +399,22 @@ describe("B1: an interrupted encryption change resumes only on proof", () => {
     // Crash between the successful CAS and the local save: reboot with the source state.
     r.data.state = store.state;
     r.server.head = (await engine.migrateEncryption(null)).head;
-    const { plugin } = await boot(r.data);
+    const edited = new TextEncoder().encode("edited before recovery\n");
+    const { plugin } = await boot(r.data, app => {
+      app.vault.adapter = {
+        list: async () => ({ files: ["Note.md"], folders: [] }),
+        stat: async (path: string) => path === "Note.md" ? { type: "file", size: edited.length, mtime: 2 } : null,
+        readBinary: async () => edited.slice().buffer,
+      };
+    });
     expect(plugin.settings.encryptionMode).toBe("plaintext");
     expect((await flushToDisk(plugin)).pendingEncryptionTransition).toBeNull();
     expect(commitsAttempted(r.server)).toBe(0);
+    await plugin.syncNow();
+    const published = r.server.commits[0];
+    expect(published?.v === 1 && Object.keys(published.files)).toEqual([NOTE]);
+    expect(published.v === 1 && published.files[NOTE].h).toBe(await sha256Hex(edited));
+    expect(plugin.lastConflicts).toEqual([]);
   });
 
   it("completes a plaintext change whose child carries exactly the source's content", async () => {
@@ -837,5 +851,50 @@ describe("B5: first-sync consent after a setup link", () => {
     // Rendered as the text of a paragraph, so even a hostile name could not become markup.
     const content = (Modal.shown.at(-1) as unknown as { contentEl: FakeElement }).contentEl;
     expect(content.children.some((el) => el.tag === "p" && el.text.includes("https://other.example.net"))).toBe(true);
+  });
+});
+
+
+describe("migration obligations", () => {
+  it.each([false, true])("backs up a minted key before migrating plaintext (restart: %s)", async restart => {
+    const key = generateMasterKey();
+    const files = { [NOTE]: { h: await sha256Hex(NOTE_BYTES), size: NOTE_BYTES.length, mtime: 1 } };
+    const server = newServer({ head: SOURCE, manifests: new Map([[SOURCE, await snapshot(null, SOURCE, null, files)]]),
+      blobs: new Map([[files[NOTE].h, NOTE_BYTES]]) });
+    const { plugin } = await boot({
+      settings: baseSettings({ encryptionMode: "plaintext", syncSettings: false }),
+      state: { lastSyncedHead: SOURCE, files, keyId: null },
+      pendingEncryptionTransition: restart ? { mode: "encrypted", key, backedUp: false, vaultSalt: SALT } : null,
+    });
+    if (!restart) plugin.requestEncryptionTarget("encrypted", key, SALT, { minted: true });
+    await until(() => Modal.shown.length > 0, "backup window");
+    expect(server.commits).toHaveLength(0);
+    expect(plugin.settings.encryptionMode).toBe("plaintext");
+    const backup = Modal.shown.at(-1) as unknown as { opts: { onSaved: () => Promise<void> } };
+    await backup.opts.onSaved();
+    expect(server.commits).toHaveLength(1);
+    expect(plugin.settings.masterKeyBackedUp).toBe(true);
+  });
+
+  it("rewrites the previously read policy after a crash before the deferred PUT", async () => {
+    const r = await interrupted("rekey");
+    r.data.settings.syncSettings = true;
+    r.server.settings = await settingsDoc(3, r.oldCrypto, 4, { historyLimit: 19 }, SALT);
+    const { plugin } = await boot(r.data);
+    expect(plugin.settings.masterKey).toBe(r.newKey);
+    expect(r.server.settingsPuts).toHaveLength(0);
+    plugin.onunload();
+    const next = await boot(saves(plugin).at(-1)!);
+    await next.plugin.syncNow();
+    expect(next.plugin.keyMismatch).toBeNull();
+    expect(r.server.settingsPuts).toHaveLength(1);
+    const doc = r.server.settingsPuts[0];
+    expect(doc).toMatchObject({ v: 3, keyId: r.newCrypto.keyId, rev: 5 });
+    if (doc.v !== 3) throw new Error("expected encrypted policy");
+    const policy = await r.newCrypto.decryptSettingsJson(doc.enc, settingsAad({
+      v: 3, device: doc.device, rev: 5, keyId: doc.keyId, vaultSalt: doc.vaultSalt,
+    }));
+    expect(policy).toMatchObject({ historyLimit: 19 });
+    expect(saves(next.plugin).at(-1)?.settings.rewritePolicyRev).toBeUndefined();
   });
 });

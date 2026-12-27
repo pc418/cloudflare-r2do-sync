@@ -12,6 +12,7 @@ import { SettingsStaleError, SyncApi, type HttpClient } from "./api";
 import {
   VaultCrypto,
   generateMasterKey,
+  manifestAad,
   generateVaultSalt,
   parseMasterKey,
   parseVaultSalt,
@@ -126,7 +127,7 @@ import {
   type SettingsDoc,
   type SettingsRev,
 } from "./settings-doc";
-import type { StateStore, SyncState } from "./types";
+import { parseFileEntries, type StateStore, type SyncState } from "./types";
 import type { SyncMode } from "./sync-policy";
 import {
   dataResponsibility,
@@ -305,6 +306,8 @@ export interface Settings {
    */
   largeMarkdownAsText: boolean;
   /** Path-free local obligations. Older releases carry unknown settings through a save. */
+  /** Revision opened before migration; zero also covers a confirmed absence. */
+  rewritePolicyRev?: number;
   automaticWork?: "event" | "cooldown" | "audit";
 }
 
@@ -840,7 +843,10 @@ export default class LogSyncPlugin extends Plugin {
     // A hand-edited `data.json` can point this device at a different vault between loads.
     // Dropping the cached head without dropping the consent leaves the flag alone to
     // suppress the gate, so the first pass against a stranger's files happens unwarned.
-    if (!sameEndpoint) this.settings.firstSyncAcknowledged = false;
+    if (!sameEndpoint) {
+      this.settings.firstSyncAcknowledged = false;
+      delete this.settings.rewritePolicyRev;
+    }
     this.#log = data?.log ?? [];
     this.#lastSuccessAt = data?.lastSuccessAt;
     this.#lastFailureAt = data?.lastFailureAt;
@@ -946,6 +952,9 @@ export default class LogSyncPlugin extends Plugin {
     if (this.#pendingEncryptionTransition !== null) {
       await this.#resumeEncryptionTransition();
     }
+
+    // A migration may have landed just before shutdown, before its deferred PUT.
+    if (this.settings.rewritePolicyRev !== undefined) this.#schedulePushSharedSettings();
 
     const onChange = (file: TAbstractFile) => {
       this.#scheduleChanged([file.path], file instanceof TFolder);
@@ -1345,6 +1354,12 @@ export default class LogSyncPlugin extends Plugin {
     const run = this.#settingsLane.then(async () => {
       this.#checkIdentity(identity);
       try {
+        if (this.settings.rewritePolicyRev !== undefined) {
+          // Compare-and-set only against a revision opened in the old mode. Pulling
+          // that document under the new key would fail before reaching this PUT.
+          await this.#pushSharedSettings(identity);
+          return;
+        }
         if (action !== "push") await this.#pullSharedSettings(identity);
         this.#checkIdentity(identity);
         if (action !== "pull") await this.#pushSharedSettings(identity);
@@ -1354,6 +1369,12 @@ export default class LogSyncPlugin extends Plugin {
         // A winning revision isn't permission to overwrite its unseen contents.
         if (!(e instanceof SettingsStaleError)) throw e;
         await this.#pullSharedSettings(identity);
+        this.#checkIdentity(identity);
+        if (this.settings.rewritePolicyRev !== undefined &&
+            (this.#sharedSettings?.rev.rev ?? 0) >= e.rev) {
+          delete this.settings.rewritePolicyRev;
+          await this.#persist();
+        }
       }
     });
     this.#settingsLane = run.catch(() => {});
@@ -1496,18 +1517,19 @@ export default class LogSyncPlugin extends Plugin {
   }
 
   async #pushSharedSettings(identity: number): Promise<void> {
-    if (this.#sharedSettings === null && !this.#policyAbsent) return;
+    const rewrite = this.settings.rewritePolicyRev;
+    if (rewrite === undefined && this.#sharedSettings === null && !this.#policyAbsent) return;
     const api = this.#settingsApi();
     if (api === null) return;
     // The endpoint this PUT goes to, captured before any await can see the URL change.
     const endpoint = endpointIdentity(this.settings.serverUrl);
     const fingerprint = sharedFingerprint(this.settings);
-    if (this.#sharedSettings?.fingerprint === fingerprint) return;
+    if (rewrite === undefined && this.#sharedSettings?.fingerprint === fingerprint) return;
 
     const shared = { ...extractSharedSettings(this.settings) } as Record<string, unknown>;
     const vaultSalt = this.settings.vaultSalt === "" ? {} : { vaultSalt: this.settings.vaultSalt };
 
-    const nextRev = (this.#policyAbsent ? 0 : this.#sharedSettings?.rev.rev ?? 0) + 1;
+    const nextRev = (rewrite ?? (this.#policyAbsent ? 0 : this.#sharedSettings?.rev.rev ?? 0)) + 1;
     const rev: SettingsRev = {
       updatedAt: Date.now(),
       device: this.settings.deviceName,
@@ -1543,6 +1565,7 @@ export default class LogSyncPlugin extends Plugin {
     await api.putSettingsDoc(doc);
     this.#checkIdentity(identity);
     this.#policyAbsent = false;
+    delete this.settings.rewritePolicyRev;
     this.#sharedSettings = { rev, fingerprint };
     if (doc.v === 3) this.settings.authenticatedSettingsEndpoint = endpoint;
     await this.#persist();
@@ -1554,9 +1577,10 @@ export default class LogSyncPlugin extends Plugin {
    */
   #schedulePushSharedSettings(): void {
     if (this.#settingsApi() === null) return;
-    if (this.#sharedSettings === null && !this.#policyAbsent) return;
+    const rewrite = this.settings.rewritePolicyRev;
+    if (rewrite === undefined && this.#sharedSettings === null && !this.#policyAbsent) return;
     const identity = this.#identity;
-    if (this.#sharedSettings?.fingerprint === sharedFingerprint(this.settings)) return;
+    if (rewrite === undefined && this.#sharedSettings?.fingerprint === sharedFingerprint(this.settings)) return;
     if (this.#settingsPushTimer !== null) window.clearTimeout(this.#settingsPushTimer);
     this.#settingsPushTimer = window.setTimeout(() => {
       if (identity !== this.#identity) return;
@@ -2841,6 +2865,7 @@ export default class LogSyncPlugin extends Plugin {
     this.#lastConflicts = [];
     this.#suspendedToken = null;
     this.#resetWork();
+    delete this.settings.rewritePolicyRev;
     this.#stateServerUrl = endpointIdentity(payload.url);
     this.#bindIdentity(true);
     await this.saveSettings();
@@ -2861,10 +2886,12 @@ export default class LogSyncPlugin extends Plugin {
   /** Opens the mandatory one-time backup gate for the current generated key. */
   #promptBackupKey(): void {
     if (this.#backupModalOpen || this.settings.masterKey.trim() === "") return;
+    const identity = this.#identity;
     this.#backupModalOpen = true;
     new BackupKeyModal(this.app, {
       key: this.settings.masterKey,
       onSaved: async () => {
+        this.#checkIdentity(identity);
         await this.#applyEncryptionTarget({
           mode: "encrypted",
           key: this.settings.masterKey,
@@ -2873,7 +2900,7 @@ export default class LogSyncPlugin extends Plugin {
         });
       },
       onClose: () => {
-        this.#backupModalOpen = false;
+        if (identity === this.#identity) this.#backupModalOpen = false;
       },
     }).open();
   }
@@ -2888,6 +2915,7 @@ export default class LogSyncPlugin extends Plugin {
     vaultSalt: string,
     opts: { minted?: boolean } = {}
   ): void {
+    const identity = this.#identity;
     const trimmedKey = key.trim();
     if (mode === "encrypted") {
       try {
@@ -2913,26 +2941,14 @@ export default class LogSyncPlugin extends Plugin {
       // key" also describes a device joining an encrypted vault whose head happens to be
       // empty — and persisting a *replacement* key before its migration succeeds would adopt
       // this device onto a different key the moment the backup window is closed.
-      const firstKey = opts.minted === true && this.settings.masterKey.trim() === "";
+      const firstKey = opts.minted === true && !this.hasSyncedSnapshot && this.settings.masterKey.trim() === "";
       if (firstKey) {
         this.#backupModalOpen = true;
+        // Activation rebuilds into backup-required, which opens the ordinary prompt.
         void this.#applyEncryptionTarget({ mode, key: trimmedKey, backedUp: false, vaultSalt })
-          .then(() => {
-            // Now it is the device's key, so the window is reporting a fact rather than a
-            // proposal, and acknowledging only lifts the gate.
-            new BackupKeyModal(this.app, {
-              key: trimmedKey,
-              onSaved: async () => {
-                this.settings.masterKeyBackedUp = true;
-                await this.saveSettings();
-              },
-              onClose: () => {
-                this.#backupModalOpen = false;
-              },
-            }).open();
-          })
           .catch((error: unknown) => {
-            this.#backupModalOpen = false;
+            if (identity !== this.#identity) return;
+            if (identity === this.#identity) this.#backupModalOpen = false;
             new Notice(`Cannot create the vault key: ${message(error)}`, 0);
           });
         return;
@@ -2941,14 +2957,12 @@ export default class LogSyncPlugin extends Plugin {
       this.#backupModalOpen = true;
       new BackupKeyModal(this.app, {
         key: trimmedKey,
-        onSaved: () => this.#applyEncryptionTarget({
-          mode,
-          key: trimmedKey,
-          backedUp: true,
-          vaultSalt,
-        }),
+        onSaved: async () => {
+          this.#checkIdentity(identity);
+          await this.#applyEncryptionTarget({ mode, key: trimmedKey, backedUp: true, vaultSalt });
+        },
         onClose: () => {
-          this.#backupModalOpen = false;
+          if (identity === this.#identity) this.#backupModalOpen = false;
         },
       }).open();
       return;
@@ -2959,12 +2973,14 @@ export default class LogSyncPlugin extends Plugin {
   }
 
   async #applyEncryptionTarget(target: PendingEncryptionTransition): Promise<void> {
+    const identity = this.#identity;
     if (target.mode === "encrypted") parseVaultSalt(target.vaultSalt);
     const targetCrypto = target.mode === "encrypted" ? await VaultCrypto.fromText(target.key) : null;
     const currentKeyId = this.encryptionEnabled
       ? (await VaultCrypto.fromText(this.settings.masterKey)).keyId
       : null;
     const targetKeyId = targetCrypto?.keyId ?? null;
+    this.#checkIdentity(identity);
 
     // With no local base, inspect the remote rather than assuming it is empty. A fresh
     // target can adopt an absent head or an exact existing mode/key; transforming a
@@ -2993,6 +3009,7 @@ export default class LogSyncPlugin extends Plugin {
           );
         }
       }
+      this.#checkIdentity(identity);
       this.#activateEncryptionTarget(target);
       this.#pendingEncryptionTransition = null;
       await this.saveSettings();
@@ -3004,6 +3021,13 @@ export default class LogSyncPlugin extends Plugin {
       await this.saveSettings();
       return;
     }
+    if (target.mode === "encrypted" && !target.backedUp) {
+      this.requestEncryptionTarget(target.mode, target.key, target.vaultSalt);
+      return;
+    }
+    // Learn what we are about to re-encrypt before relinquishing the source key.
+    await this.#syncSharedSettings("pull");
+    this.#checkIdentity(identity);
     const engine = this.#engine;
     const scheduler = this.#scheduler;
     if (engine === null || scheduler === null) {
@@ -3023,6 +3047,7 @@ export default class LogSyncPlugin extends Plugin {
       // duration, and `#vaultRewrite` above is what keeps a conflict choice from meeting it
       // and being told "sync scheduler stopped".
       await scheduler.stopAndWait();
+      this.#checkIdentity(identity);
       let migrated: number;
       try {
         migrated = (await engine.migrateEncryption(targetCrypto)).files;
@@ -3031,7 +3056,9 @@ export default class LogSyncPlugin extends Plugin {
         // after the server took it, or the state save can fail after the commit. Only proof
         // that the remote is still in the source mode cancels the change; without proof
         // either way the change and the current key are both kept for the next start.
+        this.#checkIdentity(identity);
         const outcome = await this.#transitionOutcome(base, targetCrypto);
+        this.#checkIdentity(identity);
         if (outcome === "complete") {
           await this.#completeEncryptionTarget(target, targetCrypto);
           new Notice(ENCRYPTION_CHANGE_LANDED, 10_000);
@@ -3047,6 +3074,7 @@ export default class LogSyncPlugin extends Plugin {
         );
         throw error;
       }
+      this.#checkIdentity(identity);
       await this.#completeEncryptionTarget(target, targetCrypto);
       new Notice(
         `R2DO Sync migrated ${migrated} file(s) to ${target.mode === "encrypted" ? "encrypted" : "plaintext"} storage.`,
@@ -3078,6 +3106,7 @@ export default class LogSyncPlugin extends Plugin {
     base: TransitionBase | null,
     targetCrypto: VaultCrypto | null
   ): Promise<TransitionOutcome> {
+    const identity = this.#identity;
     try {
       const api = this.#transitionApi();
       const head = await api.getHead();
@@ -3085,7 +3114,7 @@ export default class LogSyncPlugin extends Plugin {
       const sourceCrypto = this.encryptionEnabled
         ? await VaultCrypto.fromText(this.settings.masterKey)
         : null;
-      return await classifyTransition({
+      const outcome = await classifyTransition({
         head,
         manifest,
         base,
@@ -3093,6 +3122,23 @@ export default class LogSyncPlugin extends Plugin {
         sourceCrypto,
         targetCrypto,
       });
+      // A crash between CAS and state save must not discard the merge base (in
+      // particular the verified disk spellings). Install only the proven child's
+      // actual path map, never source ciphertext references under the new key.
+      const keyId = targetCrypto?.keyId ?? null;
+      const state = this.#state;
+      if (outcome === "complete" && manifest && state && (state.keyId ?? null) !== keyId) {
+        const files = manifest.v === 1 ? manifest.files :
+          parseFileEntries(await targetCrypto!.decryptJson(manifest.enc, manifestAad(manifest)));
+        this.#checkIdentity(identity);
+        if (Object.keys(files).length === Object.keys(state.files).length &&
+            Object.keys(files).every(path => Object.hasOwn(state.files, path) &&
+              state.files[path].h === files[path].h && state.files[path].size === files[path].size)) {
+          this.#state = { lastSyncedHead: head, files, keyId, aliases: state.aliases,
+            remoteOnly: state.remoteOnly, lines: state.lines };
+        }
+      }
+      return outcome;
     } catch (error) {
       console.warn("R2DO Sync: could not check the encryption change against the remote", error);
       return "unverified";
@@ -3104,10 +3150,12 @@ export default class LogSyncPlugin extends Plugin {
     target: PendingEncryptionTransition,
     targetCrypto: VaultCrypto | null
   ): Promise<void> {
+    if (this.#policyAbsent || this.#sharedSettings !== null) {
+      this.settings.rewritePolicyRev = this.#policyAbsent ? 0 : this.#sharedSettings?.rev.rev ?? 0;
+    }
     this.#activateEncryptionTarget(target);
     this.#pendingEncryptionTransition = null;
-    // If the process died after CAS but before the engine persisted target state,
-    // force a target-mode pull rather than trusting a source-mode cache.
+    // An authenticated target with different content still requires a fresh pull.
     if ((this.#state?.keyId ?? null) !== (targetCrypto?.keyId ?? null)) this.#state = null;
     // Force the settings document to be rewritten under the target mode/key.
     this.#sharedSettings = null;
@@ -3130,18 +3178,25 @@ export default class LogSyncPlugin extends Plugin {
 
   /** Resume a crash-interrupted transition before any automatic pass can run. */
   async #resumeEncryptionTransition(): Promise<void> {
+    const identity = this.#identity;
     const pending = this.#pendingEncryptionTransition;
     if (pending === null || !this.settings.serverUrl || !this.settings.accessToken) return;
     try {
       if (pending.mode === "encrypted") parseVaultSalt(pending.vaultSalt);
       const targetCrypto = pending.mode === "encrypted" ? await VaultCrypto.fromText(pending.key) : null;
+      this.#checkIdentity(identity);
       // No snapshot of its own: nothing was migrated, and adoption checks the remote itself.
       if (this.#state?.lastSyncedHead == null) {
         await this.#applyEncryptionTarget(pending);
         return;
       }
       const outcome = await this.#transitionOutcome(this.#transitionBase(), targetCrypto);
+      this.#checkIdentity(identity);
       if (outcome === "complete") {
+        if (this.settings.syncSettings && this.#sharedSettings === null) {
+          await this.#syncSharedSettings("pull");
+          this.#checkIdentity(identity);
+        }
         await this.#completeEncryptionTarget(pending, targetCrypto);
         return;
       }
@@ -3151,6 +3206,7 @@ export default class LogSyncPlugin extends Plugin {
       }
       await this.#applyEncryptionTarget(pending);
     } catch (error) {
+      if (identity !== this.#identity) return;
       await this.rebuild();
       new Notice(`R2DO Sync could not resume encryption migration: ${message(error)}`, 0);
     }
@@ -3700,6 +3756,7 @@ export default class LogSyncPlugin extends Plugin {
         this.#suspendedToken = null;
       }
       this.#resetWork();
+      delete this.settings.rewritePolicyRev;
       this.#lastConflicts = [];
       this.#pendingEncryptionTransition = null;
       this.#state = null;
