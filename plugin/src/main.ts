@@ -493,7 +493,7 @@ export function emptyVaultConsentBody(mode: EncryptionMode, server = "", policy:
 }
 
 interface PersistedData {
-  settings: Settings & { workOwner?: string };
+  settings: Settings & { workOwner?: string; rewriteSourceKey?: string };
   state: SyncState | null;
   /** Endpoint whose manifest head/file cache the state belongs to. */
   stateServerUrl?: string;
@@ -868,6 +868,14 @@ export default class LogSyncPlugin extends Plugin {
   #settingsPushTimer: number | null = null;
   #settingsLane = Promise.resolve();
   #policyAbsent = false;
+  // Private, local and bound to the rewrite's owner. Empty means the source
+  // was plaintext. Never expose a retired key through the active settings.
+  #rewriteSourceKey: string | undefined;
+
+  #finishPolicyRewrite(): void {
+    delete this.settings.rewritePolicyRev;
+    this.#rewriteSourceKey = undefined;
+  }
   /**
    * Automatic requests (startup, resume, timer, file event) a recovery cooldown refused, as a
    * running count; `#cooldownPaid` is the count the newest completed pass covered. While it is
@@ -912,7 +920,7 @@ export default class LogSyncPlugin extends Plugin {
   async onload(): Promise<void> {
     const data = (await this.loadData()) as PersistedData | null;
     const savedSettings = data?.settings ?? null;
-    const { workOwner, ...fields } = savedSettings ?? {};
+    const { workOwner, rewriteSourceKey, ...fields } = savedSettings ?? {};
     this.settings = {
       ...DEFAULT_SETTINGS,
       ...fields,
@@ -958,12 +966,13 @@ export default class LogSyncPlugin extends Plugin {
     }
     this.#bindIdentity();
     if (sameEndpoint && workOwner === await this.#workFingerprint()) {
+      if (this.settings.rewritePolicyRev !== undefined) this.#rewriteSourceKey = rewriteSourceKey;
       const work = this.settings.automaticWork;
       if (work === "cooldown") this.#cooldownRefused++;
       this.#eventOwed = work === "event";
       this.#auditOwed = work === "audit" || this.#eventOwed || this.#cooldownOwed;
     } else {
-      delete this.settings.rewritePolicyRev;
+      this.#finishPolicyRewrite();
       delete this.settings.firstPassPending;
     }
     delete this.settings.automaticWork;
@@ -1483,12 +1492,13 @@ export default class LogSyncPlugin extends Plugin {
         if (e instanceof WrongVaultKeyError) this.#keyMismatch = e.message;
         // A winning revision isn't permission to overwrite its unseen contents.
         if (!(e instanceof SettingsStaleError)) throw e;
-        await this.#pullSharedSettings(identity);
+        const previous = this.settings.rewritePolicyRev;
+        await this.#pullSharedSettings(identity, e.rev);
         this.#checkIdentity(identity);
-        if (this.settings.rewritePolicyRev !== undefined &&
-            (this.#sharedSettings?.rev.rev ?? 0) >= e.rev) {
-          delete this.settings.rewritePolicyRev;
-          await this.#persist();
+        // Retry once against the authenticated winner. A second race leaves
+        // the updated revision and source key on disk for the next pass.
+        if (previous !== undefined && (this.settings.rewritePolicyRev ?? 0) > previous) {
+          await this.#pushSharedSettings(identity);
         }
       }
     });
@@ -1496,7 +1506,7 @@ export default class LogSyncPlugin extends Plugin {
     return run;
   }
 
-  async #pullSharedSettings(identity: number): Promise<void> {
+  async #pullSharedSettings(identity: number, winningRev = 0): Promise<void> {
     const api = this.#settingsApi();
     if (api === null) return;
     // The endpoint this document came from, captured before any await can see the URL change.
@@ -1507,13 +1517,26 @@ export default class LogSyncPlugin extends Plugin {
     this.#policyAbsent = raw === null;
     if (raw === null) return;
     if (!isSettingsDoc(raw)) throw new Error("shared settings document is malformed");
+    const rewrite = this.settings.rewritePolicyRev;
+    if (rewrite !== undefined && (raw.rev === undefined || raw.rev <= rewrite || raw.rev < winningRev)) {
+      throw new Error("shared settings document is malformed");
+    }
     const rev: SettingsRev = { updatedAt: raw.updatedAt, device: raw.device, rev: raw.rev };
     const newer = this.#sharedSettings === null || isNewerRev(rev, this.#sharedSettings.rev);
     // A same-revision document still matters when it carries a salt this device lacks.
     if (!newer && !reconcileVaultSalt(this.settings.vaultSalt, raw.vaultSalt).changed) return;
 
+    // A concurrent writer can still be using the pre-migration policy key.
+    // A lost PUT reply, on the other hand, leaves a document in the target mode.
+    const source = this.#rewriteSourceKey;
+    const sourceCrypto = raw.v !== 1 && source ? await VaultCrypto.fromText(source) : null;
+    const fromSource = raw.v === 1 ? source === "" : sourceCrypto?.keyId === raw.keyId;
+    this.#checkIdentity(identity);
+    const crypto = fromSource ? sourceCrypto : this.encryptionEnabled
+      ? await VaultCrypto.fromText(this.settings.masterKey) : null;
+    this.#checkIdentity(identity);
     // The format version, not the revision: a replay names whatever revision it likes.
-    if (raw.v !== 3 && this.#authenticatedSettingsRequired()) {
+    if (raw.v !== 3 && crypto !== null && this.settings.authenticatedSettingsEndpoint === endpoint) {
       if (!this.#warnedSettingsDowngrade) {
         this.#warnedSettingsDowngrade = true;
         const text =
@@ -1527,7 +1550,7 @@ export default class LogSyncPlugin extends Plugin {
       return;
     }
 
-    const plain = await this.#openSettingsDoc(raw);
+    const plain = await this.#openSettingsDoc(raw, crypto);
     this.#checkIdentity(identity);
     if (!this.settings.syncSettings) return;
     if (raw.v !== 1) this.#keyMismatch = null;
@@ -1561,6 +1584,10 @@ export default class LogSyncPlugin extends Plugin {
     if (salt.changed) this.#adoptVaultSalt(salt);
     const changed = applySharedSettings(this.settings, plain) || salt.changed;
     delete this.settings.carriedPolicy;
+    if (rewrite !== undefined) {
+      if (fromSource) this.settings.rewritePolicyRev = raw.rev;
+      else this.#finishPolicyRewrite();
+    }
     this.#sharedSettings = { rev, fingerprint: sharedFingerprint(this.settings) };
     if (changed) {
       // Fingerprint already matches the doc, so the push scheduled by saveSettings no-ops.
@@ -1574,32 +1601,21 @@ export default class LogSyncPlugin extends Plugin {
     }
   }
 
-  /** Whether this encrypted device has accepted v3 settings for the endpoint it uses now. */
-  #authenticatedSettingsRequired(): boolean {
-    const latched = this.settings.authenticatedSettingsEndpoint;
-    return (
-      this.encryptionEnabled &&
-      latched !== "" &&
-      latched === endpointIdentity(this.settings.serverUrl)
-    );
-  }
-
   /**
    * The document's shared fields, once its format matches this device's mode and, when
    * encrypted, its key id matches and its ciphertext opens. v3 also authenticates its envelope.
    */
-  async #openSettingsDoc(raw: SettingsDoc): Promise<Record<string, unknown>> {
+  async #openSettingsDoc(raw: SettingsDoc, crypto: VaultCrypto | null): Promise<Record<string, unknown>> {
     if (raw.v === 1) {
       // Mixed mode also halts the vault sync itself; refusing here keeps the two aligned.
-      if (this.encryptionEnabled) {
+      if (crypto !== null) {
         throw new Error("shared settings are plaintext, but this vault is encrypted");
       }
       return raw.plain;
     }
-    if (!this.encryptionEnabled) {
+    if (crypto === null) {
       throw new Error("shared settings are encrypted, but this device has no master key");
     }
-    const crypto = await VaultCrypto.fromText(this.settings.masterKey);
     if (crypto.keyId !== raw.keyId) {
       throw new WrongVaultKeyError(
         "shared settings were written with a different master key — this device was " +
@@ -1688,7 +1704,7 @@ export default class LogSyncPlugin extends Plugin {
     this.#checkIdentity(identity);
     this.#policyAbsent = false;
     delete this.settings.carriedPolicy;
-    delete this.settings.rewritePolicyRev;
+    this.#finishPolicyRewrite();
     this.#sharedSettings = { rev, fingerprint };
     if (doc.v === 3) this.settings.authenticatedSettingsEndpoint = endpoint;
     await this.#persist();
@@ -2966,6 +2982,7 @@ export default class LogSyncPlugin extends Plugin {
     const before = {
       settings: { ...this.settings },
       pending: this.#pendingEncryptionTransition,
+      sourceKey: this.#rewriteSourceKey,
       suspendedToken: this.#suspendedToken,
       auditOwed: this.#auditOwed,
       eventOwed: this.#eventOwed,
@@ -2994,6 +3011,7 @@ export default class LogSyncPlugin extends Plugin {
       this.#cooldownPaid = before.cooldownPaid;
       this.#lastConflicts = before.conflicts;
       this.#pendingEncryptionTransition = before.pending;
+      this.#rewriteSourceKey = before.sourceKey;
       this.#state = before.state;
       this.#sharedSettings = before.shared;
       this.#keyMismatch = before.mismatch;
@@ -3057,7 +3075,7 @@ export default class LogSyncPlugin extends Plugin {
     this.#lastConflicts = [];
     this.#suspendedToken = null;
     this.#resetWork();
-    delete this.settings.rewritePolicyRev;
+    this.#finishPolicyRewrite();
     this.#stateServerUrl = endpointIdentity(payload.url);
     this.#bindIdentity(true);
     await this.saveSettings();
@@ -3363,6 +3381,7 @@ export default class LogSyncPlugin extends Plugin {
     targetCrypto: VaultCrypto | null
   ): Promise<void> {
     if (this.#policyPublishable()) {
+      this.#rewriteSourceKey = this.settings.masterKey;
       this.settings.rewritePolicyRev = this.#policyAbsent ? 0 : this.#sharedSettings?.rev.rev ?? 0;
     }
     this.#activateEncryptionTarget(target);
@@ -3579,7 +3598,7 @@ export default class LogSyncPlugin extends Plugin {
             await this.#exclusive(() => this.#resolveConflictOnDisk(info, choice, versions), hooks);
           } catch (error) {
             if (identity !== this.#identity) {
-              throw new Error("the connection changed while this was open. Open it again.");
+              throw new Error("the connection changed while this was open. Open it again.", { cause: error });
             }
             throw error;
           }
@@ -3989,6 +4008,7 @@ export default class LogSyncPlugin extends Plugin {
     const data: PersistedData = {
       settings: {
         ...this.settings,
+        rewriteSourceKey: this.#rewriteSourceKey,
         automaticWork: this.#cooldownOwed ? "cooldown" : this.#eventOwed ? "event" : this.#auditOwed ? "audit" : undefined,
         firstSyncAcknowledged: acknowledge || this.settings.firstSyncAcknowledged,
         firstPassPending: acknowledge && !this.hasSyncedSnapshot ? true : this.settings.firstPassPending,
@@ -4033,7 +4053,7 @@ export default class LogSyncPlugin extends Plugin {
       }
       this.#resetWork();
       this.settings.carriedPolicy = sharedFingerprint(this.settings);
-      delete this.settings.rewritePolicyRev;
+      this.#finishPolicyRewrite();
       this.#lastConflicts = [];
       this.#pendingEncryptionTransition = null;
       this.#state = null;

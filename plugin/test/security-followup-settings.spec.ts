@@ -967,7 +967,8 @@ describe("vault policy ownership", () => {
     expect(plugin.settings).toMatchObject({ onlyPaths, lanes: 2,
       historyLimit: variant === "same" ? 8 : variant === "partial" ? 22 : DEFAULT_SETTINGS.historyLimit });
     (Modal.shown[0] as unknown as { opts: { onConfirm: () => void } }).opts.onConfirm();
-    await until(() => server.requests.filter(r => r === "GET /api/head").length > 1, "first pass");
+    await until(() => saves(plugin).some(save => (save as { log?: unknown[] }).log?.length === 1), "recorded first pass");
+    expect(server.requests.filter(r => r === "GET /api/head").length).toBeGreaterThan(1);
     if (variant === "partial") expect(server.settingsPuts).toEqual([]);
     else expect(server.settingsPuts[0]).toMatchObject({ plain: { onlyPaths } });
     plugin.onunload();
@@ -1010,5 +1011,74 @@ describe("vault policy ownership", () => {
     expect(r.server.requests).toEqual([]);
     expect(Notice.shown).toContain("Syncing is paused until the encryption change is finished. Open the R2DO Sync settings to go on.");
     plugin.onunload();
+  });
+
+  it.each(["rekey", "plaintext", "encrypt"] as const)("recovers a source policy that won during migration to %s", async mode => {
+    const r = await interrupted(mode === "encrypt" ? "rekey" : mode);
+    if (mode === "encrypt") {
+      const entry = { h: await sha256Hex(NOTE_BYTES), size: NOTE_BYTES.length, mtime: 1 };
+      const files = { [NOTE]: entry };
+      r.server.blobs.set(entry.h, NOTE_BYTES);
+      publish(r.server, await snapshot(null, SOURCE, null, files));
+      r.data.state = { lastSyncedHead: SOURCE, keyId: null, files };
+      Object.assign(r.data.settings, { encryptionMode: "plaintext", masterKey: "" });
+    }
+    const sourceDoc = (rev: number, historyLimit: number) => mode === "encrypt"
+      ? settingsDoc(1, null, rev, { historyLimit }, SALT)
+      : settingsDoc(3, r.oldCrypto, rev, { historyLimit }, SALT);
+    r.data.settings.syncSettings = true;
+    r.server.settings = await sourceDoc(4, 19);
+    const winner = await sourceDoc(5, 27);
+    const serveRequest = requestUrlMock.impl!;
+    requestUrlMock.impl = async req => {
+      if ((req as { url: string }).url.endsWith("/api/commit")) r.server.settings = winner;
+      return serveRequest(req);
+    };
+    const { plugin } = await boot(r.data);
+    expect(r.server.commits).toHaveLength(1);
+    plugin.onunload();
+    const next = await boot(saves(plugin).at(-1)!);
+    await next.plugin.syncNow();
+    expect(next.plugin.settings.historyLimit).toBe(27);
+    expect(r.server.settingsPuts).toHaveLength(1);
+    const doc = r.server.settingsPuts[0];
+    expect(doc.rev).toBe(6);
+    if (mode === "plaintext") expect(doc).toMatchObject({ v: 1, plain: { historyLimit: 27 } });
+    else {
+      if (doc.v !== 3) throw new Error("expected encrypted document");
+      expect(doc.keyId).toBe(r.newCrypto.keyId);
+      expect(await r.newCrypto.decryptSettingsJson(doc.enc, settingsAad({ ...doc, rev: 6 }))).toMatchObject({ historyLimit: 27 });
+    }
+    expect(JSON.stringify(saves(next.plugin).at(-1))).not.toContain(r.oldKey);
+    expect(Notice.shown.join()).not.toContain(r.oldKey);
+  });
+});
+
+describe("policy rewrite receipts", () => {
+  it("keeps the source through a lost PUT reply and discards it on verified read-back", async () => {
+    const r = await interrupted("rekey");
+    r.data.settings.syncSettings = true;
+    r.server.settings = await settingsDoc(3, r.oldCrypto, 4, { historyLimit: 19 }, SALT);
+    const { plugin } = await boot(r.data);
+    const serveRequest = requestUrlMock.impl!;
+    requestUrlMock.impl = async req => {
+      const response = await serveRequest(req);
+      const { method, url } = req as { method: string; url: string };
+      if (method === "PUT" && url.endsWith("/api/settings")) throw new Error("reply lost");
+      return response;
+    };
+    await plugin.syncNow();
+    expect(r.server.settingsPuts).toHaveLength(1);
+    const disk = saves(plugin).at(-1)!;
+    expect(disk.settings.rewritePolicyRev).toBe(4);
+    expect(JSON.stringify(plugin.settings)).not.toContain(r.oldKey);
+    plugin.onunload();
+    serve(r.server);
+    const next = await boot(disk);
+    await next.plugin.syncNow();
+    expect(r.server.settingsPuts).toHaveLength(1);
+    const saved = saves(next.plugin).at(-1)!;
+    expect(saved.settings.rewritePolicyRev).toBeUndefined();
+    expect(JSON.stringify(saved)).not.toContain(r.oldKey);
   });
 });
