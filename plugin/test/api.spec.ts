@@ -186,6 +186,11 @@ describe("SyncApi", () => {
     expect(calls[0].url).toBe("https://vault.example/api/manifests/01ABC");
   });
 
+  it("does not interpret a malformed successful GET as permission to create policy", async () => {
+    const { client } = fakeHttp(() => ({ status: 200, body: null }));
+    await expect(api(client).getSettingsDoc()).rejects.toThrow();
+  });
+
   it("getSettingsDoc returns null on 404 — no doc is a normal state, not an error", async () => {
     const { client } = fakeHttp(() => ({
       status: 404,

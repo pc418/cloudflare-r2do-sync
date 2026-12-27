@@ -255,7 +255,9 @@ export class SyncApi {
   async getSettingsDoc(): Promise<unknown> {
     try {
       const res = await this.#request("/api/settings");
-      return await res.json();
+      const doc = await res.json();
+      if (doc === null) throw new Error("shared settings document is malformed");
+      return doc;
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) return null;
       throw e;
@@ -291,7 +293,7 @@ export class SyncApi {
         const receipt = await res.json();
         if (typeof receipt !== "object" || receipt === null || !("head" in receipt) ||
             typeof receipt.head !== "string" || receipt.head !== manifest.id) {
-          throw new Error("commit: head !== manifest.id");
+          throw new Error("The server did not confirm this write, so it may or may not be saved.");
         }
         return receipt.head;
       } catch (e) {
