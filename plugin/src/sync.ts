@@ -2318,10 +2318,23 @@ export class SyncEngine {
           pull.push({ path: a.diskPath, action: "write" });
           finalFiles[a.path] = a.theirs!;
           break;
-        case "merge":
-          // Until the merge runs, assume the result will differ from the parent.
-          pull.push({ path: a.diskPath, action: "merge" });
+        case "merge": {
+          if (isMergeableText(a.diskPath)) {
+            pull.push({ path: a.diskPath, action: "merge" });
+            break;
+          }
+          const takeRemote = this.#conflictMode === "keep-both"
+            ? parkOurs(a) : conflictWinner(this.#conflictMode, a.ours!, a.theirs!) === "theirs";
+          if (takeRemote) {
+            pull.push({ path: a.diskPath, action: "write" });
+            finalFiles[a.path] = a.theirs!;
+          }
+          if (a.copy) {
+            if (!this.#notScanned(a.copy)) finalFiles[a.copy] = takeRemote ? a.ours! : a.theirs!;
+            if (!local.files[a.copy]) pull.push({ path: a.copy, action: "write" });
+          }
           break;
+        }
       }
     }
     const push = diffSnapshot(parent, finalFiles);
