@@ -116,13 +116,13 @@ export function fakeVault(): FakeVault {
 export async function seed(
   vault: FakeVault,
   crypto: VaultCrypto,
-  notes: Record<string, string>,
+  notes: Record<string, string | Uint8Array>,
   opts: { mtime?: number; mtimes?: Record<string, number> } = {}
 ): Promise<string> {
   const files: Record<string, FileEntry> = {};
   const blobs: string[] = [];
   for (const [path, text] of Object.entries(notes)) {
-    const plain = new TextEncoder().encode(text);
+    const plain = typeof text === "string" ? new TextEncoder().encode(text) : text;
     const h = await sha256Hex(plain);
     const cipher = await crypto.encryptBlob(h, plain);
     const c = await sha256Hex(cipher);
@@ -132,7 +132,7 @@ export async function seed(
       size: plain.length,
       mtime: opts.mtimes?.[path] ?? opts.mtime ?? Date.now(),
       c,
-      lines: text.split("\n").length,
+      ...(typeof text === "string" ? { lines: text.split("\n").length } : {}),
     };
     blobs.push(c);
   }

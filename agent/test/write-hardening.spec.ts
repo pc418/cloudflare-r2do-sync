@@ -12,7 +12,7 @@ import { VaultView } from "../src/vault";
 import { VaultWriter, type WriteOp } from "../src/write";
 import { fakeVault, policyDoc, seed, testCrypto } from "./helpers";
 
-async function build(notes: Record<string, string>, policy?: Record<string, unknown>, deny?: string) {
+async function build(notes: Record<string, string | Uint8Array>, policy?: Record<string, unknown>, deny?: string) {
   const vault = fakeVault();
   const crypto = await testCrypto();
   await seed(vault, crypto, notes);
@@ -231,4 +231,50 @@ describe("write gates ignore case; reads do not", () => {
       expect(Object.keys(done.files)).toContain("privateer/new.md");
     });
   }
+});
+
+describe("lossless note mutations", () => {
+  const path = "note.md";
+  const encode = (text: string) => new TextEncoder().encode(text);
+
+  for (const tool of ["append", "edit"]) {
+    it(`refuses ${tool} on malformed UTF-8 and binary content before uploading`, async () => {
+      for (const byte of [0xff, 0]) {
+        const { ctx, vault } = await build({ [path]: new Uint8Array([65, byte]) });
+        await expect(callTool(tool, { path, old_text: "A", new_text: "B", text: "B" }, ctx))
+          .rejects.toThrow('"note.md" is not a text file, so it was not changed.');
+        expect(vault.requests.every((r) => r.startsWith("GET "))).toBe(true);
+      }
+    });
+  }
+
+  it("preserves the BOM through an append and a whole-note edit", async () => {
+    const { ctx, view } = await build({ [path]: "\uFEFF" });
+    const bytes = async () => view.read((await view.snapshot()).files[path]);
+    await callTool("append", { path, text: "first" }, ctx);
+    expect(await bytes()).toEqual(encode("\uFEFFfirst"));
+    await callTool("edit", { path, old_text: "first", new_text: "second" }, ctx);
+    expect(await bytes()).toEqual(encode("\uFEFFsecond"));
+  });
+
+  it("inserts replacement characters literally, including dollar patterns", async () => {
+    const { ctx, view } = await build({ [path]: "price: OLD!" });
+    const replacement = "$$ $& $` $'";
+    await callTool("edit", { path, old_text: "OLD", new_text: replacement }, ctx);
+    expect(await view.read((await view.snapshot()).files[path])).toEqual(encode(`price: ${replacement}!`));
+  });
+
+  it("never matches just one half of an emoji", async () => {
+    const { ctx } = await build({ [path]: "😀" });
+    await expect(callTool("edit", { path, old_text: "\uD83D", new_text: "X" }, ctx))
+      .rejects.toThrow(/does not appear/);
+  });
+
+  it("counts overlaps for uniqueness but replaces non-overlapping matches in all mode", async () => {
+    const { ctx } = await build({ [path]: "banana" });
+    const edit = { path, old_text: "ana", new_text: "X" };
+    await expect(callTool("edit", edit, ctx)).rejects.toThrow(/appears 2 times/);
+    expect(await callTool("edit", { ...edit, replace_all: true }, ctx)).toContain("1 occurrence");
+    expect(await callTool("read", { path }, ctx)).toContain("bXna");
+  });
 });

@@ -325,8 +325,23 @@ export class VaultWriter {
     files: Record<string, FileEntry>
   ): Promise<{ entry: FileEntry; bytes: Uint8Array; summary: string }> {
     const existing = files[op.path];
-    const current =
-      existing === undefined ? null : new TextDecoder().decode(await this.#view.read(existing));
+    let current: string | null = null;
+    let bom = "";
+    if (existing !== undefined) {
+      const original = await this.#view.read(existing);
+      const notText = new VaultError(`"${op.path}" is not a text file, so it was not changed.`);
+      if (original.includes(0)) throw notText;
+      try {
+        current = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(original);
+      } catch {
+        throw notText;
+      }
+      // The read tool hides the signature. Keep it outside the editable text too.
+      if (current.startsWith("\uFEFF")) {
+        bom = "\uFEFF";
+        current = current.slice(1);
+      }
+    }
 
     let text: string;
     let summary: string;
@@ -355,28 +370,34 @@ export class VaultWriter {
             `"old_text" is empty, so there is nothing to find. Give the exact text to replace.`
           );
         }
-        const count = current.split(op.oldText).length - 1;
+        // A lone UTF-16 surrogate must not match half of a code point.
+        const first = /[\uD800-\uDFFF]/u.test(op.oldText) ? -1 : current.indexOf(op.oldText);
         // Zero still fails loud in both modes. "Replace every one of them" is not an answer to
         // "there are none of them", and silently succeeding would report an edit that no
         // subsequent read could find.
-        if (count === 0) throw new VaultError(`the text to replace does not appear in "${op.path}"`);
+        if (first === -1) throw new VaultError(`the text to replace does not appear in "${op.path}"`);
         if (op.replaceAll === true) {
-          text = current.split(op.oldText).join(op.newText);
+          const parts = current.split(op.oldText);
+          const count = parts.length - 1;
+          text = parts.join(op.newText);
           summary = `edited ${op.path} (${count} occurrence(s) replaced)`;
           break;
         }
-        if (count > 1) {
+        // Unlike replace-all, uniqueness includes overlapping anchors.
+        if (first !== current.lastIndexOf(op.oldText)) {
+          let count = 1;
+          for (let i = first; (i = current.indexOf(op.oldText, i + 1)) !== -1;) count++;
           throw new VaultError(
             `the text to replace appears ${count} times in "${op.path}" — include enough surrounding context to make it unique, or pass replace_all to change all of them`
           );
         }
-        text = current.replace(op.oldText, op.newText);
+        text = current.replace(op.oldText, () => op.newText);
         summary = `edited ${op.path}`;
         break;
       }
     }
 
-    const bytes = new TextEncoder().encode(text);
+    const bytes = new TextEncoder().encode(bom + text);
     const h = await sha256Hex(bytes);
     const lines = countLines(bytes);
     const entry: FileEntry = {
