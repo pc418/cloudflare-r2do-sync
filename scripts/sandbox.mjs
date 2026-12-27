@@ -24,7 +24,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadEnvFile, localBin, waitForHealth } from "./setup-lib.mjs";
 import { loadWorkerDeployConfig } from "./worker-config.mjs";
 
@@ -240,53 +240,55 @@ async function destroy(suffix) {
   // Deleting the script deletes its Durable Object namespace and its cron trigger with it.
   wrangler(["delete", "--name", script, "--force"]);
   wrangler(["r2", "bucket", "delete", bucket]);
-  rmSync(envFileFor(suffix), { force: true });
   console.log(`deleted Worker ${script} and bucket ${bucket}`);
 }
 
-/** Every sandbox this checkout stood up, read back from the credential files it wrote. */
-function knownSuffixes() {
+// Persistent vault keys and archives share this directory. Only a completed teardown
+// consumes its own credential file; never remove the directory or even a backup file.
+const suffixPattern = /^[a-z][a-z0-9-]{0,24}$/;
+export async function teardown(dir, selected, removeDeployment) {
   let entries = [];
   try {
-    entries = readdirSync(VAULT_DIR);
+    entries = readdirSync(dir, { withFileTypes: true });
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  return entries
-    .filter((name) => name === ".env.sandbox" || name.startsWith(".env.sandbox."))
-    .map((name) => (name === ".env.sandbox" ? "" : name.slice(".env.sandbox.".length)))
-    .sort();
-}
-
-const argv = process.argv.slice(2);
-const known = ["--destroy", "--all", "--suffix"];
-const unknown = argv.find((a, i) => !known.includes(a) && argv[i - 1] !== "--suffix");
-if (unknown) {
-  console.error(`unknown option "${unknown}"\n\nusage: node scripts/sandbox.mjs [--suffix <name>] [--destroy [--all]]`);
-  process.exit(1);
-}
-const suffixArg = argv.includes("--suffix") ? (argv[argv.indexOf("--suffix") + 1] ?? "") : "";
-if (argv.includes("--suffix") && !/^[a-z][a-z0-9-]{0,24}$/.test(suffixArg)) {
-  console.error(`--suffix must be a short lowercase name (Worker and bucket names are built from it)`);
-  process.exit(1);
-}
-
-try {
-  if (!argv.includes("--destroy")) {
-    await deploy(suffixArg);
-  } else if (argv.includes("--all")) {
-    const all = knownSuffixes();
-    if (all.length === 0) console.log("no sandbox credentials found — nothing to tear down");
-    for (const suffix of all) await destroy(suffix);
-    // Only once every deployment it describes is gone, so an interrupted teardown leaves the
-    // record of what still exists rather than an orphan nobody can find.
-    rmSync(VAULT_DIR, { recursive: true, force: true });
-    console.log(`\nremoved ${path.relative(ROOT, VAULT_DIR)}/\nSANDBOXES DESTROYED`);
-  } else {
-    await destroy(suffixArg);
-    console.log("\nSANDBOX DESTROYED");
+  const prefix = ".env.sandbox";
+  let count = 0;
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isFile()) continue;
+    const suffix = entry.name === prefix ? "" : entry.name.slice(prefix.length + 1);
+    if (entry.name !== prefix && !(entry.name.startsWith(`${prefix}.`) && suffixPattern.test(suffix))) continue;
+    if (selected !== null && suffix !== selected) continue;
+    await removeDeployment(suffix);
+    rmSync(path.join(dir, entry.name));
+    count++;
   }
-} catch (error) {
-  console.error(error instanceof Error ? error.message : error);
-  process.exit(1);
+  if (!count) console.log("no sandbox credentials found — nothing to tear down");
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const argv = process.argv.slice(2);
+  const known = ["--destroy", "--all", "--suffix"];
+  const unknown = argv.find((a, i) => !known.includes(a) && argv[i - 1] !== "--suffix");
+  if (unknown) {
+    console.error(`unknown option "${unknown}"\n\nusage: node scripts/sandbox.mjs [--suffix <name>] [--destroy [--all]]`);
+    process.exit(1);
+  }
+  const suffixArg = argv.includes("--suffix") ? (argv[argv.indexOf("--suffix") + 1] ?? "") : "";
+  if (argv.includes("--suffix") && !suffixPattern.test(suffixArg)) {
+    console.error(`--suffix must be a short lowercase name (Worker and bucket names are built from it)`);
+    process.exit(1);
+  }
+
+  try {
+    if (argv.includes("--all") && (!argv.includes("--destroy") || argv.includes("--suffix"))) {
+      throw new Error("use --all only with --destroy and without --suffix");
+    }
+    if (argv.includes("--destroy")) await teardown(VAULT_DIR, argv.includes("--all") ? null : suffixArg, destroy);
+    else await deploy(suffixArg);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : error);
+    process.exit(1);
+  }
 }
