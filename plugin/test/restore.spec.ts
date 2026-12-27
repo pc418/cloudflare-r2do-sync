@@ -399,6 +399,14 @@ describe("restore.mjs encrypted head integrity", () => {
       expect(result.stderr).toBe("");
       expect(result.code).toBe(0);
       expect(text(await readFile(path.join(out, "note.md")))).toBe(text(content));
+
+      // Re-running recovery after editing the export must not undo the edit.
+      const note = path.join(out, "note.md");
+      await fs.writeFile(note, "local edit");
+      const retry = await run({ MASTER_KEY: toBase64(KEY) });
+      expect(retry.code).not.toBe(0);
+      expect(retry.stderr).toContain("note.md");
+      expect(text(await readFile(note))).toBe("local edit");
     });
   });
 
