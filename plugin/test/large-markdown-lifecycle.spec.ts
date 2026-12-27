@@ -996,21 +996,54 @@ describe("a pending Markdown replacement", () => {
     expect(vault.files.has("big.txt")).toBe(true);
   });
 
-  it("keeps a newer remote original when the replacement becomes publishable", async () => {
-    const { plugin, server, vault } = await converted();
+  async function editOriginal(server: FakeServer) {
     const newer = bytesOf(42, "edited elsewhere");
-    const changed = await entry(newer);
+    const changed = { ...await entry(newer), lines: 1 };
     server.blobs.set(changed.h, newer);
     server.head = "02NEXT";
     server.manifests.set("02NEXT", { ...server.manifests.get("01HEAD")!, id: "02NEXT", parent: "01HEAD",
       files: { "big.md": changed } });
+    return { changed, newer };
+  }
+
+  it.each([false, true])("moves a peer edit into a publishable conversion (previously carried: %s)", async carried => {
+    const { plugin, server, vault } = await converted();
+    const { changed, newer } = await editOriginal(server);
+    if (carried) {
+      await plugin.syncNow();
+      expect(vault.files.has("big.md")).toBe(false);
+      expect(server.commits).toHaveLength(0);
+    }
+    plugin.settings.maxBlobMB = 4;
+    await plugin.saveSettings();
+    await plugin.previewSync();
+    const modal = Modal.shown.at(-1) as unknown as { preview: unknown };
+    await plugin.syncNow();
+    expect(Object.keys(server.commits.at(-1)!.files)).toEqual(["big.txt"]);
+    expect(server.commits.at(-1)!.files["big.txt"].h).toBe(changed.h);
+    expect(vault.files.has("big.md")).toBe(false);
+    expect(vault.files.get("big.txt")).toEqual(newer);
+    expect(modal.preview).toMatchObject({
+      pull: [{ path: "big.txt", action: "write" }],
+      push: [{ path: "big.md", action: "delete" }, { path: "big.txt", action: "add" }],
+    });
+    expect(lastSave(plugin).state).not.toHaveProperty("markdownRenames");
+  });
+
+  it("keeps a newer remote original when the replacement was also edited", async () => {
+    const { plugin, server, vault } = await converted();
+    const { changed, newer } = await editOriginal(server);
     await plugin.syncNow();
     expect(vault.files.has("big.md")).toBe(false);
+    const local = bytesOf(17, "my edit");
+    vault.files.set("big.txt", local);
     plugin.settings.maxBlobMB = 4;
     await plugin.saveSettings();
     await plugin.syncNow();
+    expect(vault.files.get("big.md")).toEqual(newer);
+    expect(vault.files.get("big.txt")).toEqual(local);
     expect(server.commits.at(-1)?.files["big.md"]).toEqual(changed);
-    expect(server.commits.at(-1)?.files["big.txt"]).toBeDefined();
+    expect(server.commits.at(-1)?.files["big.txt"].h).toBe(await sha256Hex(local));
   });
 
   it("returns to a normal deletion when the user removes the replacement", async () => {

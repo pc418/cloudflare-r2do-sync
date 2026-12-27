@@ -1908,10 +1908,9 @@ export class SyncEngine {
     const skippedPaths = untouchable(local.skipped);
     // Apply the same protection to planning, publication, previews and forced
     // directions. Inventory includes excluded names; files includes only bytes
-    // we could publish. Never spend the deletion on another device's edit.
-    for (const { path, from, to, hash } of base.markdownRenames ?? []) {
-      if (!local.inventory[from] && local.inventory[to] &&
-          (!local.files[to] || (remote[path] && remote[path].h !== hash))) {
+    // we could publish. An eligible replacement participates in normal move planning.
+    for (const { path, from, to } of base.markdownRenames ?? []) {
+      if (!local.inventory[from] && local.inventory[to] && !local.files[to]) {
         skippedPaths.add(path);
       }
     }
@@ -2135,6 +2134,15 @@ export class SyncEngine {
     aliases: Aliases,
     state: SyncState
   ): PlannedAction[] {
+    // While the conversion was out of scope, a peer edit could have been
+    // carried as remote-only. The unchanged replacement still proves the
+    // original ancestor for this plan, not for the saved parent snapshot.
+    for (const { path, from, to, hash } of state.markdownRenames ?? []) {
+      if (!base[path] && state.files[path] && theirs[path] && !ours[path] && !ours[from] &&
+          ours[to]?.h === hash) {
+        base[path] = ours[to];
+      }
+    }
     const pending = state.pendingPull ?? [];
     const paths = new Set([...Object.keys(base), ...Object.keys(ours), ...Object.keys(theirs)]);
     const actions = new Map<string, PlannedAction>();
