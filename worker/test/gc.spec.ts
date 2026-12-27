@@ -11,6 +11,7 @@ import {
   makeManifestV2,
   mintToken,
   sha256hex,
+  setUploads,
   ulid,
 } from "./helpers";
 import type { VaultLock } from "../src/vault-lock";
@@ -124,6 +125,7 @@ describe("runGc", () => {
     // Exactly what a failed mirror write leaves behind.
     await env.VAULT.put("head.json", JSON.stringify({ head: m1.id }));
 
+    await setUploads([m1.id, m2.id]);
     const report = await runGc(env, { now, keepCount: 1, keepDays: 30, minAgeMs: 0 });
 
     expect(report.retainedManifests).toBe(1);
@@ -153,6 +155,7 @@ describe("runGc", () => {
     await publish(m1, mOld.id);
     await publish(m2, m1.id);
 
+    await setUploads([mOld.id, m1.id, m2.id]);
     const report = await runGc(env, { now, keepCount: 2, keepDays: 30, minAgeMs: 0 });
 
     expect(report.retainedManifests).toBe(2);
@@ -206,6 +209,7 @@ describe("runGc", () => {
     await publish(old, null);
     await publish(head, old.id);
 
+    await setUploads([old.id, head.id]);
     const report = await runGc(env, { now, keepCount: 1, keepDays: 30, minAgeMs: 0 });
 
     expect(report.retainedBlobs).toBe(1);
@@ -268,6 +272,8 @@ describe("runGc", () => {
       expect(state.storage.sql.exec("SELECT id FROM manifest_index").toArray()).toEqual([]);
     });
 
+    expect((await runGc(env, { now, keepCount: 3 })).retainedManifests).toBe(3);
+    await setUploads([legacy1.id, legacy2.id, next.id]);
     const report = await runGc(env, { now, minAgeMs: 0, keepCount: 1, keepDays: 0 });
 
     expect(report.skipped).toBeNull();
@@ -455,6 +461,7 @@ describe("runGc", () => {
       ]);
     });
 
+    await setUploads([legacy1.id, legacy2.id, legacy3.id]);
     const report = await runGc(env, { now, minAgeMs: 0, keepCount: 1, keepDays: 0 });
     expect(report.skipped).toBeNull();
     expect(report.retainedManifests).toBe(1);

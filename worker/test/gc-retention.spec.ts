@@ -2,7 +2,7 @@ import { SELF, env } from "cloudflare:test";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { gcRetention, runGc } from "../src/gc";
 import type { Manifest } from "../src/manifest";
-import { ADMIN, BASE, authed, commit, mintToken, sha256hex, ulid } from "./helpers";
+import { ADMIN, BASE, authed, commit, mintToken, sha256hex, setUploads, ulid } from "./helpers";
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -61,6 +61,7 @@ async function twoSnapshots(): Promise<{ old: string; head: string }> {
     const res = await commit(token, m, parent);
     if (res.status !== 200) throw new Error(`commit failed: ${res.status} ${await res.text()}`);
   }
+  await setUploads([old.id, head.id]);
   return { old: old.id, head: head.id };
 }
 
@@ -121,7 +122,7 @@ describe("runGc retention configuration", () => {
     const now = Date.now() + 10 * DAY;
     const { old } = await twoSnapshots();
 
-    // 90/500 as deployed: a ten-day-old snapshot is well inside the window.
+    // 14/100 as deployed: a ten-day-old snapshot is well inside the window.
     const kept = await runGc(env, { now, minAgeMs: 0 });
     expect(kept.skipped).toBeNull();
     expect(kept.retention).toEqual({ keepDays: 14, keepCount: 100, dailyDays: 90 });

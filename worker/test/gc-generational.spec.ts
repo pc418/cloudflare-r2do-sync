@@ -1,7 +1,7 @@
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, it, expect, beforeEach } from "vitest";
 import { runGc } from "../src/gc";
-import { ADMIN, BASE, authed, commit, makeManifest, mintToken, putBlob, ulid } from "./helpers";
+import { ADMIN, BASE, authed, commit, makeManifest, mintToken, putBlob, setUploads, ulid } from "./helpers";
 
 const DAY = 24 * 60 * 60 * 1000;
 const WEEK = 7 * DAY;
@@ -58,15 +58,7 @@ async function chain(
     ids.push(manifest.id);
     parent = manifest.id;
   }
-  await runInDurableObject(env.VAULT_LOCK.getByName("default"), (_instance, state) => {
-    for (const [i, id] of ids.entries()) {
-      state.storage.sql.exec(
-        "UPDATE manifest_index SET uploaded_at = ? WHERE id = ?",
-        snapshots[i].uploadedAt,
-        id
-      );
-    }
-  });
+  await setUploads(ids, snapshots.map((s) => s.uploadedAt));
   return ids;
 }
 
@@ -223,14 +215,15 @@ describe("generational selection", () => {
 
 describe("splices", () => {
   it("redirects the survivor's link and records how many commits it skips", async () => {
-    const now = Date.now() + MINUTE;
+    // At this time, subtracting one and two seconds would put the pair on different days.
+    const now = inDay(Date.now(), -2, 1.5);
     const blobs = await Promise.all(
       Array.from({ length: 4 }, (_, i) => putBlob(token, `splice-${i}`))
     );
     const ids = await chain([
-      { blobs: [blobs[0]], uploadedAt: now - 6 * DAY - 3000 },
-      { blobs: [blobs[1]], uploadedAt: now - 5 * DAY - 2000 },
-      { blobs: [blobs[2]], uploadedAt: now - 5 * DAY - 1000 },
+      { blobs: [blobs[0]], uploadedAt: inDay(now, 6, 1) },
+      { blobs: [blobs[1]], uploadedAt: inDay(now, 5, 1) },
+      { blobs: [blobs[2]], uploadedAt: inDay(now, 5, 2) },
       { blobs: [blobs[3]], uploadedAt: now - 1000 },
     ]);
 
@@ -439,7 +432,7 @@ describe("bounded and fenced", () => {
       Array.from({ length: days * 2 }, (_, i) => putBlob(token, `bounded-${i}`))
     );
     const snapshots = [];
-    for (let d = days; d > 0; d--) {
+    for (let d = days + 1; d > 1; d--) {
       snapshots.push({ blobs: [blobs[snapshots.length]], uploadedAt: inDay(now, d, 1) });
       snapshots.push({ blobs: [blobs[snapshots.length]], uploadedAt: inDay(now, d, 2) });
     }

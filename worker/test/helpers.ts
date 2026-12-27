@@ -1,4 +1,4 @@
-import { SELF } from "cloudflare:test";
+import { SELF, env, runInDurableObject } from "cloudflare:test";
 import type { Manifest, ManifestV1, ManifestV2 } from "../src/manifest";
 
 export const ADMIN = "test-admin-token";
@@ -134,4 +134,16 @@ export async function commit(
       headers: { "content-type": "application/json" },
     })
   );
+}
+
+/** Place uploads deliberately, without depending on real commits sharing a UTC day or week. */
+export async function setUploads(ids: string[], times?: number[]): Promise<void> {
+  const day = 86_400_000;
+  const noon = Math.floor(Date.now() / day) * day + day / 2;
+  await runInDurableObject(env.VAULT_LOCK.getByName("default"), (_instance, state) => {
+    for (const [i, id] of ids.entries()) {
+      const time = times === undefined ? noon + i : times[i];
+      state.storage.sql.exec("UPDATE manifest_index SET uploaded_at = ? WHERE id = ?", time, id);
+    }
+  });
 }

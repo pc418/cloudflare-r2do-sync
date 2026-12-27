@@ -1,7 +1,7 @@
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, it, expect, beforeEach } from "vitest";
 import { runGc } from "../src/gc";
-import { BASE, authed, commit, makeManifest, mintToken, putBlob, ulid } from "./helpers";
+import { BASE, authed, commit, makeManifest, mintToken, putBlob, setUploads, ulid } from "./helpers";
 import type { Manifest } from "../src/manifest";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -64,6 +64,7 @@ describe("manifest id reuse", () => {
     const m2 = makeManifest({ id: ulid(Date.now() + 1), parent: m1.id, files: { "a.md": { h: h1 } }, createdAt: old });
     await commitOk(m2, m1.id);
 
+    await setUploads([m1.id, m2.id]);
     // Ages are measured from the upload time R2 recorded, so the logical clock moves past
     // keepDays rather than the manifests claiming to be old.
     const report = await runGc(env, { now: Date.now() + 100 * DAY, keepCount: 1, keepDays: 30, minAgeMs: 0 });
