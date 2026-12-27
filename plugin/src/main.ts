@@ -486,7 +486,7 @@ export function emptyVaultConsentBody(mode: EncryptionMode, server = ""): readon
 }
 
 interface PersistedData {
-  settings: Settings;
+  settings: Settings & { workOwner?: string };
   state: SyncState | null;
   /** Endpoint whose manifest head/file cache the state belongs to. */
   stateServerUrl?: string;
@@ -702,6 +702,7 @@ export default class LogSyncPlugin extends Plugin {
   // Rebuilding for a preference keeps the identity. Setup, even with identical fields, does not.
   #identity = 0;
   #credentials = this.#currentCredentials();
+  #workOwner: Promise<string> | null = null;
   #suspendedToken: PersistedData["suspendedToken"] = null;
   #settingTab: LogSyncSettingTab | null = null;
 
@@ -715,12 +716,23 @@ export default class LogSyncPlugin extends Plugin {
     return { endpoint: endpointIdentity(serverUrl), accessToken, masterKey, encryptionMode };
   }
 
+  // A legacy setup replaces the credentials and stateServerUrl but carries unknown
+  // settings forward. Bind those obligations without saving another copy of the secrets.
+  #workFingerprint(): Promise<string> {
+    if (this.#workOwner) return this.#workOwner;
+    const { endpoint, accessToken, masterKey, encryptionMode } = this.#credentials;
+    const identity = JSON.stringify([endpoint, accessToken, masterKey, encryptionMode]);
+    this.#workOwner = sha256Hex(new TextEncoder().encode(identity));
+    return this.#workOwner;
+  }
+
   #bindIdentity(setup = false): void {
     const old = this.#credentials;
     const next = this.#currentCredentials();
     if (!setup && next.endpoint === old.endpoint && next.accessToken === old.accessToken &&
         next.masterKey === old.masterKey && next.encryptionMode === old.encryptionMode) return;
     this.#credentials = next;
+    this.#workOwner = null;
     this.#identity++;
     this.#settingsLane = Promise.resolve();
     this.#policyAbsent = false;
@@ -883,9 +895,10 @@ export default class LogSyncPlugin extends Plugin {
   async onload(): Promise<void> {
     const data = (await this.loadData()) as PersistedData | null;
     const savedSettings = data?.settings ?? null;
+    const { workOwner, ...fields } = savedSettings ?? {};
     this.settings = {
       ...DEFAULT_SETTINGS,
-      ...(savedSettings ?? {}),
+      ...fields,
       ...normalizeEncryptionState(savedSettings),
     };
     // Exact legacy default only: config-directory gating is now a dedicated confirmed
@@ -926,11 +939,14 @@ export default class LogSyncPlugin extends Plugin {
       this.settings.accessToken = "";
     }
     this.#bindIdentity();
-    if (sameEndpoint) {
+    if (sameEndpoint && workOwner === await this.#workFingerprint()) {
       const work = this.settings.automaticWork;
       if (work === "cooldown") this.#cooldownRefused++;
       this.#eventOwed = work === "event";
       this.#auditOwed = work === "audit" || this.#eventOwed || this.#cooldownOwed;
+    } else {
+      delete this.settings.rewritePolicyRev;
+      delete this.settings.firstPassPending;
     }
     delete this.settings.automaticWork;
     this.#dropPendingConsent();
@@ -940,7 +956,6 @@ export default class LogSyncPlugin extends Plugin {
     // suppress the gate, so the first pass against a stranger's files happens unwarned.
     if (!sameEndpoint) {
       this.settings.firstSyncAcknowledged = false;
-      delete this.settings.rewritePolicyRev;
     }
     this.#log = data?.log ?? [];
     this.#lastSuccessAt = data?.lastSuccessAt;
@@ -3867,7 +3882,7 @@ export default class LogSyncPlugin extends Plugin {
   }
 
   async #persist(acknowledge = false): Promise<void> {
-    const data = {
+    const data: PersistedData = {
       settings: {
         ...this.settings,
         automaticWork: this.#cooldownOwed ? "cooldown" : this.#eventOwed ? "event" : this.#auditOwed ? "audit" : undefined,
@@ -3883,9 +3898,13 @@ export default class LogSyncPlugin extends Plugin {
       sharedSettings: this.#sharedSettings,
       lastConflicts: this.#lastConflicts,
       pendingEncryptionTransition: this.#pendingEncryptionTransition,
-    } satisfies PersistedData;
+    };
     const identity = this.#identity;
-    const save = this.#persistChain.then(() => {
+    const { automaticWork, firstPassPending, rewritePolicyRev } = data.settings;
+    const owner = automaticWork || firstPassPending || rewritePolicyRev !== undefined
+      ? this.#workFingerprint() : null;
+    const save = this.#persistChain.then(async () => {
+      if (owner) data.settings.workOwner = await owner;
       if (identity === this.#identity || (this.#unloaded && identity === this.#identity - 1)) return this.saveData(data);
     });
     this.#persistChain = save.catch(() => {});

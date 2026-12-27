@@ -877,6 +877,37 @@ describe("migration obligations", () => {
     expect(plugin.settings.masterKeyBackedUp).toBe(true);
   });
 
+  it.each(["address", "key", "token"])("drops a rewrite after a legacy setup changes the %s", async change => {
+    const r = await interrupted("rekey");
+    r.data.settings.syncSettings = true;
+    r.server.settings = await settingsDoc(3, r.oldCrypto, 4, { historyLimit: 19 }, SALT);
+    const { plugin } = await boot(r.data);
+    plugin.onunload();
+    const saved = saves(plugin).at(-1)!;
+    const url = change === "address" ? "https://other.example.net" : SERVER;
+    const masterKey = change === "key" ? generateMasterKey() : r.newKey;
+    const accessToken = change === "token" ? "other-token" : saved.settings.accessToken!;
+    // 1.1.8 spreads unknown settings into its save even when setup resets the vault state.
+    const legacySave = {
+      ...saved,
+      settings: { ...saved.settings, serverUrl: url, accessToken, masterKey, firstSyncAcknowledged: false },
+      stateServerUrl: url,
+      state: null,
+      sharedSettings: null,
+    };
+    const server = newServer({
+      settings: await settingsDoc(3, await VaultCrypto.fromText(masterKey), 4, { historyLimit: 32 }, SALT),
+    });
+    const next = await boot(legacySave);
+    const pass = next.plugin.syncNow();
+    await until(() => Modal.shown.some(m => m.opened), "the new vault's first question");
+    Modal.shown.at(-1)!.close();
+    await pass;
+    expect(server.requests).toEqual(["GET /api/settings"]);
+    expect(next.plugin.settings.historyLimit).toBe(32);
+    next.plugin.onunload();
+  });
+
   it("rewrites the previously read policy after a crash before the deferred PUT", async () => {
     const r = await interrupted("rekey");
     r.data.settings.syncSettings = true;
