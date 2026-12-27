@@ -134,6 +134,27 @@ describe("discovery", () => {
   });
 });
 
+describe("malformed UTF-8", () => {
+  // Each request would otherwise succeed, even if a decoder silently
+  // substituted a replacement character in the marked field.
+  for (const [route, payload, error] of [
+    ["register", JSON.stringify({ client_name: "!", redirect_uris: [REDIRECT] }), "invalid_client_metadata"],
+    ["authorize", `redirect_uri=${REDIRECT}&code_challenge=${"a".repeat(43)}&code_challenge_method=S256&token=${BEARER}&state=!`, "invalid_request"],
+    ["token", `grant_type=refresh_token&refresh_token=${BEARER}&scope=!`, "unsupported_grant_type"],
+  ]) {
+    it(`refuses the entire /oauth/${route} body like a malformed request`, async () => {
+      const body = new TextEncoder().encode(payload);
+      body[body.indexOf(0x21)] = 0xff;
+      const res = await SELF.fetch(`${ORIGIN}/oauth/${route}`, {
+        method: "POST", body, redirect: "manual",
+        headers: { "content-type": route === "register" ? "application/json" : "application/x-www-form-urlencoded" },
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error });
+    });
+  }
+});
+
 describe("registration", () => {
   const register = (redirect_uris: string[]) =>
     SELF.fetch(`${ORIGIN}/oauth/register`, {

@@ -18,7 +18,7 @@ const rpc = async (
   handleMcp(
     new Request("https://agent.test/mcp", {
       method: "POST",
-      body: typeof body === "string" ? body : JSON.stringify(body),
+      body: typeof body === "string" || body instanceof Uint8Array ? body : JSON.stringify(body),
       ...init,
     }),
     {
@@ -103,6 +103,29 @@ describe("transport", () => {
 });
 
 describe("errors", () => {
+  it("rejects malformed UTF-8 in a write argument before dispatch", async () => {
+    const message = req("tools/call", { name: "append", arguments: { path: "note.md", text: "!" } });
+    const bytes = new TextEncoder().encode(JSON.stringify(message));
+    bytes[bytes.indexOf(0x21)] = 0xff;
+    const calls: unknown[] = [];
+    const res = await rpc(bytes, { call: async (_name, args) => { calls.push(args); return "ok"; } });
+    expect(calls).toEqual([]);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({
+      jsonrpc: "2.0", id: null, error: { code: -32700, message: "request body is not JSON" },
+    });
+  });
+
+  it("accepts a leading BOM and preserves a genuinely encoded replacement character", async () => {
+    const args = { path: "note.md", text: "a\uFFFDb" };
+    const message = req("tools/call", { name: "append", arguments: args });
+    const bytes = new TextEncoder().encode("\uFEFF" + JSON.stringify(message));
+    const calls: unknown[] = [];
+    const res = await rpc(bytes, { call: async (_name, received) => { calls.push(received); return "ok"; } });
+    expect(res.status).toBe(200);
+    expect(calls).toEqual([args]);
+  });
+
   it("400s a body that is not JSON, as a parse error", async () => {
     const res = await rpc("{not json");
     expect(res.status).toBe(400);
@@ -269,6 +292,18 @@ describe("owner instructions from the vault", () => {
 });
 
 describe("request bodies are bounded before they are parsed", () => {
+  it("applies the stream limit before rejecting malformed UTF-8", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(Uint8Array.of(0xff));
+        controller.enqueue(new Uint8Array(MAX_REQUEST_BYTES));
+        controller.close();
+      },
+    });
+    const res = await rpc("", {}, { body, duplex: "half" } as RequestInit);
+    expect(res.status).toBe(413);
+  });
+
   // F2 of the 2026-08-31 security review. `request.json()` buffers whatever arrives, and
   // Cloudflare accepts bodies far larger than the 128 MB isolate — so an authenticated caller
   // could terminate the Worker rather than get an error it can act on.

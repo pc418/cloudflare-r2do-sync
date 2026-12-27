@@ -108,7 +108,7 @@ const MAX_RESULT_CHARS = 120_000;
 export const MAX_REQUEST_BYTES = 1024 * 1024;
 
 /**
- * The body as text, or `null` if it exceeds `limit`.
+ * The body as text, empty for invalid UTF-8, or `null` if it exceeds `limit`.
  *
  * Streamed and counted rather than measured by `Content-Length`, because a chunked body carries
  * no such header and a stated one is not evidence of what will arrive. The read is abandoned at
@@ -148,7 +148,14 @@ export async function readBounded(request: Request, limit = MAX_REQUEST_BYTES): 
     joined.set(chunk, at);
     at += chunk.byteLength;
   }
-  return new TextDecoder().decode(joined);
+  // Never substitute U+FFFD into a tool argument or an OAuth field. Each
+  // route already rejects an empty body with its own malformed-request error.
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+  try {
+    return decoder.decode(joined);
+  } catch {
+    return "";
+  }
 }
 
 export async function handleMcp(request: Request, handlers: McpHandlers): Promise<Response> {
