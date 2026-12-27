@@ -1842,6 +1842,10 @@ export class DeviceSetupModal extends Modal {
       new Notice("No token to share — set the access token in settings first");
       return null;
     }
+    if (this.plugin.encryptionEnabled && this.plugin.keyFromAnotherEndpoint) {
+      new Notice("This device has not synced with this server yet, so its master key may belong to another vault. Sync once, then try again.", 10_000);
+      return null;
+    }
     // Handing the key to a second device is not a backup, and it must not be able to pass
     // for one. Without this the acknowledgement is laundered away by transit: this device
     // exports a key it never saved, `applySetup` records it as backed up on the recipient,

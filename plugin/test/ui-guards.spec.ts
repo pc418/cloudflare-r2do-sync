@@ -4,7 +4,7 @@
 // link can replace the address, the token, the key and the mode in between. Every test here
 // drives the real plugin and the real page or window, changes the connection while something is
 // open, and then asserts on the settings, on what was saved and on what the user was told.
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import LogSyncPlugin, {
   ApplySetupModal,
   DEFAULT_SETTINGS,
@@ -311,7 +311,7 @@ describe("windows opened for an earlier connection", () => {
     expect(Notice.shown).toEqual([CHANGED]);
   });
 
-  it("does not finish a join whose key was proved after the device was connected elsewhere", async () => {
+  it.each(["connection", "draft"])("does not finish a join after a change to the %s during proof", async change => {
     const crypto = await VaultCrypto.fromText(KEY);
     const manifest = await buildManifest({
       crypto, parent: null, device: "desktop", blobs: [], files: {}, id: "01J0AAAAAAAAAAAAAAAAAAAAAA",
@@ -336,6 +336,21 @@ describe("windows opened for an earlier connection", () => {
     const join = page.log().rows.flatMap((r) => r.buttons).find((b) => b.text === "Join this vault")!;
 
     // The proof has begun and has not answered yet.
+    if (change === "draft") {
+      const proof = vi.spyOn(VaultCrypto.prototype, "decryptJson");
+      try {
+        join.click();
+        page.type("Access token", "replacement");
+        await until(() => proof.mock.calls.length > 0, "proof");
+        await proof.mock.results[0].value;
+        await flush();
+        expect(plugin.settings.serverUrl).toBe("");
+        expect((plugin as unknown as { saves: unknown[] }).saves).toEqual([]);
+      } finally {
+        proof.mockRestore();
+      }
+      return;
+    }
     join.click();
     await plugin.applySetup(LINK);
     await until(() => Notice.shown.includes(CHANGED), "the join to be refused");
@@ -591,8 +606,8 @@ describe("the first-sync question", () => {
       "all three",
       { onlyPaths: "notes/**", excludes: "private/**", syncConfigDir: true },
       [
-        "Only these paths sync: notes/**. These paths are left out: private/**. The Obsidian " +
-          "configuration folder syncs too.",
+        "Only these paths sync: notes/**. These paths are left out: private/**. Of the Obsidian " +
+          "configuration folder, only what these paths allow syncs.",
       ],
     ],
     ["the default excludes with a trailing line", { excludes: ".trash/**\n" }, []],
@@ -662,5 +677,137 @@ describe("a conflict that changed after its window opened", () => {
     expect(files.get("note.md")).toBe("mine\n");
     expect(Notice.shown.at(-1)).toContain("could not resolve");
     expect(Notice.shown.at(-1)).not.toContain("after this window opened");
+  });
+});
+
+describe("connection ownership", () => {
+  const fresh = () => boot({ serverUrl: "", accessToken: "", masterKey: "", vaultSalt: "" });
+
+  it("keeps a first-run token only at its typed address", async () => {
+    const page = pageOf(await fresh());
+    page.tab.display();
+    page.type("Server URL", FIRST);
+    page.type("Access token", "first-token");
+    page.type("Server URL", SECOND);
+    page.press("Check the vault", "Check");
+    await flush();
+    expect(requestUrlMock.calls).toEqual([]);
+    expect(page.text("Access token").getValue()).toBe("");
+    page.type("Server URL", FIRST);
+    expect(page.text("Access token").getValue()).toBe("first-token");
+  });
+
+  it("stops a superseded draft between the head and settings requests", async () => {
+    const page = pageOf(await fresh());
+    page.tab.display();
+    page.type("Server URL", FIRST);
+    page.type("Access token", "first-token");
+    page.press("Check the vault", "Check");
+    page.type("Access token", "another-token");
+    await flush();
+    expect(requestUrlMock.calls).toHaveLength(1);
+  });
+
+  it.each(["Show setup link", "Show QR"])("refuses %s after a manual address change and reload", async button => {
+    const plugin = await boot();
+    plugin.settings.serverUrl = SECOND;
+    await plugin.saveSettings();
+    plugin.settings.accessToken = "new-token";
+    await plugin.saveSettings();
+    plugin.onunload();
+    const next = await boot({}, (plugin as unknown as { persisted: Record<string, unknown> }).persisted);
+    const modal = new DeviceSetupModal(next.app, next) as unknown as Modal;
+    modal.open();
+    buttonIn(modal, button).click();
+    expect(bodyOf(modal).children.flatMap(c => c.children).some(c => c.cls === "r2do-secret" || c.tag === "svg")).toBe(false);
+    expect(Notice.shown).toContain("This device has not synced with this server yet, so its master key may belong to another vault. Sync once, then try again.");
+  });
+
+  it("shares the key once the corrected address has a snapshot under it", async () => {
+    const plugin = await boot({ syncSettings: false });
+    plugin.settings.serverUrl = SECOND;
+    plugin.settings.accessToken = "replacement";
+    await plugin.saveSettings();
+    const serve = requestUrlMock.impl!;
+    requestUrlMock.impl = async req => {
+      const { url, body } = req as { url: string; body: string };
+      if (url.endsWith("/api/blobs/check")) return { status: 200, json: { missing: [] }, text: "{}" };
+      if (url.endsWith("/api/commit")) return { status: 200, json: { head: JSON.parse(body).manifest.id }, text: "{}" };
+      return serve(req);
+    };
+    const pass = plugin.syncNow();
+    await until(() => Modal.shown.length > 0, "first question");
+    await confirm(Modal.shown[0], "I have a backup — sync");
+    await pass;
+    expect(plugin.hasSyncedSnapshot).toBe(true);
+    const modal = new DeviceSetupModal(plugin.app, plugin) as unknown as Modal;
+    modal.open();
+    buttonIn(modal, "Show setup link").click();
+    const link = bodyOf(modal).children.flatMap(c => c.children).find(c => c.cls === "r2do-secret");
+    expect(parseSetupText(link!.value)).toMatchObject({ url: SECOND, token: "replacement", key: KEY });
+  });
+
+  it.each(["Sync direction", "Test connection"])("rejects stale page actions: %s", async name => {
+    const plugin = await boot();
+    const page = pageOf(plugin);
+    page.tab.display();
+    page.type("Device name", "pending");
+    const row = page.row(name);
+    await moveToSecond(plugin);
+    const calls = requestUrlMock.calls.length;
+    const before = structuredClone(plugin.settings);
+    if (name === "Sync direction") await row.dropdowns[0].change("push-only");
+    else await row.buttons[0].click();
+    expect(requestUrlMock.calls).toHaveLength(calls);
+    expect(plugin.settings).toEqual(before);
+    expect(Notice.shown).toEqual([CHANGED]);
+  });
+
+  it("asks again when a local note appears during policy recheck", async () => {
+    const files = new Map<string, string>();
+    const plugin = await boot({ firstSyncAcknowledged: false, syncSettings: true }, {}, files);
+    let reads = 0;
+    const serve = requestUrlMock.impl!;
+    requestUrlMock.impl = async req => {
+      if ((req as { url: string }).url.endsWith("/api/settings")) {
+        if (++reads === 2) files.set("mine.md", "hello");
+        if ((req as { method: string }).method === "PUT") return { status: 200, json: { rev: 1 }, text: '{"rev":1}' };
+      }
+      return serve(req);
+    };
+    const pass = plugin.syncNow();
+    await until(() => Modal.shown.length === 1, "download question");
+    await confirm(Modal.shown[0], "Download the vault");
+    await until(() => Modal.shown.length > 1 || requestUrlMock.calls.some(r =>
+      (r as { url: string }).url.endsWith("/api/head")), "second question or first pass");
+    expect(Modal.shown).toHaveLength(2);
+    expect(bodyOf(Modal.shown[1]).log.headings).toContain("Back up this vault before the first sync");
+    Modal.shown[1].close();
+    await pass;
+    expect(plugin.settings.firstSyncAcknowledged).toBe(false);
+  });
+
+  it("describes the download scope after its destination", async () => {
+    const plugin = await boot({ firstSyncAcknowledged: false, onlyPaths: "notes/**", syncConfigDir: true }, {}, new Map());
+    const pass = plugin.syncNow();
+    await until(() => Modal.shown.length === 1, "download question");
+    const modal = Modal.shown[0];
+    const shown = [...bodyOf(modal).log.paragraphs];
+    modal.close();
+    await pass;
+    expect(shown.slice(1, 3)).toEqual([
+      `This first sync is with the server at ${FIRST}.`,
+      "Only these paths sync: notes/**. Of the Obsidian configuration folder, only what these paths allow syncs.",
+    ]);
+  });
+
+  it("reports and rolls back an unsaved first key", async () => {
+    const plugin = await boot({ encryptionMode: "plaintext", masterKey: "", vaultSalt: "" });
+    plugin.saveData = async () => { throw new Error("disk full"); };
+    plugin.requestEncryptionTarget("encrypted", KEY, SALT, { minted: true });
+    await until(() => Notice.shown.length > 0 || plugin.settings.masterKey !== "", "first key attempt");
+    await flush();
+    expect(Notice.shown).toContain("The new key could not be saved, so encryption was not turned on: disk full");
+    expect(plugin.settings).toMatchObject({ encryptionMode: "plaintext", masterKey: "", vaultSalt: "" });
   });
 });

@@ -26,6 +26,7 @@ import { normalizeServerUrl, type SetupPayload } from "./setup-link";
 import type { SyncMode } from "./sync-policy";
 import {
   ConnectionHold,
+  endpointIdentity,
   dataResponsibility,
   isUnconfigured,
   configDirOf,
@@ -71,29 +72,14 @@ const TOKEN_PARKED_DESC =
   "The server address changed, so this device sends nothing until you enter the token for the " +
   "new address. Put the old address back and its token returns.";
 
-/**
- * Adds a show/hide toggle beside a masked field. Secrets stay hidden by default so they do
- * not end up in a screen share, but they have to be readable to be copied to a new device.
- */
-function addReveal(setting: Setting, input: HTMLInputElement): void {
-  setting.addExtraButton((b) =>
-    b
-      .setIcon("eye")
-      .setTooltip("Show or hide")
-      .onClick(() => {
-        const hidden = input.type === "password";
-        input.type = hidden ? "text" : "password";
-        b.setIcon(hidden ? "eye-off" : "eye");
-      })
-  );
-}
-
 export class LogSyncSettingTab extends PluginSettingTab {
   /**
    * The manual-join form's state, held on the tab because `display()` destroys the controls.
    * None of it is settings: a half-filled form must not produce a half-configured device.
    */
   #joinDraft: JoinDraft = emptyJoinDraft();
+  #draftOwner: number | undefined;
+  readonly #draftTokens = new Map<string, string>();
   #probe: RemoteProbe | null = null;
   #probeError: string | null = null;
   /**
@@ -129,6 +115,31 @@ export class LogSyncSettingTab extends PluginSettingTab {
     private readonly plugin: LogSyncPlugin
   ) {
     super(app, plugin);
+  }
+
+  /** Bind actions when the control is drawn, not when the callback fires. */
+  #guard<Args extends unknown[]>(action: (...args: Args) => void | Promise<void>) {
+    const held = this.#drawing();
+    return (...args: Args) => {
+      if (this.#current(held)) return action(...args);
+    };
+  }
+
+  /**
+   * Adds a show/hide toggle beside a masked field. Secrets stay hidden by default so they do
+   * not end up in a screen share, but they have to be readable to be copied to a new device.
+   */
+  #addReveal(setting: Setting, input: HTMLInputElement): void {
+    setting.addExtraButton((b) =>
+      b
+        .setIcon("eye")
+        .setTooltip("Show or hide")
+        .onClick(this.#guard(() => {
+          const hidden = input.type === "password";
+          input.type = hidden ? "text" : "password";
+          b.setIcon(hidden ? "eye-off" : "eye");
+        }))
+    );
   }
 
   /** Section title. `setHeading()` rather than a hand-rolled `<h3>`, which no theme styles. */
@@ -301,23 +312,23 @@ export class LogSyncSettingTab extends PluginSettingTab {
         b
           .setButtonText(`Use ${suggestion}`)
           .setCta()
-          .onClick(() => {
+          .onClick(this.#guard(() => {
             if (!assignHotkey(this.app, commandId, SUGGESTED_SYNC_HOTKEY)) {
               new Notice(`R2DO Sync could not set the hotkey. ${manually}`, 10_000);
               return;
             }
             new Notice(`R2DO Sync: ${suggestion} now starts a sync.`);
             this.display();
-          })
+          }))
       );
     }
 
     row.addButton((b) =>
       b
         .setButtonText(bound !== null && bound.length > 0 ? "Change" : "Choose")
-        .onClick(() => {
+        .onClick(this.#guard(() => {
           if (!openHotkeySettings(this.app, query)) new Notice(manually, 10_000);
-        })
+        }))
     );
   }
 
@@ -360,7 +371,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
         b
           .setButtonText("Paste setup link")
           .setCta()
-          .onClick(() => new PasteSetupModal(this.app, this.plugin).open())
+          .onClick(this.#guard(() => new PasteSetupModal(this.app, this.plugin).open()))
       );
 
     const join = containerEl.createEl("p");
@@ -381,18 +392,29 @@ export class LogSyncSettingTab extends PluginSettingTab {
     first.createEl("a", { text: "project repository", href: REPO_URL });
     first.appendText(" on a computer and paste what it prints below.");
 
+    if (this.#draftOwner !== this.plugin.vaultIdentity) {
+      this.#joinDraft = emptyJoinDraft();
+      this.#draftTokens.clear();
+      this.#resetProbe();
+      this.#draftOwner = this.plugin.vaultIdentity;
+    }
     const draft = this.#joinDraft;
     const held = this.#drawing();
+    let showToken: (value: string) => void;
 
     new Setting(containerEl)
       .setName("Server URL")
       .setDesc("Base URL of the sync Worker — not the agent Worker, if you run one.")
       .addText((t) => {
         t.setValue(draft.url);
-        t.onChange((v) => {
+        t.onChange(this.#guard((v) => {
+          if (endpointIdentity(v) !== endpointIdentity(draft.url)) {
+            draft.token = this.#draftTokens.get(endpointIdentity(v)) ?? "";
+            showToken(draft.token);
+          }
           draft.url = v;
           this.#resetProbe();
-        });
+        }));
       });
 
     const tokenSetting = new Setting(containerEl)
@@ -400,12 +422,14 @@ export class LogSyncSettingTab extends PluginSettingTab {
       .setDesc("Printed by scripts/setup.mjs. Never the admin token.");
     tokenSetting.addText((t) => {
       t.inputEl.type = "password";
-      t.setValue(draft.token);
-      addReveal(tokenSetting, t.inputEl);
-      t.onChange((v) => {
+      showToken = value => { t.setValue(value); };
+      showToken(draft.token);
+      this.#addReveal(tokenSetting, t.inputEl);
+      t.onChange(this.#guard((v) => {
         draft.token = v;
+        this.#draftTokens.set(endpointIdentity(draft.url), v);
         this.#resetProbe();
-      });
+      }));
     });
 
     new Setting(containerEl)
@@ -414,9 +438,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
       .addText((t) => {
         t.setPlaceholder(this.plugin.settings.deviceName || "this device");
         t.setValue(draft.name);
-        t.onChange((v) => {
+        t.onChange(this.#guard((v) => {
           draft.name = v;
-        });
+          this.#probeGeneration++;
+        }));
       });
 
     // The probe is a required step, not a diagnostic: it is what decides whether a master key
@@ -425,9 +450,9 @@ export class LogSyncSettingTab extends PluginSettingTab {
       .setName("Check the vault")
       .setDesc("Asks the server whether this vault is new, encrypted, or plaintext.")
       .addButton((b) => {
-        b.setButtonText(this.#probe === null ? "Check" : "Check again").onClick(() => {
+        b.setButtonText(this.#probe === null ? "Check" : "Check again").onClick(this.#guard(() => {
           void this.#runProbe();
-        });
+        }));
       });
 
     const probe = this.#probe;
@@ -445,10 +470,11 @@ export class LogSyncSettingTab extends PluginSettingTab {
         t.inputEl.type = "password";
         t.setPlaceholder("Base64, 32 bytes");
         t.setValue(draft.key);
-        addReveal(keySetting, t.inputEl);
-        t.onChange((v) => {
+        this.#addReveal(keySetting, t.inputEl);
+        t.onChange(this.#guard((v) => {
           draft.key = v;
-        });
+          this.#probeGeneration++;
+        }));
       });
     }
 
@@ -456,9 +482,9 @@ export class LogSyncSettingTab extends PluginSettingTab {
       new Setting(containerEl).addButton((b) => {
         b.setButtonText(probe.kind === "empty" ? "Create this vault" : "Join this vault")
           .setCta()
-          .onClick(() => {
+          .onClick(this.#guard(() => {
             void this.#completeJoin(held);
-          });
+          }));
       });
     }
 
@@ -513,15 +539,17 @@ export class LogSyncSettingTab extends PluginSettingTab {
     }
     const token = draft.token.trim();
     const generation = ++this.#probeGeneration;
+    const held = this.#drawing();
+    const current = () => generation === this.#probeGeneration && !held.stale;
     try {
-      const probe = await probeRemote(this.plugin.apiFor(url, token), { url, token });
+      const probe = await probeRemote(this.plugin.apiFor(url, token, current), { url, token });
       // Dropped, not applied: while this was in flight the user may have retyped the URL, and
       // an "empty vault" answer about the old one would otherwise offer to mint a key here.
-      if (generation !== this.#probeGeneration) return;
+      if (!current()) return;
       this.#probe = probe;
       this.#probeError = null;
     } catch (e) {
-      if (generation !== this.#probeGeneration) return;
+      if (!current()) return;
       this.#probe = null;
       // Named rather than generic: the live failure this form was built for was a URL pointing
       // at the wrong Worker, which answers, just not to these routes.
@@ -540,7 +568,8 @@ export class LogSyncSettingTab extends PluginSettingTab {
    */
   async #completeJoin(held: ConnectionHold): Promise<void> {
     const probe = this.#probe;
-    if (probe === null || !this.#current(held)) return;
+    if (probe === null) return;
+    const generation = ++this.#probeGeneration;
     const draft = this.#joinDraft;
 
     // The join uses the credentials the server actually answered about, never whatever is in
@@ -589,18 +618,20 @@ export class LogSyncSettingTab extends PluginSettingTab {
         provisionalSalt: this.plugin.settings.vaultSalt || generateVaultSalt(),
       });
     } catch (e) {
+      if (!this.#current(held) || generation !== this.#probeGeneration) return;
       this.#probeError = `${message(e)} Nothing has been saved.`;
       this.display();
       return;
     }
     // Proving the key took a while, and a setup link may have connected the device meanwhile.
-    if (!this.#current(held)) return;
+    if (!this.#current(held) || generation !== this.#probeGeneration) return;
 
     try {
       // A minted key exists nowhere else yet, so it must pass the one-time backup gate before
       // anything is uploaded. A key the user typed is already in their backup.
       await this.plugin.applySetup(payload, { backedUp: !minted });
       this.#joinDraft = emptyJoinDraft();
+      this.#draftTokens.clear();
       this.#resetProbe();
       this.display();
     } catch (e) {
@@ -630,26 +661,11 @@ export class LogSyncSettingTab extends PluginSettingTab {
     });
   }
 
-  /**
-   * Saves a credential, and re-renders only when the page's shape actually changed.
-   *
-   * An unconfigured device shows a short page; completing the pair earns the rest of it, and a
-   * changed address parks the token or brings it back. The re-render is conditional because it
-   * destroys the controls, and doing that on every commit would pull the page out from under
-   * someone tabbing between the two fields.
-   *
-   * `saveSettings` settles the credentials before its first await. The page follows at once
-   * and not after the rebuild, which waits for a running pass: until then the old address's
-   * token would still stand under the new one.
-   */
+  /** Redraw synchronously so no other staged control inherits the new identity. */
   async #commitCredential(held: ConnectionHold, apply: () => void): Promise<void> {
-    const shape = (): string =>
-      JSON.stringify([isUnconfigured(this.plugin.settings), this.plugin.hasSuspendedToken]);
-    const before = shape();
     apply();
     const saving = this.plugin.saveSettings();
-    held.renew();
-    if (held === this.#held && shape() !== before) this.display();
+    if (held === this.#held && held.stale) this.display();
     await saving;
   }
 
@@ -696,7 +712,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
       t.inputEl.type = "password";
       let stored = this.plugin.settings.accessToken;
       t.setValue(stored);
-      addReveal(tokenSetting, t.inputEl);
+      this.#addReveal(tokenSetting, t.inputEl);
       this.#stage(t.inputEl, () => t.inputEl.value.trim() !== stored, async () => {
         const entered = t.inputEl.value.trim();
         stored = entered;
@@ -713,22 +729,24 @@ export class LogSyncSettingTab extends PluginSettingTab {
       .setName("Test connection")
       .setDesc("Checks the URL and token against the server.")
       .addButton((b) =>
-        b.setButtonText("Test").onClick(async () => {
+        b.setButtonText("Test").onClick(this.#guard(async () => {
           try {
             const api = this.plugin.apiFor(
               this.plugin.settings.serverUrl,
               this.plugin.settings.accessToken
             );
             const head = await api.getHead();
+            if (!this.#current(held)) return;
             const shown =
               head === null
                 ? "(empty vault)"
                 : shortSnapshot(head);
             new Notice(`R2DO Sync OK. Remote head: ${shown}`);
           } catch (e) {
+            if (!this.#current(held)) return;
             new Notice(`R2DO Sync failed: ${message(e)}`, 10_000);
           }
-        })
+        }))
       );
   }
 
@@ -775,7 +793,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
           // Offering a window whose every button can only refuse is a dead end dressed as
           // an action. The reason belongs in the description, not in a notice after a click.
           .setDisabled(blockedReason !== null)
-          .onClick(() => new DeviceSetupModal(this.app, this.plugin).open())
+          .onClick(this.#guard(() => new DeviceSetupModal(this.app, this.plugin).open()))
       );
 
     new Setting(containerEl)
@@ -785,7 +803,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
           "a browser instead of Obsidian — common on phones."
       )
       .addButton((b) =>
-        b.setButtonText("Paste link").onClick(() => new PasteSetupModal(this.app, this.plugin).open())
+        b.setButtonText("Paste link").onClick(this.#guard(() => new PasteSetupModal(this.app, this.plugin).open()))
       );
 
     // Here rather than in a catch-all section: it is this device's relationship with the
@@ -799,10 +817,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
           "per-device: credentials, device name, and parallel lanes."
       )
       .addToggle((t) =>
-        t.setValue(this.plugin.settings.syncSettings).onChange(async (v) => {
+        t.setValue(this.plugin.settings.syncSettings).onChange(this.#guard(async (v) => {
           this.plugin.settings.syncSettings = v;
           await this.plugin.saveSettings();
-        })
+        }))
       );
   }
 
@@ -815,7 +833,6 @@ export class LogSyncSettingTab extends PluginSettingTab {
         "recommended; a passphrase-derived key is available when memory recovery matters.",
     });
 
-    const page = this.#drawing();
     // Callers check their own hold first; the one here covers the questions asked below.
     const requestEncryptedTarget = (key: string, vaultSalt: string, minted = false) => {
       const held = new ConnectionHold(this.plugin);
@@ -884,7 +901,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
         t.inputEl.type = "password";
         t.setPlaceholder("Base64, 32 bytes");
         t.setValue(previous);
-        addReveal(keySetting, t.inputEl);
+        this.#addReveal(keySetting, t.inputEl);
 
         // Stage on blur, never per keystroke. The active key is not mutated until the
         // backup gate and (for an established vault) explicit CAS migration both succeed.
@@ -901,20 +918,18 @@ export class LogSyncSettingTab extends PluginSettingTab {
         });
       })
       .addButton((b) =>
-        markDestructive(b.setButtonText("Generate")).onClick(() => {
+        markDestructive(b.setButtonText("Generate")).onClick(this.#guard(() => {
           // The one call site that creates a key from nothing, and so the only one entitled to
           // the persist-then-prompt order.
-          if (!this.#current(page)) return;
           requestEncryptedTarget(
             generateMasterKey(),
             this.plugin.settings.vaultSalt || generateVaultSalt(),
             true
           );
-        })
+        }))
       )
       .addButton((b) =>
-        b.setButtonText("Set from passphrase").onClick(() => {
-          if (!this.#current(page)) return;
+        b.setButtonText("Set from passphrase").onClick(this.#guard(() => {
           const held = new ConnectionHold(this.plugin);
           new PassphraseKeyModal(this.app, {
             initialSalt: this.plugin.settings.vaultSalt || generateVaultSalt(),
@@ -922,21 +937,20 @@ export class LogSyncSettingTab extends PluginSettingTab {
               if (held.check()) requestEncryptedTarget(key, vaultSalt);
             },
           }).open();
-        })
+        }))
       );
 
     if (this.plugin.encryptionEnabled && hasKey && !this.plugin.settings.masterKeyBackedUp) {
       new Setting(containerEl)
         .setName("Key backup required")
         .setDesc("Sync is disabled until the generated or derived key is saved.")
-        .addButton((b) => b.setButtonText("Back up now").setCta().onClick(() => {
-          if (!this.#current(page)) return;
+        .addButton((b) => b.setButtonText("Back up now").setCta().onClick(this.#guard(() => {
           this.plugin.requestEncryptionTarget(
             "encrypted",
             this.plugin.settings.masterKey,
             this.plugin.settings.vaultSalt || generateVaultSalt()
           );
-        }));
+        })));
     }
 
     // No separate "Reveal master key" row: the field above has the eye toggle, which shows
@@ -947,8 +961,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
         .setName("Turn off encryption")
         .setDesc("Transforms the complete remote snapshot to plaintext. This is not recommended.")
         .addButton((b) =>
-          markDestructive(b.setButtonText("Use plaintext")).onClick(() => {
-            if (!this.#current(page)) return;
+          markDestructive(b.setButtonText("Use plaintext")).onClick(this.#guard(() => {
             const held = new ConnectionHold(this.plugin);
             new ConfirmModal(this.app, {
               title: "Turn off encryption?",
@@ -960,7 +973,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
                 if (held.check()) this.plugin.requestEncryptionTarget("plaintext", "", "");
               },
             }).open();
-          })
+          }))
         );
     }
   }
@@ -1020,10 +1033,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
       .setDesc("Optional allow-list, one glob per line. Empty means the whole vault. Non-matching remote paths are carried, never deleted.")
       .addTextArea((t) => {
         t.inputEl.addClass("r2do-globs");
-        t.setValue(onlyDraft).onChange((v) => {
+        t.setValue(onlyDraft).onChange(this.#guard((v) => {
           onlyDraft = v;
           refresh();
-        });
+        }));
         this.#stage(
           t.inputEl,
           () => onlyDraft !== onlyStored,
@@ -1042,10 +1055,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
       .setDesc("One per line. Supports * and **.")
       .addTextArea((t) => {
         t.inputEl.addClass("r2do-globs");
-        t.setValue(excludeDraft).onChange((v) => {
+        t.setValue(excludeDraft).onChange(this.#guard((v) => {
           excludeDraft = v;
           refresh();
-        });
+        }));
         this.#stage(
           t.inputEl,
           () => excludeDraft !== excludeStored,
@@ -1064,7 +1077,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
       .setName("Sync Obsidian configuration directory")
       .setDesc(`Includes ${configDir}/** except plugins, themes and snippets, this plugin's live/legacy credential directories, and workspace files. Bad config merges can break plugins.`)
       .addToggle((toggle) =>
-        toggle.setValue(this.plugin.settings.syncConfigDir).onChange((enabled) => {
+        toggle.setValue(this.plugin.settings.syncConfigDir).onChange(this.#guard((enabled) => {
           if (!enabled) {
             this.plugin.settings.syncConfigDir = false;
             void this.plugin.saveSettings();
@@ -1091,7 +1104,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
               toggle.setValue(false);
             },
           }).open();
-        })
+        }))
       );
   }
 
@@ -1112,10 +1125,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
           .addOption("pull-only", "Pull-only")
           .addOption("push-only", "Push-only (backup)")
           .setValue(this.plugin.settings.syncMode)
-          .onChange(async (value) => {
+          .onChange(this.#guard(async (value) => {
             this.plugin.settings.syncMode = value as SyncMode;
             await this.plugin.saveSettings();
-          })
+          }))
       );
 
     this.#number(containerEl, {
@@ -1148,10 +1161,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
           "a phone current."
       )
       .addToggle((t) =>
-        t.setValue(this.plugin.settings.syncOnStartup).onChange(async (v) => {
+        t.setValue(this.plugin.settings.syncOnStartup).onChange(this.#guard(async (v) => {
           this.plugin.settings.syncOnStartup = v;
           await this.plugin.saveSettings();
-        })
+        }))
       );
 
     // Mobile only, because that is the only platform where returning to the app is wired to
@@ -1222,7 +1235,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
           .addOption("newest", "Newest wins — overwrite")
           .addOption("largest", "Largest wins — overwrite")
           .setValue(this.plugin.settings.conflictMode)
-          .onChange(async (v) => {
+          .onChange(this.#guard(async (v) => {
             const mode = v as ConflictMode;
             const previous = this.plugin.settings.conflictMode;
             if (mode === previous) return;
@@ -1251,7 +1264,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
                 d.setValue(previous);
               },
             }).open();
-          });
+          }));
       });
 
     new Setting(containerEl)
@@ -1269,9 +1282,9 @@ export class LogSyncSettingTab extends PluginSettingTab {
               : "None"
           )
           .setDisabled(this.plugin.lastConflicts.length === 0)
-          .onClick(() => {
+          .onClick(this.#guard(() => {
             void this.plugin.openConflictReview();
-          })
+          }))
       );
   }
 
@@ -1286,7 +1299,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Snapshot history")
       .setDesc("Browse past snapshots and restore a file or the whole vault.")
-      .addButton((b) => b.setButtonText("Browse").onClick(() => void this.plugin.openHistory()));
+      .addButton((b) => b.setButtonText("Browse").onClick(this.#guard(() => void this.plugin.openHistory())));
 
     this.#number(containerEl, {
       name: "Ask before large changes (%)",
@@ -1323,7 +1336,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Preview sync")
       .setDesc("Shows what a sync would change, without changing anything.")
-      .addButton((b) => b.setButtonText("Preview").onClick(() => void this.plugin.previewSync()));
+      .addButton((b) => b.setButtonText("Preview").onClick(this.#guard(() => void this.plugin.previewSync())));
 
     new Setting(containerEl)
       .setName("Pull remote over local")
@@ -1333,7 +1346,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
           "are kept as .conflict-… copies. Use it when this device is the one that is wrong."
       )
       .addButton((b) =>
-        markDestructive(b.setButtonText("Pull remote")).onClick(() => void this.plugin.forcePull())
+        markDestructive(b.setButtonText("Pull remote")).onClick(this.#guard(() => void this.plugin.forcePull()))
       );
 
     new Setting(containerEl)
@@ -1344,7 +1357,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
           "stays in history. Use it when every other copy is the one that is wrong."
       )
       .addButton((b) =>
-        markDestructive(b.setButtonText("Push local")).onClick(() => void this.plugin.forcePush())
+        markDestructive(b.setButtonText("Push local")).onClick(this.#guard(() => void this.plugin.forcePush()))
       );
 
     // Last, and warned about hardest: every other action on this page can be undone from
@@ -1359,7 +1372,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
           "24 hours."
       )
       .addButton((b) =>
-        markDestructive(b.setButtonText("Rebuild")).onClick(() => void this.plugin.rebuildHistory())
+        markDestructive(b.setButtonText("Rebuild")).onClick(this.#guard(() => void this.plugin.rebuildHistory()))
       );
 
     this.#number(containerEl, {
@@ -1396,13 +1409,13 @@ export class LogSyncSettingTab extends PluginSettingTab {
           .addOption("problems", "Problems — conflicts and errors only")
           .addOption("silent", "Silent — nothing")
           .setValue(this.plugin.settings.noticeLevel)
-          .onChange(async (v) => {
+          .onChange(this.#guard(async (v) => {
             this.plugin.settings.noticeLevel = v as NoticeLevel;
             await this.plugin.saveSettings();
             // Redrawn because the warning below belongs to one choice only. Appending it would
             // stack a second copy every time the level changed.
             this.display();
-          })
+          }))
       );
 
     if (this.plugin.settings.noticeLevel === "silent") {
@@ -1446,14 +1459,14 @@ export class LogSyncSettingTab extends PluginSettingTab {
           "or leave it off for counts."
       )
       .addToggle((t) =>
-        t.setValue(this.plugin.settings.alwaysReportManualSync).onChange(async (v) => {
+        t.setValue(this.plugin.settings.alwaysReportManualSync).onChange(this.#guard(async (v) => {
           this.plugin.settings.alwaysReportManualSync = v;
           await this.plugin.saveSettings();
           // Redrawn because the opener below is the one thing this subsumes: while it is on,
           // that switch has no state it can express. A dead control left on screen is worse
           // than one that steps aside.
           this.display();
-        })
+        }))
       );
 
     if (!this.plugin.settings.alwaysReportManualSync) {
@@ -1467,10 +1480,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
             "you: leave it on if you sync by hand."
         )
         .addToggle((t) =>
-          t.setValue(this.plugin.settings.notifyOnStart).onChange(async (v) => {
+          t.setValue(this.plugin.settings.notifyOnStart).onChange(this.#guard(async (v) => {
             this.plugin.settings.notifyOnStart = v;
             await this.plugin.saveSettings();
-          })
+          }))
         );
     }
 
@@ -1483,10 +1496,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
           "needs All or Activity above."
       )
       .addToggle((t) =>
-        t.setValue(this.plugin.settings.verboseSyncNotice).onChange(async (v) => {
+        t.setValue(this.plugin.settings.verboseSyncNotice).onChange(this.#guard(async (v) => {
           this.plugin.settings.verboseSyncNotice = v;
           await this.plugin.saveSettings();
-        })
+        }))
       );
 
     new Setting(containerEl)
@@ -1499,10 +1512,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
           "lists, so you can match one to the other."
       )
       .addToggle((t) =>
-        t.setValue(this.plugin.settings.showHeadInNotice).onChange(async (v) => {
+        t.setValue(this.plugin.settings.showHeadInNotice).onChange(this.#guard(async (v) => {
           this.plugin.settings.showHeadInNotice = v;
           await this.plugin.saveSettings();
-        })
+        }))
       );
 
     // Switch and text in one row, switch first. As two rows the field came before the control
@@ -1516,10 +1529,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
           "blank name behaves the same as off."
       )
       .addToggle((t) =>
-        t.setValue(this.plugin.settings.showNoticePrefix).onChange(async (v) => {
+        t.setValue(this.plugin.settings.showNoticePrefix).onChange(this.#guard(async (v) => {
           this.plugin.settings.showNoticePrefix = v;
           await this.plugin.saveSettings();
-        })
+        }))
       )
       .addText((t) => {
         let stored = this.plugin.settings.noticePrefix;
@@ -1548,14 +1561,14 @@ export class LogSyncSettingTab extends PluginSettingTab {
           "Obsidian's own layout, so turn it off again if anything looks wrong."
       )
       .addToggle((t) => {
-        t.setValue(this.plugin.settings.mobileStatusBar).onChange(async (v) => {
+        t.setValue(this.plugin.settings.mobileStatusBar).onChange(this.#guard(async (v) => {
           this.plugin.settings.mobileStatusBar = v;
           await this.plugin.saveSettings();
           this.mobileStatusBarError = this.plugin.applyMobileStatusBar();
           // Redrawn rather than appended: a toggle flipped twice would otherwise stack a
           // second copy of the same complaint under the row.
           this.display();
-        });
+        }));
       });
     // Said beside the control that caused it rather than in a notice — the user is looking at
     // this row, and a device that just asked for silence would not be shown a notice anyway.
@@ -1576,17 +1589,17 @@ export class LogSyncSettingTab extends PluginSettingTab {
         .setName(RESUME_AUTOMATIC_LABEL)
         .setDesc(this.plugin.recoveryPaused ? RESUME_AUTOMATIC_DESC : RESUME_AFTER_LOG_FAILURE_DESC)
         .addButton((b) =>
-          b.setButtonText(RESUME_AUTOMATIC_LABEL).onClick(async () => {
+          b.setButtonText(RESUME_AUTOMATIC_LABEL).onClick(this.#guard(async () => {
             await this.plugin.resumeAutomaticSync();
             this.display();
-          })
+          }))
         );
     }
 
     new Setting(containerEl)
       .setName("Sync log")
       .setDesc("Writes the recent sync passes to a note in this vault, for troubleshooting.")
-      .addButton((b) => b.setButtonText("Export").onClick(() => void this.plugin.exportLog()));
+      .addButton((b) => b.setButtonText("Export").onClick(this.#guard(() => void this.plugin.exportLog())));
 
     this.#number(containerEl, {
       name: "Sync log length",
@@ -1631,7 +1644,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
           "device syncs are offered, and one holding any file, even an excluded one, is kept."
       )
       .addButton((b) =>
-        b.setButtonText("Find empty folders").onClick(() => void this.plugin.removeEmptyFolders())
+        b.setButtonText("Find empty folders").onClick(this.#guard(() => void this.plugin.removeEmptyFolders()))
       );
 
     // One row: the button is the same conversion on demand, and works with the switch off.
@@ -1645,10 +1658,10 @@ export class LogSyncSettingTab extends PluginSettingTab {
       .addToggle((t) =>
         t
           .setValue(this.plugin.settings.largeMarkdownAsText)
-          .onChange(async (v) => await this.plugin.setLargeMarkdownAsText(v))
+          .onChange(this.#guard(async (v) => await this.plugin.setLargeMarkdownAsText(v)))
       )
       .addButton((b) =>
-        b.setButtonText(LARGE_MD_BUTTON).onClick(() => void this.plugin.renameLargeMarkdownNow())
+        b.setButtonText(LARGE_MD_BUTTON).onClick(this.#guard(() => void this.plugin.renameLargeMarkdownNow()))
       );
   }
 
@@ -1684,7 +1697,7 @@ export class LogSyncSettingTab extends PluginSettingTab {
           b
             .setButtonText("Paste setup link")
             .setCta()
-            .onClick(() => new PasteSetupModal(this.app, this.plugin).open())
+            .onClick(this.#guard(() => new PasteSetupModal(this.app, this.plugin).open()))
         );
     } else if (fresh) {
       // Never both: the mismatch banner's cure is also "paste a setup link", and two primary

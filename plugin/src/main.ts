@@ -308,6 +308,8 @@ export interface Settings {
    * because it relieves this device's indexer. The explicit rename button ignores it.
    */
   largeMarkdownAsText: boolean;
+  /** Where this key was set or last used to sync a snapshot. */
+  keyEndpoint?: string;
   /** Revision opened before migration; zero also covers a confirmed absence. */
   rewritePolicyRev?: number;
   /** A first pass approved but not yet completed must be confirmed again on restart. */
@@ -441,8 +443,10 @@ function scopeParagraph({ onlyPaths, excludes, syncConfigDir }: FirstPassPolicy)
     ...(out === "" || out === parseGlobs(DEFAULT_SETTINGS.excludes).join(", ")
       ? []
       : [`These paths are left out: ${out}.`]),
-    ...(syncConfigDir ? ["The Obsidian configuration folder syncs too."] : []),
   ];
+  if (syncConfigDir) sentences.push(sentences.length === 0
+    ? "The Obsidian configuration folder syncs too."
+    : "Of the Obsidian configuration folder, only what these paths allow syncs.");
   return sentences.length === 0 ? [] : [sentences.join(" ")];
 }
 
@@ -475,12 +479,13 @@ function destinationParagraph(server: string): string[] {
  * general question anyway would be describing a risk this case does not carry, which is how a
  * dialog teaches people to click through dialogs.
  */
-export function emptyVaultConsentBody(mode: EncryptionMode, server = ""): readonly string[] {
+export function emptyVaultConsentBody(mode: EncryptionMode, server = "", policy: FirstPassPolicy = DEFAULT_SETTINGS): readonly string[] {
   return [
     "This vault has no notes of its own yet, so this first sync only downloads: the vault's " +
       "files are written here, and nothing on this device is published. Once it finishes, " +
       "this device syncs in both directions like any other.",
     ...destinationParagraph(server),
+    ...scopeParagraph(policy),
     dataResponsibility(mode),
   ];
 }
@@ -943,6 +948,7 @@ export default class LogSyncPlugin extends Plugin {
       data?.stateServerUrl ?? data?.settings?.serverUrl ?? this.settings.serverUrl
     );
     const sameEndpoint = persistedStateServerUrl === this.#stateServerUrl;
+    if (this.settings.masterKey) this.settings.keyEndpoint ??= persistedStateServerUrl;
     this.#suspendedToken = data?.suspendedToken ?? null;
     if (!sameEndpoint && this.settings.accessToken) {
       this.#suspendedToken = { endpoint: persistedStateServerUrl, token: this.settings.accessToken };
@@ -1707,6 +1713,10 @@ export default class LogSyncPlugin extends Plugin {
     return this.settings.encryptionMode === "encrypted";
   }
 
+  get keyFromAnotherEndpoint(): boolean {
+    return this.settings.keyEndpoint !== endpointIdentity(this.settings.serverUrl);
+  }
+
   get hasSyncedSnapshot(): boolean {
     return this.#state?.lastSyncedHead != null;
   }
@@ -1752,6 +1762,7 @@ export default class LogSyncPlugin extends Plugin {
       // Fresh hand configuration: create the key before any engine exists, persist it, and
       // keep sync blocked until the one-time backup gate is explicitly acknowledged.
       this.settings.masterKey = generateMasterKey();
+      this.settings.keyEndpoint = this.#stateServerUrl;
       this.#bindIdentity();
       this.settings.masterKeyBackedUp = false;
       if (this.settings.vaultSalt === "") this.settings.vaultSalt = generateVaultSalt();
@@ -1810,6 +1821,9 @@ export default class LogSyncPlugin extends Plugin {
         if (diagnostics !== null && pass !== null) await diagnostics.checkpoint(pass, "save");
         if (generation !== this.#generation) throw new Error("sync configuration changed");
         this.#state = state;
+        if (state.lastSyncedHead && crypto && state.keyId === crypto.keyId) {
+          this.settings.keyEndpoint = this.#stateServerUrl;
+        }
         await this.#persist();
         if (generation !== this.#generation) throw new Error("sync configuration changed");
       },
@@ -2029,7 +2043,7 @@ export default class LogSyncPlugin extends Plugin {
           new ConfirmModal(this.app, {
             title: pullOnly ? "Download the vault to this device?" : "Back up this vault before the first sync",
             body: pullOnly
-              ? emptyVaultConsentBody(this.settings.encryptionMode, serverOrigin(this.settings.serverUrl))
+              ? emptyVaultConsentBody(this.settings.encryptionMode, serverOrigin(this.settings.serverUrl), this.settings)
               : firstSyncConsentBody(
                   this.settings.encryptionMode,
                   serverOrigin(this.settings.serverUrl),
@@ -2048,6 +2062,10 @@ export default class LogSyncPlugin extends Plugin {
           return stop;
         }
         await this.#syncSharedSettings();
+        if (identity !== this.#identity || policy !== this.#consentPolicy()) continue;
+        // The download answer covered an empty vault, not a note added while
+        // the question or the second policy read was outstanding.
+        if (pullOnly && !(await this.#engine?.isEffectivelyEmpty())) continue;
         if (identity !== this.#identity || policy !== this.#consentPolicy()) continue;
         await this.#acknowledge(identity);
         if (policy === this.#consentPolicy()) return { proceed: true, pullOnly };
@@ -2978,6 +2996,7 @@ export default class LogSyncPlugin extends Plugin {
     this.settings.deviceName = payload.name;
     this.settings.encryptionMode = payload.mode;
     this.settings.masterKey = payload.mode === "encrypted" ? payload.key : "";
+    this.settings.keyEndpoint = endpointIdentity(payload.url);
     // True for a pasted link (the sender's claim) and for a hand-typed key (the user is
     // reading it off their own backup). False only when this device just *minted* the key for
     // an empty vault — that key exists nowhere else yet, so it must pass the backup gate
@@ -3006,9 +3025,13 @@ export default class LogSyncPlugin extends Plugin {
    * of it — so it cannot go through the engine's own API. One method rather than a `new
    * SyncApi` at each call site, so the transport stays injectable the way `api.ts` intends.
    */
-  apiFor(baseUrl: string, token: string): SyncApi {
+  apiFor(baseUrl: string, token: string, current?: () => boolean): SyncApi {
     if (!token.trim()) throw new Error("set the server URL and access token in settings first");
-    return new SyncApi({ baseUrl, token, http: this.#boundHttp() });
+    const http = this.#boundHttp();
+    return new SyncApi({ baseUrl, token, http: async (url, req) => {
+      if (current && !current()) throw new Error("sync configuration changed");
+      return http(url, req);
+    } });
   }
 
   /** Opens the mandatory one-time backup gate for the current generated key. */
@@ -3139,9 +3162,24 @@ export default class LogSyncPlugin extends Plugin {
         }
       }
       this.#checkIdentity(identity);
+      const previous = { ...this.settings };
+      const shared = this.#sharedSettings;
+      const pending = this.#pendingEncryptionTransition;
       this.#activateEncryptionTarget(target);
       this.#pendingEncryptionTransition = null;
-      await this.saveSettings();
+      const saving = this.saveSettings();
+      const activated = this.#identity;
+      try {
+        await saving;
+      } catch (error) {
+        if (activated !== this.#identity || target.backedUp || target.mode !== "encrypted") throw error;
+        this.settings = previous;
+        this.#sharedSettings = shared;
+        this.#pendingEncryptionTransition = pending;
+        this.#bindIdentity();
+        new Notice(`The new key could not be saved, so encryption was not turned on: ${message(error)}`, 0);
+        await this.rebuild();
+      }
       return;
     }
     if (currentKeyId === targetKeyId) {
@@ -3300,6 +3338,7 @@ export default class LogSyncPlugin extends Plugin {
     });
     if (this.settings.vaultSalt !== next.vaultSalt) this.#sharedSettings = null;
     this.settings.encryptionMode = next.encryptionMode;
+    if (next.masterKey !== this.settings.masterKey) this.settings.keyEndpoint = this.#stateServerUrl;
     this.settings.masterKey = next.masterKey;
     this.settings.masterKeyBackedUp = next.masterKeyBackedUp;
     this.settings.vaultSalt = next.vaultSalt;
