@@ -426,9 +426,9 @@ export function firstSyncConsentBody(
 type FirstPassPolicy = Pick<
   Settings,
   "syncMode" | "conflictMode" | "firstSyncNotes" | "onlyPaths" | "excludes" | "syncConfigDir"
->;
+> & { hasSetupBase?: boolean };
 
-function firstPassParagraph({ syncMode, conflictMode, firstSyncNotes }: FirstPassPolicy): string {
+function firstPassParagraph({ syncMode, conflictMode, firstSyncNotes, hasSetupBase }: FirstPassPolicy): string {
   if (syncMode === "push-only") {
     // The conflict setting has no say here: uploading always keeps the remote's version.
     return (
@@ -448,6 +448,14 @@ function firstPassParagraph({ syncMode, conflictMode, firstSyncNotes }: FirstPas
     "copy of this vault is the only thing that makes a bad first pass fully undoable. Make one " +
     "now if you have not.";
   if (firstSyncNotes === "conflict") {
+    if (hasSetupBase) {
+      const resolution = conflictMode === "keep-both"
+        ? "both versions are kept"
+        : `the ${conflictMode} version is kept and the other is overwritten`;
+      return `${direction} This device uses the version it last synced to take changes made on one ` +
+        "side or merge independent edits. If edits cannot be merged, or two nonblank notes " +
+        `differ without a known common version, ${resolution}. A ${undo}`;
+    }
     return conflictMode === "keep-both"
       ? `${direction} Notes that differ are not combined: both versions are kept, but a ${undo}`
       : `${direction} This vault is set to keep the ${conflictMode} version of a note that ` +
@@ -2125,7 +2133,7 @@ export default class LogSyncPlugin extends Plugin {
               : firstSyncConsentBody(
                   this.settings.encryptionMode,
                   serverOrigin(this.settings.serverUrl),
-                  this.settings
+                  { ...this.settings, hasSetupBase: this.#state?.setupBase !== undefined }
                 ),
             confirmText: pullOnly ? "Download the vault" : "I have a backup — sync",
             cancelText: "Not yet",

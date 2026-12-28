@@ -1225,7 +1225,7 @@ describe("setting up the same vault again", () => {
 
   async function pair(
     change: "key" | "on" | "off" | "same", notes: Record<string, string>,
-    opts: { alias?: string; conflictMode?: Settings["conflictMode"] } = {}
+    opts: { alias?: string; conflictMode?: Settings["conflictMode"]; firstSyncNotes?: Settings["firstSyncNotes"] } = {}
   ) {
     const api = Object.assign(new FakeServer(), newServer());
     serve(api);
@@ -1260,6 +1260,7 @@ describe("setting up the same vault again", () => {
       encryptionMode: old ? "encrypted" : "plaintext", masterKey: old, masterKeyBackedUp: true,
       vaultSalt: old ? SALT : "", syncSettings: false, deviceName: "B", protectPercent: 100,
       conflictMode: opts.conflictMode ?? "keep-both",
+      firstSyncNotes: opts.firstSyncNotes ?? "combine",
     }) }, disk);
     await plugin.syncNow();
     expect(plugin.hasSyncedSnapshot).toBe(true);
@@ -1293,6 +1294,7 @@ describe("setting up the same vault again", () => {
         question = Modal.shown.at(-1) as unknown as Question;
         expect(question.opts.title).toContain("first sync");
       }
+      const consent = (Modal.shown.at(-1)!.contentEl as unknown as FakeElement).log.paragraphs.join(" ");
       await plugin.previewSync();
       const { preview } = Modal.shown.at(-1) as unknown as { preview: SyncPreview };
       expect(preview.continuity).toBeUndefined();
@@ -1302,7 +1304,7 @@ describe("setting up the same vault again", () => {
       await until(() => saves(plugin).some(s => (s as { log?: unknown[] }).log?.length === 2), "setup pass");
       expect(plugin.hasSyncedSnapshot).toBe(true);
       expect(saves(plugin).at(-1)?.state).not.toHaveProperty("setupBase");
-      return { preview, plugin };
+      return { preview, plugin, consent };
     }
     return { a, b, api, setup, remote, common };
   }
@@ -1348,6 +1350,21 @@ describe("setting up the same vault again", () => {
     await plugin.previewSync();
     const next = Modal.shown.at(-1) as unknown as { preview: SyncPreview };
     expect(next.preview.continuity?.reason).toBe("replaced");
+    plugin.onunload();
+  });
+
+  it.each(["keep-both", "largest"] as const)("explains remembered edits before merging them (%s)", async conflictMode => {
+    const { a, b, remote, setup } = await pair("same", { [NOTE]: original }, {
+      firstSyncNotes: "conflict", conflictMode,
+    });
+    a.set(NOTE, "peer\nold\nlast\n");
+    b.set(NOTE, mine);
+    await remote.sync();
+    const { plugin, consent } = await setup(true);
+    expect(b.text(NOTE)).toBe("peer\nold\nlocal\n");
+    expect(consent).toContain("last synced");
+    expect(consent).toContain("merge independent edits");
+    expect(consent).toContain(conflictMode === "keep-both" ? "both versions" : "largest");
     plugin.onunload();
   });
 
