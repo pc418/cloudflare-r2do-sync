@@ -86,7 +86,8 @@ A new device that already holds a copy of the vault is fine: identical files mat
 content, the rest merges, and what cannot be merged keeps both copies, unless the vault lets
 conflicts overwrite. Nothing local is deleted on a first sync. A note that differs on the two
 sides ends up as one note with the lines of both. If you would rather have two files to compare,
-set **Notes that differ at a first sync** to **Treat as a conflict** before the new device joins.
+set **Notes that differ at a first sync** to **Treat as a conflict** before the new device joins,
+and leave **Conflict handling** on **Keep both**.
 
 **Setting a device up again** for the vault at the same address, after a key change for example,
 asks the first-sync question again. The device still remembers what it last synced, so a note
