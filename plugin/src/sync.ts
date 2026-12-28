@@ -3895,11 +3895,17 @@ export class SyncEngine {
 
   async #mergedBytes(action: PlannedAction, theirsBytes: Uint8Array): Promise<Uint8Array | null> {
     if (!isMergeableText(action.diskPath) || (action.setupMerge && !action.base)) return null;
-    const oursText = decodeText(await this.#readExpected(action.diskPath, action.ours!));
+    const oursBytes = await this.#readExpected(action.diskPath, action.ours!);
+    if (action.apart) {
+      // Whitespace can conflict in diff3. Preserve the other note byte for byte instead.
+      if (isBlankContent(oursBytes)) return theirsBytes;
+      if (isBlankContent(theirsBytes)) return oursBytes;
+      return null;
+    }
+    const oursText = decodeText(oursBytes);
     const theirsText = decodeText(theirsBytes);
     const baseText = await this.#baseText(action.base);
     if (oursText === null || theirsText === null || baseText === null) return null;
-    if (action.apart && oursText.trim() !== "" && theirsText.trim() !== "") return null;
     const merged = mergeText(baseText, oursText, theirsText);
     return merged.clean ? new TextEncoder().encode(merged.text) : null;
   }

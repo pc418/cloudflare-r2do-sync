@@ -66,6 +66,23 @@ describe("a note that differs at a first sync", () => {
     expect(copies()).toEqual([]);
   });
 
+  it.each([
+    ["draft", " ", "newest"],
+    [" \t", "draft", "keep-both"],
+    ["draft", " \r\n", "keep-both"],
+  ] as const)("keeps the nonblank note intact (%j vs %j, %s)", async (ours, theirs, conflictMode) => {
+    vault.set(NOTE, ours, NOW - 1000);
+    await server.seedRemoteCommit({ [NOTE]: theirs, "equal.md": "equal\n" });
+    const engine = joining({ firstSyncNotes: "conflict", conflictMode });
+    const preview = await engine.preview();
+    const result = await engine.sync();
+    expect(vault.text(NOTE)).toBe("draft");
+    expect(copies()).toEqual([]);
+    expect(result.conflictDetails).toEqual([]);
+    expect(preview.pull).toEqual([{ path: NOTE, action: "merge" }]);
+    expect(preview.push).toEqual(theirs === "draft" ? [] : [{ path: NOTE, action: "update" }]);
+  });
+
   it("applies to the first sync only: later, two new notes at one path are combined", async () => {
     const engine = joining({ firstSyncNotes: "conflict" });
     await engine.sync();
