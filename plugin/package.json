@@ -2,7 +2,7 @@
   "name": "cloudflare-r2do-sync-plugin",
   "private": true,
   "type": "module",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "license": "MIT",
   "scripts": {
     "test": "vitest run",
