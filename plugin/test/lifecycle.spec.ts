@@ -1451,6 +1451,63 @@ function layoutReady(app: LifecycleApp): void {
   for (const cb of app.workspace.layoutReady) cb();
 }
 
+describe("the ribbon button pinned to the phone's bottom bar", () => {
+  /** Obsidian's own behaviour: it copies the callback here and nowhere else. */
+  function pinned(plugin: LogSyncPlugin, app: LifecycleApp): { tap: () => unknown } {
+    const bar = { tap: (): unknown => undefined };
+    (app as unknown as { mobileNavbar: unknown }).mobileNavbar = {
+      updateRibbonMenuItem: () => {
+        bar.tap = (plugin as unknown as { ribbonIcons: { onClick: () => unknown }[] }).ribbonIcons[0].onClick;
+      },
+    };
+    return bar;
+  }
+
+  it("syncs with the copy of the plugin that an update has just loaded", async () => {
+    Platform.isMobile = true;
+    const { plugin, app } = makePlugin(persisted());
+    emptyVault(app);
+    okServer();
+    const bar = pinned(plugin, app);
+    await plugin.onload();
+    layoutReady(app);
+    await vi.waitFor(() => expect(outcomes(plugin)).toHaveLength(1));
+    bar.tap();
+    await vi.waitFor(() => expect(outcomes(plugin)).toHaveLength(2));
+    expect(Notice.shown.join()).not.toContain("server URL");
+  });
+
+  it("loads where Obsidian has no such bar", async () => {
+    Platform.isMobile = true;
+    const { plugin, app } = makePlugin(persisted());
+    emptyVault(app);
+    okServer();
+    await plugin.onload();
+    expect(() => layoutReady(app)).not.toThrow();
+    await vi.waitFor(() => expect(outcomes(plugin)).toHaveLength(1));
+  });
+
+  it("asks for an address and a token only when one is missing", async () => {
+    const { plugin, app } = makePlugin(persisted());
+    emptyVault(app);
+    okServer();
+    await plugin.onload();
+    Notice.shown.length = 0;
+    const saving = plugin.saveSettings();
+    await plugin.syncNow();
+    await saving;
+    plugin.onunload();
+    await plugin.syncNow();
+    const { plugin: fresh } = makePlugin({ settings: { ...CONFIGURED, accessToken: "" } });
+    await fresh.onload();
+    await fresh.syncNow();
+    const [applying, old, missing] = Notice.shown;
+    expect(applying).toContain("still applying a change");
+    expect(old).toContain("Restart Obsidian");
+    expect(missing).toContain("set the server URL and access token");
+  });
+});
+
 describe("mobile status bar override", () => {
   const onMobile = (over: Partial<Settings>) => {
     Platform.isMobile = true;

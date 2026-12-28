@@ -67,6 +67,7 @@ import {
   isHistoryGranularity,
   type HistoryGranularity,
 } from "./history-groups";
+import { refreshPinnedRibbonItem } from "./mobile-navbar";
 import { decodeText, type ConflictMode, type FirstSyncNotes } from "./merge";
 import {
   MAX_LOG_ENTRIES,
@@ -1041,6 +1042,7 @@ export default class LogSyncPlugin extends Plugin {
     // phone has: it both starts a sync and carries the status in its tooltip. `mobileStatusBar`
     // can un-hide the bar itself, which is what makes silencing notices survivable there.
     this.#ribbon = this.addRibbonIcon("refresh-cw", "R2DO Sync: sync now", () => void this.syncNow());
+    if (Platform.isMobile) this.app.workspace.onLayoutReady(() => refreshPinnedRibbonItem(this.app));
     this.#statusBar = this.addStatusBarItem();
     this.#statusBar.onClickEvent(() => void this.syncNow());
     this.#renderStatus();
@@ -2210,9 +2212,20 @@ export default class LogSyncPlugin extends Plugin {
     return this.#manualPass(opts);
   }
 
+  /** Why there is no engine right now. Only one of the reasons is a missing address or token. */
+  #notReady(): string {
+    if (this.#unloaded) {
+      return "R2DO Sync was updated or turned off, and this button still belongs to the old copy. Restart Obsidian.";
+    }
+    if (isUnconfigured(this.settings)) return "R2DO Sync: set the server URL and access token in settings first";
+    if (this.#phase === "backup-required") return "R2DO Sync: confirm the backup of your key first. Run \"Sync now\" to do it.";
+    if (this.#phase === "halted") return "R2DO Sync has stopped. Open its settings to see why.";
+    return "R2DO Sync is still applying a change to its settings. Try again in a moment.";
+  }
+
   async #manualPass(opts: { fromRewrite?: boolean }): Promise<void> {
     if (!this.#scheduler) {
-      new Notice("R2DO Sync: set the server URL and access token in settings first");
+      new Notice(this.#notReady());
       return;
     }
     // Same shape as the folder cleanup's guard, and for the same reason: a force pull,
@@ -2288,7 +2301,7 @@ export default class LogSyncPlugin extends Plugin {
   /** Shows what a sync would do, without doing any of it. */
   async previewSync(): Promise<void> {
     if (!this.#engine) {
-      new Notice("R2DO Sync: set the server URL and access token in settings first");
+      new Notice(this.#notReady());
       return;
     }
     const notice = new Notice("R2DO Sync: working out what a sync would do…", 0);
@@ -2728,7 +2741,7 @@ export default class LogSyncPlugin extends Plugin {
 
   async openHistory(): Promise<void> {
     if (!this.#engine) {
-      new Notice("R2DO Sync: set the server URL and access token in settings first");
+      new Notice(this.#notReady());
       return;
     }
     const identity = this.#identity;
@@ -2770,7 +2783,7 @@ export default class LogSyncPlugin extends Plugin {
   async forcePull(): Promise<void> {
     if (this.#migrationPaused(true)) return;
     if (!this.#scheduler) {
-      new Notice("R2DO Sync: set the server URL and access token in settings first");
+      new Notice(this.#notReady());
       return;
     }
     const identity = this.#identity;
@@ -2829,7 +2842,7 @@ export default class LogSyncPlugin extends Plugin {
   async forcePush(): Promise<void> {
     if (this.#migrationPaused(true)) return;
     if (!this.#scheduler) {
-      new Notice("R2DO Sync: set the server URL and access token in settings first");
+      new Notice(this.#notReady());
       return;
     }
     const identity = this.#identity;
@@ -2893,7 +2906,7 @@ export default class LogSyncPlugin extends Plugin {
   async rebuildHistory(): Promise<void> {
     if (this.#migrationPaused(true)) return;
     if (!this.#scheduler) {
-      new Notice("R2DO Sync: set the server URL and access token in settings first");
+      new Notice(this.#notReady());
       return;
     }
     const identity = this.#identity;
