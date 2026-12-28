@@ -724,6 +724,7 @@ describe("B2: once authenticated v3 settings are absorbed, older formats never a
       settingsAad({ v: 3, rev: put.rev!, device: put.device, keyId: crypto.keyId, vaultSalt: put.vaultSalt })
     );
     expect(shared).not.toHaveProperty("authenticatedSettingsEndpoint");
+    expect(shared).not.toHaveProperty("firstSyncNotes");
     expect(Object.keys(shared)).not.toContain("masterKey");
   });
 });
@@ -960,6 +961,33 @@ describe("conflict notices", () => {
 
 describe("vault policy ownership", () => {
   const other = "https://other.example.net";
+
+  it("publishes the legacy default shape and propagates a return to combine", async () => {
+    const server = newServer();
+    const device = () => boot({ settings: baseSettings({ encryptionMode: "plaintext" }) }, emptyVault);
+    const { plugin: writer } = await device();
+    await writer.syncNow();
+    expect(server.settings).toMatchObject({ v: 1, plain: { conflictMode: "keep-both" } });
+    expect(server.settings).not.toHaveProperty("plain.firstSyncNotes");
+
+    writer.settings.firstSyncNotes = "conflict";
+    await writer.saveSettings();
+    await writer.syncNow();
+    expect(server.settings).toMatchObject({ plain: { firstSyncNotes: "conflict" } });
+    const { plugin: peer } = await device();
+    await peer.syncNow();
+    expect(peer.settings.firstSyncNotes).toBe("conflict");
+
+    writer.settings.firstSyncNotes = "combine";
+    await writer.saveSettings();
+    await writer.syncNow();
+    expect(server.settings).not.toHaveProperty("plain.firstSyncNotes");
+    await peer.syncNow();
+    expect(peer.settings.firstSyncNotes).toBe("combine");
+    expect(server.settingsPuts).toHaveLength(3);
+    peer.onunload();
+    writer.onunload();
+  });
 
   it.each(["absent", "partial", "same"])("starts a setup with the right policy: %s", async variant => {
     const server = newServer({ settings: variant === "partial" ? await settingsDoc(1, null, 3, { historyLimit: 22 }) : null });

@@ -1583,7 +1583,7 @@ export default class LogSyncPlugin extends Plugin {
       return;
     }
 
-    const plain = await this.#openSettingsDoc(raw, crypto);
+    const decoded = await this.#openSettingsDoc(raw, crypto);
     this.#checkIdentity(identity);
     if (!this.settings.syncSettings) return;
     if (raw.v !== 1) this.#keyMismatch = null;
@@ -1602,6 +1602,9 @@ export default class LogSyncPlugin extends Plugin {
       return;
     }
 
+    // The legacy wire shape represents "combine", including a switch back from "conflict".
+    const plain = "firstSyncNotes" in decoded
+      ? decoded : { ...decoded, firstSyncNotes: DEFAULT_SETTINGS.firstSyncNotes };
     // Every field is checked on a copy before any of them takes effect, so a document that
     // fails validation half-way can neither half-apply nor set the latch.
     applySharedSettings({ ...this.settings }, plain);
@@ -1698,6 +1701,7 @@ export default class LogSyncPlugin extends Plugin {
     if (rewrite === undefined && this.#sharedSettings?.fingerprint === fingerprint) return;
 
     const shared = { ...extractSharedSettings(this.settings) } as Record<string, unknown>;
+    if (shared.firstSyncNotes === DEFAULT_SETTINGS.firstSyncNotes) delete shared.firstSyncNotes;
     const vaultSalt = this.settings.vaultSalt === "" ? {} : { vaultSalt: this.settings.vaultSalt };
 
     const nextRev = (rewrite ?? (this.#policyAbsent ? 0 : this.#sharedSettings?.rev.rev ?? 0)) + 1;
