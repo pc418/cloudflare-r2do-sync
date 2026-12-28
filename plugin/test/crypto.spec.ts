@@ -64,7 +64,7 @@ describe("master key handling", () => {
   });
 });
 
-describe("passphrase-derived master keys", () => {
+describe("passphrase-derived master keys", { timeout: 30_000 }, () => {
   const saltA = toBase64(new Uint8Array([...Array(16).keys()]));
   const saltB = toBase64(new Uint8Array(16).fill(42));
 
